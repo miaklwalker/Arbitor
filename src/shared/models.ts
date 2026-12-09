@@ -11,6 +11,12 @@
  */
 export type Provider = "claude-code" | "antigravity" | "openai";
 
+export const PROVIDER_LABELS: Record<Provider, string> = {
+    "claude-code": "Claude Code",
+    antigravity: "Antigravity",
+    openai: "OpenAI",
+};
+
 export interface ModelInfo {
     key: string;
     label: string;

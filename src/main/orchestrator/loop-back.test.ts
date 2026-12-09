@@ -51,7 +51,11 @@ it("routes feedback across stages and runs another revision in the same feature"
         await commitAll(repo, "Initial commit");
         const arbiter = new Orchestrator(deps);
 
+        await arbiter.act({ type: "setProviderEnabled", provider: "claude-code", enabled: false });
         await arbiter.act({ type: "start", prompt: "Add a feature" });
+        expect(calls.map(({ role }) => role)).toEqual(["design:Hydrogen"]);
+        expect(arbiter.view().disabledProviders).toEqual(["claude-code"]);
+        await arbiter.act({ type: "setProviderEnabled", provider: "claude-code", enabled: true });
         async function pickPrototype() {
             const modal = arbiter.view().modal;
             if (modal?.kind !== "design") throw new Error(JSON.stringify(modal));
@@ -85,7 +89,12 @@ it("routes feedback across stages and runs another revision in the same feature"
         expect(calls.filter(({ role }) => role.startsWith("test:")).at(-1)?.prompt).toContain("Cover the empty-state label");
 
         const builds = calls.filter(({ role }) => role.startsWith("build:")).length;
+        await reopened.act({ type: "setProviderEnabled", provider: "claude-code", enabled: false });
         await sendBack(reopened, "verify", "Recheck the empty-state label");
+        expect(reopened.view().modal).toMatchObject({ kind: "error", message: expect.stringContaining("Claude Code is disabled") });
+        expect(calls.at(-1)?.role).not.toBe("verify:feature");
+        await reopened.act({ type: "setProviderEnabled", provider: "claude-code", enabled: true });
+        await reopened.act({ type: "retry" });
         expect(reopened.view().modal?.kind).toBe("review");
         expect(calls.at(-1)).toMatchObject({ role: "verify:feature", prompt: expect.stringContaining("Recheck the empty-state label") });
         expect(calls.filter(({ role }) => role.startsWith("build:"))).toHaveLength(builds);

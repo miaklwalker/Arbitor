@@ -4,7 +4,7 @@ import path from "node:path";
 import { and, desc, eq, inArray, isNull, like } from "drizzle-orm";
 import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type LoopBackTarget } from "#shared/contract.ts";
 import type { AccountStatus, Action, FlowEvent, ModalView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState } from "#shared/contract.ts";
-import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, type StageConfigs } from "#shared/models.ts";
+import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, PROVIDER_LABELS, type Provider, type StageConfigs } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
 import type { RunHub } from "../agents/run-hub.ts";
 import { type AgentRuntime, QuotaError } from "../agents/runtime.ts";
@@ -30,6 +30,12 @@ export function verifyAllowance(tasks: number): number {
 
 /** The feature has used its verifier passes; it pauses until you look. */
 class VerifyBudgetError extends Error {}
+
+class ProviderDisabledError extends Error {
+    constructor(provider: Provider) {
+        super(`${PROVIDER_LABELS[provider]} is disabled for this session. Enable it under Providers, then Retry.`);
+    }
+}
 
 interface TaskState {
     id: string;
@@ -118,6 +124,7 @@ export const nodeId = {
 export class Orchestrator {
     private feature: Checkpoint | null = null;
     private stageConfigs: StageConfigs = structuredClone(DEFAULT_STAGE_CONFIGS);
+    private readonly disabledProviders = new Set<Provider>();
     private status = "awaiting intent";
     private moving = false;
     private modal: ModalView | null = null;
@@ -182,6 +189,7 @@ export class Orchestrator {
             moving: this.moving,
             modal: this.modal,
             stageConfigs: this.stageConfigs,
+            disabledProviders: [...this.disabledProviders],
             modelKeys: MODELS.map((m) => m.key),
             designModels: f?.designModels.map(nodeId.design) ?? [],
             parallelNodes: f ? this.parallelNodes(f) : [],
@@ -223,6 +231,10 @@ export class Orchestrator {
                 return this.stop();
             case "retry":
                 return this.feature ? this.resume() : this.showIdea();
+            case "setProviderEnabled":
+                if (action.enabled) this.disabledProviders.delete(action.provider);
+                else if (Object.hasOwn(PROVIDER_LABELS, action.provider)) this.disabledProviders.add(action.provider);
+                return this.push();
             case "setStageModels":
                 return this.setStageModels(action.stage, action.models);
             case "permission":
@@ -496,23 +508,30 @@ export class Orchestrator {
         const scratch = await this.scratch(f, "design");
         await this.guard(async () => {
             const previous = f.prototypes.map((p) => p.name);
+            const enabledSlots = f.designModels.filter((key) => {
+                const model = MODELS.find((model) => model.key === key);
+                return model && !this.disabledProviders.has(model.provider);
+            });
+            const slots = enabledSlots.length ? enabledSlots : f.designModels.slice(0, 1);
             const results = await Promise.all(
-                f.designModels.map((slotKey, i) => {
+                slots.map((slotKey) => {
+                    const index = f.designModels.indexOf(slotKey);
                     const { system, prompt } = P.designPrompt({ idea: f.idea, repo: f.repo, feedback: f.revisionFeedback, previous });
                     const fallbacks = [...this.stageConfigs.design, ...fallbacksFor(slotKey)].filter((k) => !f.designModels.includes(k));
-                    return this.routed(slotKey, fallbacks, (key) => {
-                        if (f.designModels[i] !== key) {
-                            f.designModels[i] = key;
+                    return this.routed(slotKey, fallbacks, async (key) => {
+                        if (f.designModels[index] !== key) {
+                            f.designModels[index] = key;
                             f.lit = ["idea", ...f.designModels.map(nodeId.design)];
                             this.push();
                         }
-                        return this.d.runtime.run({ featureId: f.id, role: `design:${key}`, label: `${key} · design`, modelKey: key, cwd: scratch, system, prompt, schema: P.prototypesSchema, signal: this.abort.signal });
+                        const result = await this.d.runtime.run({ featureId: f.id, role: `design:${key}`, label: `${key} · design`, modelKey: key, cwd: scratch, system, prompt, schema: P.prototypesSchema, signal: this.abort.signal });
+                        return { key, prototypes: result.data.prototypes };
                     });
                 }),
             );
             let n = 0;
-            f.prototypes = results.flatMap((r, i) =>
-                r.data.prototypes.map((p) => ({ id: randomUUID().slice(0, 8), tag: String(++n).padStart(2, "0"), name: p.name, pitch: p.pitch, html: p.html, modelKey: f.designModels[i] ?? "" })),
+            f.prototypes = results.flatMap(({ key, prototypes }) =>
+                prototypes.map((p) => ({ id: randomUUID().slice(0, 8), tag: String(++n).padStart(2, "0"), name: p.name, pitch: p.pitch, html: p.html, modelKey: key })),
             );
             this.artifact(f, "prototype", f.prototypes);
             f.stage = "design";
@@ -523,7 +542,7 @@ export class Orchestrator {
 
     private showDesign(): void {
         const f = this.need();
-        this.modal = { kind: "design", prototypes: f.prototypes, modelCount: f.designModels.length, revisionFeedback: f.revisionFeedback };
+        this.modal = { kind: "design", prototypes: f.prototypes, modelCount: new Set(f.prototypes.map((prototype) => prototype.modelKey)).size, revisionFeedback: f.revisionFeedback };
         this.push();
     }
 
@@ -785,8 +804,8 @@ export class Orchestrator {
     }
 
     private async verifyTask(f: Checkpoint, task: TaskState) {
-        this.spendVerify(f);
         const verifier = this.verifierModel();
+        this.requireEnabled(verifier);
         f.verifier = verifier;
         const name = `${f.id}-${task.id}-verify`;
         const dir = path.join(gitOps.worktreeRoot(f.repo), name);
@@ -808,6 +827,8 @@ export class Orchestrator {
         this.light(parallel.map((n) => ({ from: n.id, to: nodeId.verify(verifier) })), 820);
 
         const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: `Task "${task.title}": ${task.description}` });
+        this.requireEnabled(verifier);
+        this.spendVerify(f);
         const result = await this.d.runtime.run({ featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
         // The verifier reports; it never changes the code it judges.
         await gitOps.git(dir, ["reset", "-q", "--hard"]);
@@ -870,6 +891,8 @@ export class Orchestrator {
         const f = this.need();
         f.stage = "verify";
         const verifier = this.verifierModel();
+        const needsVerification = f.tasks.length > 1 || f.verifyFeedback !== undefined;
+        if (needsVerification) this.requireEnabled(verifier);
         f.verifier = verifier;
         const branch = featureBranch(f.id, f.iteration);
         f.featureBranch = branch;
@@ -880,10 +903,11 @@ export class Orchestrator {
         await gitOps.addWorktree(f.repo, name, branch, f.baseBranch);
         for (const task of f.tasks) await gitOps.mergeInto(dir, task.verifyBranch, `Merge ${task.title}`);
 
-        if (f.tasks.length > 1 || f.verifyFeedback !== undefined) {
-            this.spendVerify(f);
+        if (needsVerification) {
             this.working("verifying the merged feature · full suite");
             const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}) });
+            this.requireEnabled(verifier);
+            this.spendVerify(f);
             const result = await this.d.runtime.run({ featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
             await gitOps.git(dir, ["reset", "-q", "--hard"]);
             f.featureRounds = [...(f.featureRounds ?? []), this.round("feature", "Whole feature", (f.featureRounds?.length ?? 0) + 1, result.data)];
@@ -1259,6 +1283,11 @@ export class Orchestrator {
         });
     }
 
+    private requireEnabled(key: string): void {
+        const { provider } = modelByKey(key);
+        if (this.disabledProviders.has(provider)) throw new ProviderDisabledError(provider);
+    }
+
     /**
      * Runs on `key`; when its subscription is out of usage, reroutes through
      * `fallbacks` (plan: reroute, else pause). A spent model is skipped until
@@ -1267,9 +1296,15 @@ export class Orchestrator {
     private async routed<T>(key: string, fallbacks: string[], run: (key: string) => Promise<T>): Promise<T> {
         const order = [...new Set([key, ...fallbacks])];
         let last: QuotaError | undefined;
+        let disabled: ProviderDisabledError | undefined;
         for (const k of order) {
             // A checkpoint from before a provider dropped a model (Carbon, Neon): use the fallbacks.
-            if (!MODELS.some((m) => m.key === k)) continue;
+            const model = MODELS.find((m) => m.key === k);
+            if (!model) continue;
+            if (this.disabledProviders.has(model.provider)) {
+                disabled ??= new ProviderDisabledError(model.provider);
+                continue;
+            }
             const until = this.limited.get(k);
             if (until && until > Date.now()) {
                 last ??= new QuotaError(k, `${k} is out of usage until ${new Date(until).toLocaleTimeString()}`);
@@ -1286,7 +1321,7 @@ export class Orchestrator {
                 last = err;
             }
         }
-        throw last ?? new QuotaError(key, `${key} is out of usage`);
+        throw last ?? disabled ?? new QuotaError(key, `${key} is out of usage`);
     }
 
     /** Runs a stage step; failures become an error modal instead of a crash. */

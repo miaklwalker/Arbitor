@@ -164,6 +164,7 @@ export interface ViewState {
     modal: ModalView | null;
     stageConfigs: StageConfigs;
     modelKeys: string[];
+    disabledProviders: Provider[];
     /** Design nodes taking part in this run (v16 `state.designModels`). */
     designModels: string[];
     parallelNodes: TrackNode[];
@@ -213,6 +214,7 @@ export type Action =
     /** Stop the agents now; the feature pauses where it is and Retry resumes it. */
     | { type: "stop" }
     | { type: "retry" }
+    | { type: "setProviderEnabled"; provider: Provider; enabled: boolean }
     | { type: "setStageModels"; stage: keyof StageConfigs; models: string[] }
     | { type: "onboarding.continue" }
     | { type: "onboarding.retryDetect" }

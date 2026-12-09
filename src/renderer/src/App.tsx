@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Action, ViewState } from "#shared/contract.ts";
-import type { StageConfigs } from "#shared/models.ts";
+import { PROVIDER_LABELS, type Provider, type StageConfigs } from "#shared/models.ts";
 import { AgentStreams } from "./agent-streams.tsx";
 import { StageCanvas } from "./canvas.ts";
 import { RunInspector } from "./inspector.tsx";
@@ -129,7 +129,30 @@ export function App() {
                     <span className="font-mono text-[var(--muted-foreground)]">{view.status}</span>
                 </div>
 
-                <div className="flex items-center gap-4 font-mono text-xs text-[var(--muted-foreground)]">
+                <div className="flex flex-wrap items-center gap-4 font-mono text-xs text-[var(--muted-foreground)]">
+                    {!onboarding ? (
+                        <details className="relative">
+                            <summary className="cursor-pointer hover:text-[var(--foreground)]">
+                                Providers{view.disabledProviders.length > 0 ? ` (${view.disabledProviders.length} off)` : ""}
+                            </summary>
+                            <fieldset className="modal-card absolute right-0 mt-2 w-48 rounded-lg px-3 pb-3">
+                                <legend className="px-1">Enabled this session</legend>
+                                {Object.entries(PROVIDER_LABELS).map(([key, label]) => {
+                                    const provider = key as Provider;
+                                    return (
+                                        <label key={provider} className="mt-2 flex cursor-pointer items-center gap-2">
+                                            <input
+                                                type="checkbox"
+                                                checked={!view.disabledProviders.includes(provider)}
+                                                onChange={(event) => act({ type: "setProviderEnabled", provider, enabled: event.currentTarget.checked })}
+                                            />
+                                            {label}
+                                        </label>
+                                    );
+                                })}
+                            </fieldset>
+                        </details>
+                    ) : null}
                     {view.iteration > 1 ? <span className="text-[var(--foreground)]">round {view.iteration}</span> : null}
                     {hasModal && !onboarding ? (
                         <button type="button" onClick={togglePeek} className="hover:text-[var(--foreground)] transition">
