@@ -257,6 +257,7 @@ export function App() {
                 <div className={STATUS_CLASS}>
                     <strong className="font-medium text-[var(--foreground)]">{view.status}</strong>
                     {view.iteration > 1 ? <span>· round {view.iteration}</span> : null}
+                    {historyOpen && !interrupt ? <span>· history studio</span> : null}
                 </div>
 
                 <div className={CONTROLS_CLASS}>
@@ -297,7 +298,7 @@ export function App() {
                             <span className={RULE_CLASS} aria-hidden="true" />
                             <div className={CLUSTER_CLASS}>
                                 <button type="button" onClick={() => setCapturing(true)} className={TOOL_CLASS}>Save idea</button>
-                                <button type="button" onClick={() => setHistoryOpen(true)} className={TOOL_CLASS}>History</button>
+                                <button type="button" aria-pressed={historyOpen} onClick={() => setHistoryOpen(true)} className={`${TOOL_CLASS} ${historyOpen ? "bg-[var(--foreground)]/9 text-[var(--foreground)]" : ""}`}>History</button>
                             </div>
                         </>
                     ) : null}

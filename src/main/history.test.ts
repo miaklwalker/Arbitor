@@ -107,3 +107,99 @@ it("keeps merged summaries and advisory results readable after another run is ab
         db.$client.close();
     }
 });
+
+it("reports background model jobs apart from stage handoffs, grouped by project, role and model", () => {
+    const db = openDb(":memory:", path.resolve("drizzle"));
+    try {
+        db.insert(t.projects).values([
+            { id: "p", path: "/project", name: "Sample", baseBranch: "main" },
+            { id: "q", path: "/other", name: "Other", baseBranch: "main" },
+        ]).run();
+        db.insert(t.features).values([
+            { id: "f", projectId: "p", idea: "First", status: "merged", stage: "review" },
+            { id: "g", projectId: "p", idea: "Second", status: "merged", stage: "review" },
+            { id: "h", projectId: "q", idea: "Third", status: "merged", stage: "review" },
+        ]).run();
+        const row = (id: string, featureId: string, role: string, modelKey: string, inputTokens: number, outputTokens: number) => ({
+            id, featureId, stage: "background", role, modelKey, threadId: id, status: "done" as const, inputTokens, outputTokens,
+        });
+        db.insert(t.stageRuns).values([
+            row("a", "f", "workType", "Opus", 100, 10),
+            row("b", "g", "workType", "Opus", 200, 20),
+            row("c", "f", "workType", "Sonnet", 5, 1),
+            row("d", "f", "tasteReview:auto", "Opus", 40, 4),
+            row("e", "f", "tasteReview", "Opus", 30, 3),
+            row("i", "h", "workType", "Opus", 7, 2),
+        ]).run();
+
+        const overview = loadHistoryOverview(db);
+        expect(overview.usage).toEqual([]);
+        expect(overview.backgroundUsage).toHaveLength(5);
+        expect(overview.backgroundUsage).toEqual(expect.arrayContaining([
+            { projectId: "p", role: "workType", modelKey: "Opus", auto: false, runs: 2, inputTokens: 300, outputTokens: 30 },
+            { projectId: "p", role: "workType", modelKey: "Sonnet", auto: false, runs: 1, inputTokens: 5, outputTokens: 1 },
+            { projectId: "p", role: "tasteReview", modelKey: "Opus", auto: true, runs: 1, inputTokens: 40, outputTokens: 4 },
+            { projectId: "p", role: "tasteReview", modelKey: "Opus", auto: false, runs: 1, inputTokens: 30, outputTokens: 3 },
+            { projectId: "q", role: "workType", modelKey: "Opus", auto: false, runs: 1, inputTokens: 7, outputTokens: 2 },
+        ]));
+    } finally {
+        db.$client.close();
+    }
+});
+
+it("limits background usage to the selected period by when each job started", () => {
+    const db = openDb(":memory:", path.resolve("drizzle"));
+    try {
+        db.insert(t.projects).values({ id: "p", path: "/project", name: "Sample", baseBranch: "main" }).run();
+        db.insert(t.features).values({ id: "f", projectId: "p", idea: "A feature", status: "merged", stage: "review" }).run();
+        db.insert(t.stageRuns).values([[2, 1], [14, 10], [60, 100], [120, 1000]].map(([age, tokens]) => ({
+            id: `r${age}`, featureId: "f", stage: "background", role: "advisory", modelKey: "Opus", threadId: `r${age}`,
+            status: "done" as const, inputTokens: tokens!, outputTokens: tokens!, startedAt: new Date(Date.now() - age! * 86_400_000),
+        }))).run();
+
+        for (const [days, runs, tokens] of [[7, 1, 1], [30, 2, 11], [90, 3, 111], [undefined, 4, 1111]]) {
+            expect(loadHistoryOverview(db, days).backgroundUsage).toEqual([
+                { projectId: "p", role: "advisory", modelKey: "Opus", auto: false, runs, inputTokens: tokens, outputTokens: tokens },
+            ]);
+        }
+    } finally {
+        db.$client.close();
+    }
+});
+
+it("totals each run's stage and background tokens separately, with zero when nothing was recorded", () => {
+    const db = openDb(":memory:", path.resolve("drizzle"));
+    try {
+        db.insert(t.projects).values({ id: "p", path: "/project", name: "Sample", baseBranch: "main" }).run();
+        db.insert(t.features).values([
+            { id: "f", projectId: "p", idea: "Busy run", status: "merged", stage: "review" },
+            { id: "empty", projectId: "p", idea: "Quiet run", status: "abandoned", stage: "idea" },
+        ]).run();
+        expect(loadHistoryOverview(db).backgroundUsage).toEqual([]);
+        const run = (id: string, stage: string, inputTokens: number | null, outputTokens: number | null) => ({
+            id, featureId: "f", stage, role: stage === "background" ? "suggestion" : stage, modelKey: "Opus",
+            threadId: id, status: "done" as const, inputTokens, outputTokens,
+        });
+        db.insert(t.stageRuns).values([
+            run("build", "build", 100, 30),
+            run("test", "test", 50, 20),
+            run("unknown", "verify", null, null),
+            run("bg1", "background", 7, 3),
+            run("bg2", "background", 11, null),
+        ]).run();
+        db.insert(t.topologyEvents).values([
+            { id: "one", featureId: "f", kind: "flow", data: { kind: "reset" } },
+            { id: "two", featureId: "empty", kind: "flow", data: { kind: "reset" } },
+        ]).run();
+
+        const overview = loadHistoryOverview(db, 30);
+        expect(overview.usage.map(({ stage }) => stage).sort()).toEqual(["build", "test", "verify"]);
+        for (const entries of [overview.summaries, overview.replays]) {
+            expect(entries).toHaveLength(2);
+            expect(entries.find(({ id }) => id === "f")).toMatchObject({ stageTokens: 200, backgroundTokens: 21 });
+            expect(entries.find(({ id }) => id === "empty")).toMatchObject({ stageTokens: 0, backgroundTokens: 0 });
+        }
+    } finally {
+        db.$client.close();
+    }
+});

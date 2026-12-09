@@ -1,4 +1,4 @@
-import type { FlowEvent, StageKey, TrackNode, WorkflowStepView } from "./contract.ts";
+import type { FlowEvent, MetaRoleKey, StageKey, TrackNode, WorkflowStepView } from "./contract.ts";
 import type { StageConfigs, WorkerTrack } from "./models.ts";
 
 export type HistoryWindow = 7 | 30 | 90;
@@ -21,12 +21,27 @@ export interface HandoffUsage {
     outputTokens: number;
 }
 
+/** Tokens spent by background model jobs, apart from stage handoffs. */
+export interface BackgroundUsage {
+    projectId: string;
+    role: MetaRoleKey;
+    modelKey: string;
+    /** The model came from the "auto" setting. */
+    auto: boolean;
+    runs: number;
+    inputTokens: number;
+    outputTokens: number;
+}
+
 export interface FeatureHistoryEntry {
     id: string;
     label: string;
     projectId: string;
     startedAt: number;
     status: string;
+    /** Input plus output tokens; 0 when none were recorded. */
+    stageTokens: number;
+    backgroundTokens: number;
 }
 
 export interface FeatureRunSummary {
@@ -42,6 +57,7 @@ export interface HistoryOverview {
     projects: { id: string; name: string }[];
     modelOutcomes: ModelOutcomeStats[];
     usage: HandoffUsage[];
+    backgroundUsage: BackgroundUsage[];
     findings: { projectId: string; fault: string; count: number }[];
     summaries: FeatureHistoryEntry[];
     replays: FeatureHistoryEntry[];
