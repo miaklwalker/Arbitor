@@ -91,8 +91,8 @@ export class StageCanvas {
     private returnArcLight: { startTime: number; duration: number; onDone: (() => void) | null } | null = null;
     private returnArcMeta = createSingleWispyLineMeta(99);
     private persistentReturnArcs = 0;
-    /** Verify → track loop-backs in flight (v16's return arc, re-aimed at the rejected tracks). */
-    private sendBackArcs: Array<{ from: string; to: string; startTime: number; duration: number; meta: WispMeta }> = [];
+    /** Loop-backs in flight. Keep the old positions when a revision replaces the track nodes. */
+    private sendBackArcs: Array<{ from: string; to: string; startTime: number; duration: number; meta: WispMeta; origin: GraphNode; destination: GraphNode }> = [];
     /** Faint traces left by finished loop-backs, like v16's Review → Design trace. */
     private sendBackTraces = new Map<string, { from: string; to: string; meta: WispMeta }>();
     /** Forward edges a rejection erased; not repainted until their next wisp runs. */
@@ -237,36 +237,46 @@ export class StageCanvas {
         this.activeLights.push({ edge, startTime: 0, duration, pos: null, wake: [], onDone });
     }
 
-    /**
-     * The verifier rejected one or both incoming tracks: v16's loop-back arc from
-     * the verify node to each rejected track, all at once. The track's forward
-     * line to Verify is erased; it draws again when the fixed work comes back.
-     */
-    sendBack(from: string, to: string[]): void {
+    sendBack(from: string, to: string[], rewindTo?: StageKey): void {
+        const origin = this.find(from);
+        if (!origin) return;
+        if (rewindTo) this.rewind(rewindTo);
         to.forEach((id, i) => {
+            const destination = this.find(id);
+            if (!destination) return;
             const forward = `${id}>${from}`;
             const edge = this.findEdge(id, from);
             if (edge) edge.progress = 0;
             this.suppressedEdges.add(forward);
             this.activeLights = this.activeLights.filter((l) => !(l.edge.from === id && l.edge.to === from));
             this.sendBackArcs = this.sendBackArcs.filter((a) => !(a.from === from && a.to === id));
-            this.sendBackArcs.push({ from, to: id, startTime: 0, duration: 1020, meta: createSingleWispyLineMeta(this.sendBackTraces.size * 3 + i + 60) });
+            this.sendBackArcs.push({
+                from, to: id, origin, destination, startTime: 0, duration: 1020,
+                meta: createSingleWispyLineMeta(this.sendBackTraces.size * 3 + i + 60),
+            });
+        });
+    }
+
+    private rewind(stage: StageKey): void {
+        this.activeLights = [];
+        this.pendingLights = [];
+        this.clearSendBacks();
+        const depth = STAGES.findIndex((item) => item.key === stage);
+        const downstream = new Set(this.nodes.filter((node) => STAGES.findIndex((item) => item.key === node.stage) > depth));
+        for (const node of downstream) {
+            node.lit = false;
+            node.current = false;
+            node.revealAlpha = 0;
+        }
+        this.edges.forEach((edge) => {
+            const to = this.find(edge.to);
+            if (to && downstream.has(to)) edge.progress = 0;
         });
     }
 
     /** v16 `sendBackToDesignArena` canvas half: clear downstream, send the return arc. */
     returnToDesign(designModels: string[], onDone: () => void): void {
-        this.activeLights = [];
-        this.pendingLights = [];
-        this.clearSendBacks();
-        this.edges.forEach((e) => { if (e.from !== "idea") e.progress = 0; });
-        this.nodes.forEach((n) => {
-            if (n.stage !== "idea" && n.stage !== "design") {
-                n.lit = false;
-                n.current = false;
-                n.revealAlpha = 0;
-            }
-        });
+        this.rewind("design");
         this.iteration += 1;
         this.returnArcMeta = createSingleWispyLineMeta(this.iteration + 50);
         this.returnArcLight = {
@@ -529,7 +539,7 @@ export class StageCanvas {
             }
         }
 
-        // 3c. Verify → track loop-backs: the same return arc, looping just under its two nodes.
+        // 3c. Stage loop-backs curve below the original stage nodes.
         const loopDepth = (a: { y: number }, b: { y: number }) => Math.min(this.ch * 0.95, Math.max(a.y, b.y) + this.ch * 0.22);
         for (const [key, trace] of this.sendBackTraces) {
             if (this.sendBackArcs.some((x) => `${x.from}>${x.to}` === key)) continue;
@@ -543,12 +553,8 @@ export class StageCanvas {
         for (let i = this.sendBackArcs.length - 1; i >= 0; i--) {
             const arc = this.sendBackArcs[i];
             if (!arc) continue;
-            const a = this.find(arc.from);
-            const b = this.find(arc.to);
-            if (!a || !b) {
-                this.sendBackArcs.splice(i, 1);
-                continue;
-            }
+            const a = this.find(arc.from) ?? arc.origin;
+            const b = this.find(arc.to) ?? arc.destination;
             if (!arc.startTime) arc.startTime = now;
             const raw = Math.min(1, (now - arc.startTime) / arc.duration);
             const eased = easeInOutCubic(raw);

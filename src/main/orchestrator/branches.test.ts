@@ -18,8 +18,12 @@ it("creates every task branch and the feature branch side by side in real git", 
     await expect(git(dir, ["branch", "arbiter/f1", "main"])).rejects.toThrow();
     await git(dir, ["branch", featureBranch("f1"), "main"]);
     expect(await git(dir, ["branch", "--list", featureBranch("f1")])).toContain(featureBranch("f1"));
+    // A send-back round's branches sit beside the first round's.
+    for (const branch of Object.values(taskBranches("f1", "r2-t1"))) await git(dir, ["branch", branch, "main"]);
+    await git(dir, ["branch", featureBranch("f1", 2), "main"]);
 });
 
 it("never names the feature branch like a task", () => {
     expect(Object.values(taskBranches("f1", "t1"))).not.toContain(featureBranch("f1"));
+    expect(featureBranch("f1", 2)).toBe("arbiter/f1/feature-r2");
 });

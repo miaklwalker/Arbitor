@@ -8,7 +8,11 @@ export function taskBranches(featureId: string, taskId: string): { buildBranch: 
     return { buildBranch: `${base}-build`, testBranch: `${base}-test`, verifyBranch: base };
 }
 
-/** Where every task merges before Review. Task ids are `t<n>`, so "feature" never clashes. */
-export function featureBranch(featureId: string): string {
-    return `arbiter/${featureId}/feature`;
+/**
+ * Where every task merges before Review. A send-back round gets its own
+ * (`feature-r<n>`), so earlier rounds stay inspectable. Task ids are `t<n>` or
+ * `r<n>-t<m>`, so neither clashes.
+ */
+export function featureBranch(featureId: string, iteration = 1): string {
+    return iteration > 1 ? `arbiter/${featureId}/feature-r${iteration}` : `arbiter/${featureId}/feature`;
 }

@@ -33,7 +33,7 @@ Do not create or edit any files. Answer with the JSON object only.`,
 ${input.idea}
 
 The project lives at ${input.repo}. You may read it (read-only) to match its stack, components and visual language.
-${input.feedback ? `\nThe developer reviewed an earlier round and asked for: ${input.feedback}\nMake all three directions honour that.` : ""}
+${input.feedback ? `\nFeedback from the previous round: ${input.feedback}\nMake all three directions honour that.` : ""}
 ${input.previous.length ? `\nDirections already shown (do not repeat them): ${input.previous.join("; ")}` : ""}
 
 Return {"prototypes":[{name,pitch,html} ×3]}.`,
@@ -98,7 +98,7 @@ export const splitSchema = z.object({
     testCommand: z.string().describe("The shell command that runs this project's tests, e.g. 'npm test'"),
 });
 
-export function splitPrompt(input: { spec: string; repo: string }) {
+export function splitPrompt(input: { spec: string; repo: string; feedback?: string }) {
     return {
         system: `${SHARED}
 You split a locked behaviour spec into 1–4 independent tasks. Prefer ONE task unless the work clearly separates.
@@ -110,6 +110,7 @@ Do not create or edit any files. Answer with the JSON object only.`,
 Locked behaviour spec:
 ${input.spec}
 
+${input.feedback ? `Revision feedback:\n${input.feedback}\n` : ""}
 Return {"tasks":[{title, description, files[], testFiles[]}], "testCommand": "..."}.`,
     };
 }
@@ -128,7 +129,7 @@ ${input.task.description}
 
 Spec:
 ${input.spec}
-${input.feedback ? `\nThe verifier sent this back to you. Fix it:\n${input.feedback}` : ""}
+${input.feedback ? `\nRevision feedback for the implementation:\n${input.feedback}` : ""}
 
 When done, reply with a short summary of what you built.`,
     };
@@ -146,7 +147,7 @@ ${input.task.description}
 
 Spec:
 ${input.spec}
-${input.feedback ? `\nThe verifier sent this back to you. Fix the tests:\n${input.feedback}` : ""}
+${input.feedback ? `\nRevision feedback for the tests:\n${input.feedback}` : ""}
 
 When done, reply with a short list of the behaviours your tests cover.`,
     };
@@ -167,7 +168,7 @@ export const verdictSchema = z.object({
     summary: z.string().describe("Two or three sentences for the developer: what was built and how it was verified"),
 });
 
-export function verifyPrompt(input: { spec: string; testCommand: string; scope: string }) {
+export function verifyPrompt(input: { spec: string; testCommand: string; scope: string; feedback?: string }) {
     return {
         system: `${SHARED}
 You are the VERIFIER. Code and tests in this worktree were written independently from the same spec. Judge both:
@@ -181,6 +182,7 @@ Pass only when the tests meaningfully cover the spec and all of them pass. Answe
 Spec:
 ${input.spec}
 
+${input.feedback ? `Recheck requested by Review:\n${input.feedback}\n` : ""}
 Return {"verdict": "pass"|"fail", "findings": [{fault, note}], "summary": "..."}.`,
     };
 }
