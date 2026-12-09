@@ -212,7 +212,9 @@ export class Orchestrator {
     /** The menu item is disabled while a feature is running or waiting. */
     canRestartOnboarding(): boolean {
         const f = this.feature;
-        return !f || Boolean(f.passed) || this.modal?.kind === "error";
+        if (!f) return true;
+        const row = this.d.db.select({ status: t.features.status }).from(t.features).where(eq(t.features.id, f.id)).get();
+        return row?.status !== "running" && row?.status !== "waiting";
     }
 
     private showOnboarding(): void {
