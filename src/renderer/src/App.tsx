@@ -4,6 +4,7 @@ import type { StageConfigs } from "#shared/models.ts";
 import { AgentStreams } from "./agent-streams.tsx";
 import { StageCanvas } from "./canvas.ts";
 import { RunInspector } from "./inspector.tsx";
+import { fixingNodeIds, verifyLabel } from "./verify-view.ts";
 import { isWide, ModalBody } from "./modal.tsx";
 
 const STAGE_TITLES: Record<keyof StageConfigs, string> = { design: "Design", spec: "Behavior", verify: "Verify" };
@@ -23,10 +24,15 @@ export function App() {
         void window.arbiter.act(action);
     }, []);
 
-    // State from the orchestrator.
+    // State from the orchestrator. Update `latest.current.view` synchronously so
+    // `onFlow` events arriving in the same IPC tick never see stale `parallelNodes`.
     useEffect(() => {
-        void window.arbiter.getState().then(setView);
-        return window.arbiter.onState(setView);
+        const applyState = (next: ViewState) => {
+            latest.current.view = next;
+            setView(next);
+        };
+        void window.arbiter.getState().then(applyState);
+        return window.arbiter.onState(applyState);
     }, []);
 
     // v16's canvas, driven by the orchestrator's flow events. Created once the
@@ -45,6 +51,8 @@ export function App() {
                 editingStageKey: latest.current.editing,
                 designModels: latest.current.view?.designModels ?? [],
                 selectedNodeId: latest.current.inspecting,
+                fixingNodeIds: fixingNodeIds(latest.current.view?.verify),
+                verifyLabel: verifyLabel(latest.current.view?.verify),
             }),
             (key) => setEditingStageKey((cur) => (cur === key ? null : (key as keyof StageConfigs))),
             (node) => {
@@ -60,6 +68,8 @@ export function App() {
                 sc.sendLight(event.pairs, null, event.duration);
             } else if (event.kind === "return") {
                 sc.returnToDesign(v?.designModels ?? [], () => {});
+            } else if (event.kind === "sendBack") {
+                sc.sendBack(event.from, event.to);
             } else {
                 sc.reset();
                 if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, ["idea"]);
@@ -139,7 +149,7 @@ export function App() {
             {/* Full-Viewport Neural Stage Canvas */}
             <div ref={hostRef} className="relative flex-1 w-full min-h-[480px]">
                 <canvas ref={canvasRef} className="w-full h-full block" />
-                {inspecting && view.featureId ? <RunInspector nodeId={inspecting} liveRuns={view.agentRuns} close={() => setInspecting(null)} /> : null}
+                {inspecting && view.featureId ? <RunInspector nodeId={inspecting} liveRuns={view.agentRuns} verify={view.verify} close={() => setInspecting(null)} /> : null}
                 {editingStageKey ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
             </div>
 

@@ -27,6 +27,38 @@ export interface TrackNode {
     label: string;
 }
 
+export type Fault = "test" | "code" | "spec";
+
+/** One verifier pass: over a task, or (taskId "feature") over the merged feature. */
+export interface VerifyRound {
+    taskId: string;
+    taskTitle: string;
+    /** 1-based; counts every pass, also after a clarification reset the budget. */
+    round: number;
+    verifier: string;
+    verdict: "pass" | "fail";
+    summary: string;
+    findings: Array<{ fault: Fault; note: string }>;
+    at: number;
+}
+
+export interface VerifyTaskState {
+    taskId: string;
+    title: string;
+    status: "queued" | "running" | "verifying" | "done" | "failed";
+    /** Rounds used in the current budget, out of maxRounds; past it Arbiter asks you. */
+    round: number;
+    maxRounds: number;
+    /** Tracks re-running on the verifier's findings right now (empty otherwise). */
+    fixing: Array<"code" | "test">;
+}
+
+export interface VerifyState {
+    tasks: VerifyTaskState[];
+    /** Every round of the feature, oldest first. */
+    rounds: VerifyRound[];
+}
+
 export interface PermissionPrompt {
     id: string;
     agent: string;
@@ -46,6 +78,8 @@ export type ModalView =
     | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
     | {
           kind: "review";
+          /** What Pass would merge: the real changes on the feature branch, not the Stage-2 sketch. */
+          diff: ReviewDiff;
           protoName: string;
           protoHtml: string;
           designer: string;
@@ -74,6 +108,8 @@ export interface ViewState {
     /** Design nodes taking part in this run (v16 `state.designModels`). */
     designModels: string[];
     parallelNodes: TrackNode[];
+    /** The verifier's loop per task: rounds so far, findings, and which tracks are fixing now. */
+    verify: VerifyState;
     /** Node ids lit so far, so a reload repaints the canvas. */
     lit: string[];
     /** Permission and spec-gap prompts sit on top of whatever the stage shows. */
@@ -81,6 +117,13 @@ export interface ViewState {
     specGap: SpecGapPrompt | null;
     /** Agent runs whose streams the renderer joins through useChat. */
     agentRuns: AgentRunRef[];
+}
+
+export interface ReviewDiff {
+    files: Array<{ path: string; status: string; additions: number; deletions: number }>;
+    /** Unified diff against the base branch, cut at ~300 KB for the modal (the full patch is the "diff" artifact). */
+    patch: string;
+    truncated: boolean;
 }
 
 export interface AgentRunRef {
@@ -94,6 +137,8 @@ export interface AgentRunRef {
 export type FlowEvent =
     | { kind: "light"; pairs: Array<{ from: string; to: string }>; duration?: number }
     | { kind: "return" }
+    /** The verifier rejected tracks: v16's loop-back arc from the verify node to each one. */
+    | { kind: "sendBack"; from: string; to: string[] }
     | { kind: "reset" };
 
 /** Everything the renderer can ask the orchestrator to do. */

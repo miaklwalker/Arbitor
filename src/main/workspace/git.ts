@@ -109,6 +109,36 @@ export async function mergeInto(dir: string, branch: string, message: string): P
     }
 }
 
+export interface ChangedFile {
+    path: string;
+    /** git's letter: A added, M modified, D deleted, T type change. */
+    status: string;
+    additions: number;
+    deletions: number;
+}
+
+/** Everything a branch changes against `base`: per-file counts and the full patch. */
+export async function featureDiff(dir: string, base: string): Promise<{ files: ChangedFile[]; patch: string }> {
+    const range = `${base}...HEAD`;
+    const [names, counts, patch] = await Promise.all([
+        git(dir, ["diff", "--name-status", "--no-renames", range]),
+        git(dir, ["diff", "--numstat", "--no-renames", range]),
+        git(dir, ["diff", "--no-renames", "--no-color", range]),
+    ]);
+    const numbers = new Map(
+        counts.split("\n").filter(Boolean).map((line) => {
+            const [add = "0", del = "0", file = ""] = line.split("\t");
+            // Binary files show "-".
+            return [file, { additions: Number(add) || 0, deletions: Number(del) || 0 }] as const;
+        }),
+    );
+    const files = names.split("\n").filter(Boolean).map((line) => {
+        const [status = "M", file = ""] = line.split("\t");
+        return { path: file, status: status.slice(0, 1), ...(numbers.get(file) ?? { additions: 0, deletions: 0 }) };
+    });
+    return { files, patch };
+}
+
 export async function diffStat(dir: string, base: string): Promise<string> {
     return git(dir, ["diff", "--stat", `${base}...HEAD`]);
 }

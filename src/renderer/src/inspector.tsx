@@ -1,6 +1,6 @@
 import { useChat } from "@tanstack/ai-react";
 import { useEffect, useRef, useState } from "react";
-import type { AgentRunRef, RunSummary } from "#shared/contract.ts";
+import type { AgentRunRef, Fault, RunSummary, VerifyRound, VerifyState } from "#shared/contract.ts";
 import { inspectConnection } from "./agent-streams.tsx";
 
 /**
@@ -11,7 +11,7 @@ import { inspectConnection } from "./agent-streams.tsx";
 
 const STAGE_OF: Record<string, string> = { d: "Design", s: "Behavior", p: "Build & Test", v: "Verify" };
 
-export function RunInspector({ nodeId, liveRuns, close }: { nodeId: string; liveRuns: AgentRunRef[]; close: () => void }) {
+export function RunInspector({ nodeId, liveRuns, verify, close }: { nodeId: string; liveRuns: AgentRunRef[]; verify?: VerifyState; close: () => void }) {
     const [runs, setRuns] = useState<RunSummary[]>([]);
     const [picked, setPicked] = useState<string | null>(null);
     // Refetch whenever the set of live runs changes (a run started or ended).
@@ -42,6 +42,7 @@ export function RunInspector({ nodeId, liveRuns, close }: { nodeId: string; live
                     ✕
                 </button>
             </div>
+            {nodeId.startsWith("v_") && verify && verify.rounds.length > 0 ? <VerifyHistory verify={verify} /> : null}
             {runs.length > 1 ? (
                 <div className="flex flex-wrap gap-1.5 px-4 py-2.5 border-b border-[var(--border)] font-mono text-[11px]">
                     {runs.map((r, i) => (
@@ -63,6 +64,73 @@ export function RunInspector({ nodeId, liveRuns, close }: { nodeId: string; live
                 <p className="px-4 py-6 text-xs font-mono text-[var(--muted-foreground)]">no agent runs on this node yet</p>
             )}
         </aside>
+    );
+}
+
+const FAULT_ROUTE: Record<Fault, string> = {
+    code: "code → back to the builder",
+    test: "test → back to the test writer",
+    spec: "spec → asked you",
+};
+
+/** The verify loop at a glance: each round's verdict and where its findings went. Newest first. */
+function VerifyHistory({ verify }: { verify: VerifyState }) {
+    const [open, setOpen] = useState<string | null>(null);
+    const rounds = [...verify.rounds].reverse();
+    const fixing = verify.tasks.filter((t) => t.fixing.length > 0);
+    return (
+        <div className="px-4 py-3 border-b border-[var(--border)] space-y-2 max-h-[45%] overflow-y-auto text-xs">
+            {verify.tasks.map((t) =>
+                t.round > 0 ? (
+                    <div key={t.taskId} className="flex items-baseline justify-between font-mono text-[11px]">
+                        <span className="truncate">{t.title}</span>
+                        <span className="shrink-0 text-[var(--muted-foreground)]">
+                            {t.status === "done" ? "passed" : t.fixing.length ? `fixing ${t.fixing.join(" + ")}` : t.status === "verifying" ? "verifying" : t.status}
+                            {" · "}round {t.round}/{t.maxRounds}
+                        </span>
+                    </div>
+                ) : null,
+            )}
+            {fixing.length === 0 && verify.tasks.every((t) => t.round === 0) ? null : <div className="border-t border-[var(--border)]" />}
+            {rounds.map((r) => (
+                <RoundRow key={`${r.taskId}-${r.round}`} round={r} open={open === `${r.taskId}-${r.round}`} toggle={() => setOpen((o) => (o === `${r.taskId}-${r.round}` ? null : `${r.taskId}-${r.round}`))} />
+            ))}
+        </div>
+    );
+}
+
+function RoundRow({ round, open, toggle }: { round: VerifyRound; open: boolean; toggle: () => void }) {
+    const byFault = (["code", "test", "spec"] as const).map((fault) => ({ fault, notes: round.findings.filter((f) => f.fault === fault) })).filter((g) => g.notes.length);
+    return (
+        <div className="rounded-xl quiet-box px-3 py-2">
+            <button type="button" onClick={toggle} className="w-full flex items-baseline justify-between gap-2 text-left font-mono text-[11px]">
+                <span className="truncate">
+                    <span className={round.verdict === "pass" ? "text-[var(--foreground)]" : "text-[var(--muted-foreground)]"}>{round.verdict === "pass" ? "✓ passed" : "↺ sent back"}</span>
+                    <span className="text-[var(--muted-foreground)]">
+                        {" · "}
+                        {round.taskTitle} · round {round.round}
+                    </span>
+                </span>
+                <span className="shrink-0 text-[var(--muted-foreground)]">{byFault.map((g) => `${g.notes.length} ${g.fault}`).join(" · ")}</span>
+            </button>
+            {open ? (
+                <div className="mt-2 space-y-2">
+                    {round.summary ? <p className="leading-relaxed text-[var(--muted-foreground)]">{round.summary}</p> : null}
+                    {byFault.map((g) => (
+                        <div key={g.fault}>
+                            <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted-foreground)] mb-1">{FAULT_ROUTE[g.fault]}</div>
+                            <ul className="space-y-1.5">
+                                {g.notes.map((n) => (
+                                    <li key={n.note} className="leading-relaxed">
+                                        {n.note}
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
     );
 }
 
@@ -118,6 +186,10 @@ function RunTranscript({ run }: { run: RunSummary }) {
                         return null;
                 }
             })}
+            {run.active && parts.length > 0 ? (
+                // Models can go quiet for a minute or more (writing a long final answer); show it's alive.
+                <p className="font-mono text-[11px] text-[var(--muted-foreground)] animate-pulse">working…</p>
+            ) : null}
         </div>
     );
 }

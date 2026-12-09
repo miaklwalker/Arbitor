@@ -1,11 +1,21 @@
 import { describe, expect, it } from "vitest";
-import { fallbacksFor, resetMs } from "./orchestrator.ts";
+import { fallbacksFor, resetMs, verifyAllowance } from "./orchestrator.ts";
 
 describe("fallbacksFor", () => {
     it("tries the other subscription first", () => {
-        expect(fallbacksFor("Carbon").slice(0, 2)).toEqual(["Opus", "Sonnet"]);
+        expect(fallbacksFor("Carbon")[0]).toBe("Sonnet");
         expect(fallbacksFor("Sonnet")[0]).toBe("Carbon");
         expect(fallbacksFor("Carbon")).not.toContain("Carbon");
+    });
+    it("never reroutes onto the verifier's Opus", () => {
+        for (const key of ["Carbon", "Sonnet", "Neon", "Opus"]) expect(fallbacksFor(key)).not.toContain("Opus");
+    });
+});
+
+describe("verifyAllowance", () => {
+    it("is three passes per task plus the merged check", () => {
+        expect(verifyAllowance(1)).toBe(4);
+        expect(verifyAllowance(3)).toBe(10);
     });
 });
 

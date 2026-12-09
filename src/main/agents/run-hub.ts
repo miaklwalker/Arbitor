@@ -59,7 +59,7 @@ export class RunHub {
         const run = this.runs.get(runId);
         if (!run || run.done) return;
         run.done = true;
-        this.store?.ended(runId, run.chunks);
+        this.store?.ended(runId, coalesceChunks(run.chunks));
         for (const l of run.listeners) l.onEnd();
         run.listeners.clear();
         this.onChange();
@@ -124,4 +124,31 @@ export class RunHub {
             if (run) this.threads.set(run.threadId, (this.threads.get(run.threadId) ?? []).filter((r) => r !== oldest));
         }
     }
+}
+
+/** Delta chunks that can merge, and the field that names their stream. */
+const DELTAS: Record<string, string> = {
+    TEXT_MESSAGE_CONTENT: "messageId",
+    REASONING_MESSAGE_CONTENT: "messageId",
+    TOOL_CALL_ARGS: "toolCallId",
+};
+
+/**
+ * Joins runs of adjacent deltas for the same message or tool call into one
+ * chunk before a finished run is stored. A replay builds the same messages
+ * from far fewer rows (a long run streams thousands of one-word deltas).
+ */
+export function coalesceChunks(chunks: unknown[]): unknown[] {
+    const out: unknown[] = [];
+    for (const chunk of chunks) {
+        const c = chunk as Record<string, unknown>;
+        const key = DELTAS[String(c.type)];
+        const prev = out[out.length - 1] as Record<string, unknown> | undefined;
+        if (key && prev && prev.type === c.type && prev[key] === c[key] && typeof prev.delta === "string" && typeof c.delta === "string") {
+            out[out.length - 1] = { ...prev, delta: prev.delta + c.delta };
+        } else {
+            out.push(chunk);
+        }
+    }
+    return out;
 }

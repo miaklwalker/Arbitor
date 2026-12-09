@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { addWorktree, commitAll, git } from "./git.ts";
+import { addWorktree, commitAll, featureDiff, git } from "./git.ts";
 
 async function repo(): Promise<string> {
     const dir = await realpath(await mkdtemp(path.join(tmpdir(), "arbiter-git-")));
@@ -31,5 +31,21 @@ describe("addWorktree dependency sharing", () => {
         const dir = await repo();
         const wt = await addWorktree(dir, "t1", "arbiter/x/t1", "main");
         await expect(realpath(path.join(wt, "node_modules"))).rejects.toThrow();
+    });
+});
+
+describe("featureDiff", () => {
+    it("lists changed files with counts and the patch against the base", async () => {
+        const dir = await repo();
+        const wt = await addWorktree(dir, "f", "arbiter/f", "main");
+        await writeFile(path.join(wt, "a.txt"), "a\nb\n");
+        await writeFile(path.join(wt, "new.txt"), "n\n");
+        await commitAll(wt, "change");
+        const diff = await featureDiff(wt, "main");
+        expect(diff.files).toEqual([
+            { path: "a.txt", status: "M", additions: 1, deletions: 0 },
+            { path: "new.txt", status: "A", additions: 1, deletions: 0 },
+        ]);
+        expect(diff.patch).toContain("+b");
     });
 });

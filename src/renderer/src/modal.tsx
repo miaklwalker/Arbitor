@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Action, ModalView, PermissionPrompt, SpecGapPrompt } from "#shared/contract.ts";
+import { splitPatch } from "./diff-view.ts";
 
 /**
  * v16's centered modal contents, as JSX. Markup and classes follow
@@ -174,12 +175,78 @@ function ReviewCard({ modal, act }: { modal: Extract<ModalView, { kind: "review"
                 </span>
                 <span>v{modal.iteration}</span>
             </div>
-            <div className="rounded-xl p-5 quiet-box space-y-3">
-                <Mockup html={modal.protoHtml} className="h-[300px]" />
-                {modal.summary ? <p className="text-xs font-mono text-[var(--muted-foreground)] whitespace-pre-line">{modal.summary}</p> : null}
-            </div>
+            <ReviewBody modal={modal} />
             <ReviewControls modal={modal} act={act} />
         </div>
+    );
+}
+
+/**
+ * What Pass would merge: the real changes on the feature branch first, with the
+ * Stage-2 sketch one click away as the concept it was built from.
+ */
+function ReviewBody({ modal }: { modal: Extract<ModalView, { kind: "review" }> }) {
+    const files = modal.diff?.files ?? [];
+    const [view, setView] = useState<"changes" | "concept">(files.length ? "changes" : "concept");
+    const [openFile, setOpenFile] = useState<string | null>(null);
+    const sections = splitPatch(modal.diff?.patch ?? "");
+    const added = files.reduce((n, f) => n + f.additions, 0);
+    const removed = files.reduce((n, f) => n + f.deletions, 0);
+    return (
+        <div className="rounded-xl p-5 quiet-box space-y-3">
+            <div className="flex items-center justify-between text-xs font-mono">
+                <div className="flex gap-1.5">
+                    {(["changes", "concept"] as const).map((v) => (
+                        <button key={v} type="button" onClick={() => setView(v)} className={`px-3 py-0.5 rounded-full quiet-box ${view === v ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}>
+                            {v}
+                        </button>
+                    ))}
+                </div>
+                <span className="text-[var(--muted-foreground)]">
+                    {files.length} file{files.length === 1 ? "" : "s"} · +{added} −{removed}
+                </span>
+            </div>
+            {view === "concept" ? (
+                <Mockup html={modal.protoHtml} className="h-[300px]" />
+            ) : files.length === 0 ? (
+                <p className="text-xs font-mono text-[var(--muted-foreground)]">No recorded changes. Check branch {modal.branch} before passing.</p>
+            ) : (
+                <div className="max-h-[300px] overflow-y-auto space-y-1 font-mono text-[11px]">
+                    {files.map((f) => (
+                        <div key={f.path}>
+                            <button type="button" onClick={() => setOpenFile((o) => (o === f.path ? null : f.path))} className="w-full flex items-baseline justify-between gap-2 text-left px-2 py-1 rounded-md hover:bg-[var(--border)]/40">
+                                <span className="truncate">
+                                    <span className="text-[var(--muted-foreground)] inline-block w-4">{f.status}</span>
+                                    {f.path}
+                                </span>
+                                <span className="shrink-0 text-[var(--muted-foreground)]">
+                                    +{f.additions} −{f.deletions}
+                                </span>
+                            </button>
+                            {openFile === f.path ? <PatchView text={sections.get(f.path) ?? ""} /> : null}
+                        </div>
+                    ))}
+                    {modal.diff?.truncated ? <p className="px-2 pt-1 text-[var(--muted-foreground)]">diff cut for size; the full patch is on the branch</p> : null}
+                </div>
+            )}
+            {modal.summary ? <p className="text-xs font-mono text-[var(--muted-foreground)] whitespace-pre-line">{modal.summary}</p> : null}
+        </div>
+    );
+}
+
+/** One file's hunks, monochrome like the rest of v16: additions bright, removals dim. */
+function PatchView({ text }: { text: string }) {
+    if (!text) return <p className="px-2 py-1 text-[var(--muted-foreground)]">no text diff (binary or cut)</p>;
+    const lines = text.split("\n").filter((l) => !/^(diff --git|index |--- |\+\+\+ )/.test(l));
+    return (
+        <pre className="mx-2 my-1 px-3 py-2 rounded-md bg-[var(--background)]/60 overflow-x-auto leading-relaxed">
+            {lines.map((l, i) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: diff lines are positional
+                <div key={i} className={l.startsWith("+") ? "text-[var(--foreground)]" : l.startsWith("-") ? "text-[var(--muted-foreground)] opacity-70" : l.startsWith("@@") ? "text-[var(--muted-foreground)] opacity-60 pt-1" : "text-[var(--muted-foreground)]"}>
+                    {l || " "}
+                </div>
+            ))}
+        </pre>
     );
 }
 

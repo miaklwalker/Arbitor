@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
-import { desc, eq, inArray } from "drizzle-orm";
-import type { Action, FlowEvent, ModalView, Prototype, StageKey, TrackNode, ViewState } from "#shared/contract.ts";
+import { and, desc, eq, inArray, isNull, like } from "drizzle-orm";
+import type { Action, FlowEvent, ModalView, Prototype, ReviewDiff, StageKey, TrackNode, VerifyRound, VerifyState, ViewState } from "#shared/contract.ts";
 import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, MODELS, modelByKey, type StageConfigs } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
 import type { RunHub } from "../agents/run-hub.ts";
@@ -15,6 +15,17 @@ import * as P from "./prompts.ts";
 
 const V16_CHIPS = ["Lighter spacing", "Simpler layout", "Show status badges", "More keyboard-driven"];
 const MAX_VERIFY_LOOPS = 3;
+/**
+ * Verifier passes a feature may spend before it pauses, however the loop is
+ * reset by your answers: 3 per task plus one for the merged feature. Retry adds
+ * another round per task. Verify is Opus, so this is the usage ceiling.
+ */
+export function verifyAllowance(tasks: number): number {
+    return Math.max(4, tasks * 3 + 1);
+}
+
+/** The feature has used its verifier passes; it pauses until you look. */
+class VerifyBudgetError extends Error {}
 
 interface TaskState {
     id: string;
@@ -30,6 +41,11 @@ interface TaskState {
     buildSession?: string | undefined;
     testSession?: string | undefined;
     status: "queued" | "running" | "verifying" | "done" | "failed";
+    /** The verifier's passes over this task (shown in the Verify UI). */
+    rounds?: VerifyRound[];
+    /** Rounds used in the current budget (resets after you clarify). */
+    budgetUsed?: number;
+    fixing?: Array<"code" | "test">;
 }
 
 /** Everything needed to resume a feature after a restart (PLAN §8). */
@@ -57,6 +73,11 @@ interface Checkpoint {
     featureBranch?: string;
     summary?: string;
     diffStat?: string;
+    /** Full-suite verifier passes over the merged feature. */
+    featureRounds?: VerifyRound[];
+    /** Verifier passes spent, and how many this feature may spend before pausing. */
+    verifyRuns?: number;
+    verifyAllowance?: number;
     lit: string[];
     passed?: boolean;
     merged?: string;
@@ -102,6 +123,10 @@ export class Orchestrator {
     async init(): Promise<void> {
         const saved = this.d.db.select().from(t.settings).where(eq(t.settings.key, "stageConfigs")).get();
         if (saved) this.stageConfigs = saved.value as StageConfigs;
+        const limits = this.d.db.select().from(t.settings).where(eq(t.settings.key, "modelLimits")).get();
+        for (const [key, until] of Object.entries((limits?.value ?? {}) as Record<string, number>)) {
+            if (until > Date.now()) this.limited.set(key, until);
+        }
         const open = this.d.db
             .select()
             .from(t.features)
@@ -135,6 +160,7 @@ export class Orchestrator {
             modelKeys: MODELS.map((m) => m.key),
             designModels: f?.designModels.map(nodeId.design) ?? [],
             parallelNodes: f ? this.parallelNodes(f) : [],
+            verify: f ? this.verifyState(f) : { tasks: [], rounds: [] },
             lit: f?.lit ?? ["idea"],
             permission: this.d.broker.current(),
             specGap: this.specGap ? { id: this.specGap.id, question: this.specGap.question } : null,
@@ -391,26 +417,33 @@ export class Orchestrator {
             const specNode = nodeId.spec(f.specModel ?? "Carbon");
             this.light(this.parallelNodes(f).map((n) => ({ from: specNode, to: n.id })));
 
-            // Run tasks whose reservations don't overlap together; the rest wait their turn.
-            const running = new Map<string, Promise<void>>();
-            while (f.tasks.some((task) => task.status === "queued" || task.status === "running" || task.status === "verifying")) {
-                const queued = f.tasks.filter((task) => task.status === "queued");
-                const active = f.tasks.filter((task) => task.status === "running" || task.status === "verifying");
-                const reserve = (task: TaskState) => ({ id: task.id, files: [...task.files, ...task.testFiles] });
-                for (const pick of schedulable(queued.map(reserve), active.map(reserve))) {
-                    const task = f.tasks.find((x) => x.id === pick.id);
-                    if (!task) continue;
-                    task.status = "running";
-                    this.reserve(f, task);
-                    running.set(task.id, this.runTask(f, task).finally(() => running.delete(task.id)));
-                }
-                this.checkpoint();
-                if (running.size === 0) break;
-                await Promise.race(running.values());
-            }
-            if (f.tasks.some((task) => task.status === "failed")) throw new Error("A task couldn't be verified.");
-            await this.integrate();
+            await this.scheduleTasks(f);
         });
+    }
+
+    /**
+     * Runs queued tasks, together when their reservations don't overlap and in
+     * turn when they do, then integrates. A fresh split and a resume both come here.
+     */
+    private async scheduleTasks(f: Checkpoint): Promise<void> {
+        const running = new Map<string, Promise<void>>();
+        while (f.tasks.some((task) => task.status === "queued" || task.status === "running" || task.status === "verifying")) {
+            const queued = f.tasks.filter((task) => task.status === "queued");
+            const active = f.tasks.filter((task) => task.status === "running" || task.status === "verifying");
+            const reserve = (task: TaskState) => ({ id: task.id, files: [...task.files, ...task.testFiles] });
+            for (const pick of schedulable(queued.map(reserve), active.map(reserve))) {
+                const task = f.tasks.find((x) => x.id === pick.id);
+                if (!task) continue;
+                task.status = "running";
+                this.reserve(f, task);
+                running.set(task.id, this.runTask(f, task).finally(() => running.delete(task.id)));
+            }
+            this.checkpoint();
+            if (running.size === 0) break;
+            await Promise.race(running.values());
+        }
+        if (f.tasks.some((task) => task.status === "failed")) throw new Error("A task couldn't be verified.");
+        await this.integrate();
     }
 
     private async runTask(f: Checkpoint, task: TaskState): Promise<void> {
@@ -420,7 +453,12 @@ export class Orchestrator {
 
         for (let loop = 1; ; loop++) {
             task.status = "verifying";
+            task.budgetUsed = loop;
+            task.fixing = [];
             const verdict = await this.verifyTask(f, task);
+            task.rounds = [...(task.rounds ?? []), this.round(task.id, task.title, (task.rounds?.length ?? 0) + 1, verdict)];
+            this.checkpoint();
+            this.push();
             if (verdict.verdict === "pass") {
                 task.status = "done";
                 f.summary = [f.summary, verdict.summary].filter(Boolean).join("\n\n");
@@ -444,11 +482,29 @@ export class Orchestrator {
             }
             const codeNotes = notes("code");
             const testNotes = notes("test");
+            task.fixing = [...(codeNotes || gaps.length ? (["code"] as const) : []), ...(testNotes || gaps.length ? (["test"] as const) : [])];
+            task.status = "running";
+            this.d.emitFlow({ kind: "sendBack", from: nodeId.verify(f.verifier ?? this.verifierModel()), to: task.fixing.map((track) => `p_${track}_${task.id}`) });
             this.working(`verifier sent back ${task.title.toLowerCase()} · fixing`);
+            const before = await Promise.all([gitOps.git(buildDir, ["rev-parse", "HEAD"]), gitOps.git(testDir, ["rev-parse", "HEAD"])]);
             await Promise.all([
                 codeNotes || gaps.length ? this.runBuild(f, task, buildDir, codeNotes || "The spec was clarified; update the code to match.") : Promise.resolve(),
                 testNotes || gaps.length ? this.runTests(f, task, testDir, testNotes || "The spec was clarified; update the tests to match.") : Promise.resolve(),
             ]);
+            const after = await Promise.all([gitOps.git(buildDir, ["rev-parse", "HEAD"]), gitOps.git(testDir, ["rev-parse", "HEAD"])]);
+            if (before[0] === after[0] && before[1] === after[1]) {
+                // Nothing changed, so verifying again can only fail the same way (and spend the verifier's usage).
+                const answer = await this.askSpecGap(
+                    `"${task.title}" came back from the ${task.fixing.join(" and ")} track${task.fixing.length > 1 ? "s" : ""} with no changes, so verifying again would fail the same way:\n${verdict.findings.map((x) => `• (${x.fault}) ${x.note}`).join("\n")}\n\nHow should it proceed?`,
+                );
+                f.spec = `${f.spec}\n\n## Clarification\n${answer}`;
+                loop = 0;
+                const told = `The verifier's findings were:\n${verdict.findings.map((x) => `- (${x.fault}) ${x.note}`).join("\n")}\n\nYour last attempt changed nothing. The developer says: ${answer}`;
+                await Promise.all([
+                    task.fixing.includes("code") ? this.runBuild(f, task, buildDir, told) : Promise.resolve(),
+                    task.fixing.includes("test") ? this.runTests(f, task, testDir, told) : Promise.resolve(),
+                ]);
+            }
         }
     }
 
@@ -463,6 +519,7 @@ export class Orchestrator {
             }
             return this.d.runtime.run({
                 featureId: f.id, role: `build:${task.id}`, label: `${key} · code`, modelKey: key, cwd: dir, system, prompt,
+                writeScope: { patterns: task.files, outside: "ask" },
                 ...(task.buildSession ? { resumeSessionId: task.buildSession } : {}), signal: this.abort.signal,
             });
         });
@@ -482,6 +539,7 @@ export class Orchestrator {
             }
             return this.d.runtime.run({
                 featureId: f.id, role: `test:${task.id}`, label: `${key} · test`, modelKey: key, cwd: dir, system, prompt,
+                writeScope: { patterns: task.testFiles, outside: "deny" },
                 ...(task.testSession ? { resumeSessionId: task.testSession } : {}), signal: this.abort.signal,
             });
         });
@@ -493,7 +551,22 @@ export class Orchestrator {
     // ── 05 · Verify ──────────────────────────────────────────────────────────
 
     /** Merges the two tracks into a fresh worktree (dropping builder edits to test files) and has the verifier judge it. */
+    /** Counts one verifier pass; past the feature's allowance it pauses instead. */
+    private spendVerify(f: Checkpoint): void {
+        const allowed = f.verifyAllowance ?? verifyAllowance(f.tasks.length);
+        const used = f.verifyRuns ?? 0;
+        if (used >= allowed) {
+            throw new VerifyBudgetError(
+                `Verify has run ${used} times on this feature, its whole budget, so the run is paused before spending more Opus usage.\n\nOpen the Verify node to see each round's findings. Retry allows ${f.tasks.length} more pass${f.tasks.length === 1 ? "" : "es"}.`,
+            );
+        }
+        f.verifyRuns = used + 1;
+        f.verifyAllowance = allowed;
+        this.checkpoint();
+    }
+
     private async verifyTask(f: Checkpoint, task: TaskState) {
+        this.spendVerify(f);
         const verifier = this.verifierModel();
         f.verifier = verifier;
         const name = `${f.id}-${task.id}-verify`;
@@ -509,7 +582,7 @@ export class Orchestrator {
             await gitOps.git(dir, ["checkout", f.baseBranch, "--", file]).catch(() => gitOps.git(dir, ["rm", "-q", "-f", file]));
         }
         if (intrusions.length) await gitOps.commitAll(dir, `Drop build-track edits to reserved test files: ${intrusions.join(", ")}`);
-        await gitOps.mergeInto(dir, task.testBranch, `Merge test track: ${task.title}`);
+        await this.takeTestFiles(f, task, dir);
 
         this.working(`${verifier.toLowerCase()} verifying tests & feature code`);
         const parallel = this.parallelNodes(f).filter((n) => n.id.endsWith(`_${task.id}`));
@@ -524,6 +597,50 @@ export class Orchestrator {
         return result.data;
     }
 
+    /**
+     * Brings in only the test track's test files. The test track writes before
+     * the code exists, so it may leave stubs under src/; merging its branch
+     * whole would overwrite or conflict with the real implementation.
+     */
+    private async takeTestFiles(f: Checkpoint, task: TaskState, dir: string): Promise<void> {
+        const changes = (await gitOps.git(dir, ["diff", "--name-status", "--no-renames", `${f.baseBranch}...${task.testBranch}`]))
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => {
+                const [status = "", file = ""] = line.split("\t");
+                return { status, file };
+            });
+        const tests = changes.filter((c) => task.testFiles.some((p) => matches(p, c.file)));
+        const dropped = changes.filter((c) => !tests.includes(c)).map((c) => c.file);
+        for (const { status, file } of tests) {
+            if (status.startsWith("D")) await gitOps.git(dir, ["rm", "-q", "-f", "--ignore-unmatch", file]);
+            else await gitOps.git(dir, ["checkout", task.testBranch, "--", file]);
+        }
+        if (tests.length) {
+            const note = dropped.length ? `\n\nDropped test-track edits outside its test files: ${dropped.join(", ")}` : "";
+            await gitOps.commitAll(dir, `Test track: ${task.title}${note}`);
+        }
+        if (dropped.length) this.d.log(`[orchestrator] ${task.title}: dropped test-track edits outside test files: ${dropped.join(", ")}`);
+    }
+
+    private round(taskId: string, taskTitle: string, round: number, data: { verdict: "pass" | "fail"; summary: string; findings: VerifyRound["findings"] }): VerifyRound {
+        return { taskId, taskTitle, round, verifier: this.need().verifier ?? this.verifierModel(), verdict: data.verdict, summary: data.summary, findings: data.findings, at: Date.now() };
+    }
+
+    private verifyState(f: Checkpoint): VerifyState {
+        return {
+            tasks: f.tasks.map((task) => ({
+                taskId: task.id,
+                title: task.title,
+                status: task.status,
+                round: task.budgetUsed ?? 0,
+                maxRounds: MAX_VERIFY_LOOPS,
+                fixing: task.fixing ?? [],
+            })),
+            rounds: [...f.tasks.flatMap((task) => task.rounds ?? []), ...(f.featureRounds ?? [])].sort((a, b) => a.at - b.at),
+        };
+    }
+
     private verifierModel(): string {
         const key = this.stageConfigs.verify.find((k) => modelByKey(k).opusClass) ?? this.stageConfigs.verify[0];
         return key ?? "Opus";
@@ -533,6 +650,7 @@ export class Orchestrator {
     private async integrate(): Promise<void> {
         const f = this.need();
         f.stage = "verify";
+        this.spendVerify(f);
         const verifier = this.verifierModel();
         const branch = `arbiter/${f.id}`;
         f.featureBranch = branch;
@@ -548,7 +666,11 @@ export class Orchestrator {
             const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite." });
             const result = await this.d.runtime.run({ featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
             await gitOps.git(dir, ["reset", "-q", "--hard"]);
+            f.featureRounds = [...(f.featureRounds ?? []), this.round("feature", "Whole feature", (f.featureRounds?.length ?? 0) + 1, result.data)];
+            this.push();
             if (result.data.verdict === "fail") {
+                // Every task goes back: arcs from the verifier to all track nodes.
+                this.d.emitFlow({ kind: "sendBack", from: nodeId.verify(verifier), to: this.parallelNodes(f).map((n) => n.id) });
                 const answer = await this.askSpecGap(`The merged feature fails verification:\n${result.data.findings.map((x) => `• (${x.fault}) ${x.note}`).join("\n")}\n\nHow should it proceed?`);
                 f.spec = `${f.spec}\n\n## Clarification\n${answer}`;
                 for (const task of f.tasks) task.status = "queued";
@@ -557,6 +679,8 @@ export class Orchestrator {
             f.summary = result.data.summary;
         }
         f.diffStat = await gitOps.diffStat(dir, f.baseBranch).catch(() => "");
+        const diff = await gitOps.featureDiff(dir, f.baseBranch).catch(() => ({ files: [], patch: "" }));
+        this.artifact(f, "diff", { branch, base: f.baseBranch, ...diff });
         await gitOps.removeWorktree(f.repo, dir);
         for (const task of f.tasks) await this.removeTaskWorktrees(f, task);
         this.d.db.update(t.features).set({ branch }).where(eq(t.features.id, f.id)).run();
@@ -576,6 +700,7 @@ export class Orchestrator {
         const proto = this.picked(f);
         this.modal = {
             kind: "review",
+            diff: this.reviewDiff(f),
             protoName: proto.name,
             protoHtml: proto.html,
             designer: proto.modelKey,
@@ -590,6 +715,19 @@ export class Orchestrator {
             reflection,
         };
         this.push();
+    }
+
+    /** The latest integrated diff, from its artifact so a resumed Review has it too. */
+    private reviewDiff(f: Checkpoint): ReviewDiff {
+        const row = this.d.db
+            .select({ data: t.artifacts.data })
+            .from(t.artifacts)
+            .where(and(eq(t.artifacts.featureId, f.id), eq(t.artifacts.kind, "diff")))
+            .orderBy(desc(t.artifacts.createdAt))
+            .get();
+        const data = (row?.data ?? { files: [], patch: "" }) as { files: ReviewDiff["files"]; patch: string };
+        const limit = 300_000;
+        return { files: data.files, patch: data.patch.slice(0, limit), truncated: data.patch.length > limit };
     }
 
     /** Pass is your merge click: the feature branch merges into the project's base branch locally. Nothing is pushed. */
@@ -690,6 +828,8 @@ export class Orchestrator {
     private async resume(): Promise<void> {
         const f = this.need();
         this.abort = new AbortController();
+        // Paused on the verify budget: Retry is your OK to spend one more pass per task.
+        if ((f.verifyRuns ?? 0) >= (f.verifyAllowance ?? Number.POSITIVE_INFINITY)) f.verifyAllowance = (f.verifyRuns ?? 0) + Math.max(1, f.tasks.length);
         if (f.step === "waiting") {
             this.moving = false;
             if (f.stage === "design") return this.showDesign();
@@ -711,11 +851,13 @@ export class Orchestrator {
         const f = this.need();
         f.stage = "parallel";
         this.working("parallel clean-room · resuming");
-        for (const task of f.tasks.filter((x) => x.status === "queued")) {
-            task.status = "running";
-            await this.runTask(f, task);
-        }
-        await this.integrate();
+        // Reservations from before the restart belong to agents that no longer run.
+        this.d.db
+            .update(t.fileReservations)
+            .set({ releasedAt: new Date() })
+            .where(and(like(t.fileReservations.taskId, `${f.id}-%`), isNull(t.fileReservations.releasedAt)))
+            .run();
+        await this.scheduleTasks(f);
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────
@@ -836,6 +978,8 @@ export class Orchestrator {
             } catch (err) {
                 if (!(err instanceof QuotaError)) throw err;
                 this.limited.set(k, Date.now() + resetMs(err.message));
+                // Survives restarts: an 87-hour reset shouldn't be rediscovered on every launch.
+                this.setSetting("modelLimits", Object.fromEntries(this.limited));
                 this.d.log(`[orchestrator] ${k} out of usage; rerouting`);
                 last = err;
             }
@@ -851,6 +995,7 @@ export class Orchestrator {
             if (this.abort.signal.aborted) return;
             const message = err instanceof QuotaError
                 ? `${err.message}\n\nThe run is paused. Start it again once the limit resets, or switch this stage to another model.`
+                : err instanceof VerifyBudgetError ? err.message
                 : err instanceof Error ? err.message : String(err);
             this.d.log(`[orchestrator] ${message}`);
             if (this.feature) {
@@ -868,10 +1013,14 @@ export class Orchestrator {
     }
 }
 
-/** Reroute order when `key` is out of usage: the other subscription first, then the rest. */
+/**
+ * Reroute order when `key` is out of usage: the other subscription first, then the rest.
+ * Never an Opus-class model: those are the verifier's, and rerouting worker tracks
+ * onto them is how a quota outage turns into an Opus bill. Out of options → pause.
+ */
 export function fallbacksFor(key: string): string[] {
     const provider = modelByKey(key)?.provider;
-    const others = MODELS.filter((m) => m.key !== key);
+    const others = MODELS.filter((m) => m.key !== key && !m.opusClass);
     return [...others.filter((m) => m.provider !== provider), ...others.filter((m) => m.provider === provider)].map((m) => m.key);
 }
 
