@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { Action, StageKey, ViewState } from "#shared/contract.ts";
 import { PROVIDER_LABELS, type Provider } from "#shared/models.ts";
 import { AgentStreams } from "./agent-streams.tsx";
-import { STAGES, StageCanvas } from "./canvas.ts";
+import { type CanvasNodeTarget, STAGES, StageCanvas } from "./canvas.ts";
 import { HistoryPanel } from "./history-panel.tsx";
 import { RunInspector } from "./inspector.tsx";
-import { activeNodeIds, waitingNodeIds } from "./active-nodes.ts";
+import { activeNodeIds, type NodeTimerState, reconcileNodeTimers, waitingNodeIds } from "./active-nodes.ts";
+import { formatDuration, heldElapsedMs } from "./run-duration.ts";
 import { verifyLabel } from "./verify-view.ts";
 import { isWide, ModalBody } from "./modal.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
@@ -19,11 +20,51 @@ export function App() {
     const [historyOpen, setHistoryOpen] = useState(false);
     const [expandedPanel, setExpandedPanel] = useState<string>();
     const [inspecting, setInspecting] = useState<string | null>(null);
+    const [now, setNow] = useState(() => Date.now());
+    const [nodeTargets, setNodeTargets] = useState<CanvasNodeTarget[]>([]);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const hostRef = useRef<HTMLDivElement>(null);
     const stageCanvas = useRef<StageCanvas | null>(null);
-    const latest = useRef<{ view: ViewState | null; editing: string | null; inspecting: string | null }>({ view: null, editing: null, inspecting: null });
-    latest.current = { view, editing: editingStageKey, inspecting };
+    const timersRef = useRef<Map<string, NodeTimerState>>(new Map());
+    const fetchedRunsRef = useRef<Set<string>>(new Set());
+    const reconciledViewRef = useRef<ViewState | null>(null);
+    const prevFeatureRef = useRef<string | null>(null);
+    const latest = useRef<{ view: ViewState | null; editing: string | null; inspecting: string | null; nodeElapsed: Record<string, string> }>({
+        view: null,
+        editing: null,
+        inspecting: null,
+        nodeElapsed: {},
+    });
+
+    const toggleInspect = useCallback((nodeId: string) => {
+        setEditingStageKey(null);
+        setInspecting((cur) => (cur === nodeId ? null : nodeId));
+    }, []);
+
+    if (view !== reconciledViewRef.current) {
+        reconciledViewRef.current = view;
+        if (!view) {
+            timersRef.current = new Map();
+            fetchedRunsRef.current.clear();
+            prevFeatureRef.current = null;
+        } else {
+            if (view.featureId !== prevFeatureRef.current) {
+                timersRef.current = new Map();
+                fetchedRunsRef.current.clear();
+                prevFeatureRef.current = view.featureId;
+            }
+            timersRef.current = reconcileNodeTimers(timersRef.current, view, Date.now());
+        }
+    }
+
+    const activeIds = view ? activeNodeIds(view) : [];
+    const waitingIds = view ? waitingNodeIds(view) : [];
+    const hasLiveNodes = activeIds.length > 0 || waitingIds.length > 0;
+    const nodeElapsed: Record<string, string> = {};
+    for (const [id, entry] of timersRef.current) {
+        nodeElapsed[id] = formatDuration(heldElapsedMs(entry.startedAt, now, entry.holds));
+    }
+    latest.current = { view, editing: editingStageKey, inspecting, nodeElapsed };
 
     const act = useCallback((action: Action) => {
         void window.arbiter.act(action);
@@ -60,14 +101,13 @@ export function App() {
                     selectedNodeId: latest.current.inspecting,
                     activeNodeIds: v ? activeNodeIds(v) : [],
                     waitingNodeIds: v ? waitingNodeIds(v) : [],
+                    nodeElapsed: latest.current.nodeElapsed,
                     verifyLabel: verifyLabel(v?.verify),
                 };
             },
             (key) => setEditingStageKey((cur) => (cur === key ? null : key)),
-            (node) => {
-                setEditingStageKey(null);
-                setInspecting((cur) => (cur === node ? null : node));
-            },
+            toggleInspect,
+            () => setNodeTargets(stageCanvas.current?.interactiveTargets() ?? []),
         );
         stageCanvas.current = sc;
         const offFlow = window.arbiter.onFlow((event) => {
@@ -84,16 +124,78 @@ export function App() {
                 if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, ["idea"], v.workflowSteps);
             }
         });
-        if (latest.current.view) sc.buildGraph(latest.current.view.stageConfigs, latest.current.view.parallelNodes, latest.current.view.lit, latest.current.view.workflowSteps);
+        if (latest.current.view) {
+            sc.buildGraph(latest.current.view.stageConfigs, latest.current.view.parallelNodes, latest.current.view.lit, latest.current.view.workflowSteps);
+            setNodeTargets(sc.interactiveTargets());
+        }
         return () => {
             offFlow();
             sc.destroy();
         };
-    }, [ready]);
+    }, [ready, toggleInspect]);
+
+    const nodeElapsedKey = Object.entries(nodeElapsed).map(([id, value]) => `${id}:${value}`).join(",");
+    const transitionKey = `${activeIds.join(",")}|${waitingIds.join(",")}`;
 
     useEffect(() => {
-        if (view) stageCanvas.current?.buildGraph(view.stageConfigs, view.parallelNodes, view.lit, view.workflowSteps);
+        if (!view) return;
+        stageCanvas.current?.buildGraph(view.stageConfigs, view.parallelNodes, view.lit, view.workflowSteps);
     }, [view]);
+
+    // biome-ignore lint/correctness/useExhaustiveDependencies: refresh overlay targets when view or elapsed label width changes
+    useEffect(() => {
+        if (!view) return;
+        setNodeTargets(stageCanvas.current?.interactiveTargets() ?? []);
+    }, [view, nodeElapsedKey]);
+
+    useEffect(() => {
+        if (!hasLiveNodes) return;
+        setNow(Date.now());
+        const interval = setInterval(() => setNow(Date.now()), 1000);
+        return () => clearInterval(interval);
+    }, [hasLiveNodes]);
+
+    // biome-ignore lint/correctness/useExhaustiveDependencies: snap displayed clock on active/waiting transitions without resetting the 1s interval
+    useEffect(() => {
+        if (hasLiveNodes) setNow(Date.now());
+    }, [transitionKey]);
+
+    useEffect(() => {
+        if (!view?.featureId) return;
+        for (const [id, entry] of timersRef.current) {
+            if (entry.hasAuthoritativeStart) continue;
+            const fetchKey = `${view.featureId}:${id}:${entry.runSignature}`;
+            if (fetchedRunsRef.current.has(fetchKey)) continue;
+            fetchedRunsRef.current.add(fetchKey);
+            void window.arbiter.listRuns(id).then((runs) => {
+                if (latest.current.view?.featureId !== view.featureId) return;
+                const activeStarts = runs
+                    .filter((run) => run.nodeId === id && run.active)
+                    .map((run) => run.startedAt)
+                    .filter((value) => Number.isFinite(value));
+                if (activeStarts.length === 0) return;
+                const earliest = Math.min(...activeStarts);
+                const current = timersRef.current.get(id);
+                if (current) {
+                    current.startedAt = earliest;
+                    current.hasAuthoritativeStart = true;
+                    setNow(Date.now());
+                }
+            });
+        }
+    }, [view]);
+
+    useEffect(() => {
+        if (!inspecting) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key === "Escape") {
+                event.preventDefault();
+                setInspecting(null);
+            }
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, [inspecting]);
 
     // A new modal always shows itself (v16 showCenteredModal resets peeking).
     const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}` : "";
@@ -189,7 +291,64 @@ export function App() {
             {/* Full-Viewport Neural Stage Canvas */}
             <div ref={hostRef} className="relative flex-1 w-full min-h-[480px]">
                 <canvas ref={canvasRef} className="w-full h-full block" />
-                {inspecting && view.featureId ? <RunInspector nodeId={inspecting} liveRuns={view.agentRuns} verify={view.verify} close={() => setInspecting(null)} /> : null}
+                <div className="pointer-events-none absolute inset-0" aria-hidden={!overlayHidden}>
+                    {nodeTargets.map((target) => {
+                        const isSelected = inspecting === target.id;
+                        const stateText = target.waiting
+                            ? `waiting ${target.elapsed ?? ""}`.trim()
+                            : target.active
+                              ? `running ${target.elapsed ?? ""}`.trim()
+                              : "completed";
+                        return (
+                            <Fragment key={target.id}>
+                                <button
+                                    type="button"
+                                    tabIndex={overlayHidden ? 0 : -1}
+                                    aria-pressed={isSelected}
+                                    aria-label={`${target.label} node (${stateText})`}
+                                    onClick={() => toggleInspect(target.id)}
+                                    onMouseEnter={() => stageCanvas.current?.setHoveredNode(target.id)}
+                                    onMouseLeave={() => stageCanvas.current?.setHoveredNode(null)}
+                                    style={{
+                                        left: target.marker.x - 16,
+                                        top: target.marker.y - 16,
+                                        width: 32,
+                                        height: 32,
+                                    }}
+                                    className="pointer-events-auto absolute rounded-full bg-transparent border-0 p-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--foreground)]/75"
+                                />
+                                {target.capsule ? (
+                                    <button
+                                        type="button"
+                                        tabIndex={overlayHidden ? 0 : -1}
+                                        aria-pressed={isSelected}
+                                        aria-label={`${target.label} · ${stateText}`}
+                                        onClick={() => toggleInspect(target.id)}
+                                        onMouseEnter={() => stageCanvas.current?.setHoveredNode(target.id)}
+                                        onMouseLeave={() => stageCanvas.current?.setHoveredNode(null)}
+                                        style={{
+                                            left: target.capsule.x,
+                                            top: target.capsule.y,
+                                            width: target.capsule.w,
+                                            height: target.capsule.h,
+                                        }}
+                                        className="pointer-events-auto absolute rounded-full bg-transparent border-0 p-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--foreground)]/75"
+                                    />
+                                ) : null}
+                            </Fragment>
+                        );
+                    })}
+                </div>
+                {inspecting && view.featureId ? (
+                    <RunInspector
+                        nodeId={inspecting}
+                        liveRuns={view.agentRuns}
+                        verify={view.verify}
+                        now={now}
+                        holds={timersRef.current.get(inspecting)?.holds}
+                        close={() => setInspecting(null)}
+                    />
+                ) : null}
                 {editingStageKey ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
             </div>
 

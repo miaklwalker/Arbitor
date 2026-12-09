@@ -1,4 +1,5 @@
 import type { AgentRunRef, PermissionPrompt, SpecGapPrompt, VerifyState } from "#shared/contract.ts";
+import type { HoldInterval } from "./run-duration.ts";
 import { fixingNodeIds } from "./verify-view.ts";
 
 export interface ActiveNodesInput {
@@ -78,4 +79,82 @@ export function rippleTelemetry(timeSec: number, baseRadius: number, phaseOffset
         };
     });
     return { breath, haloRadius, haloAlpha: 0.25 + 0.14 * breath, coreAlpha: 0.65 + 0.35 * breath, rings };
+}
+
+export interface NodeTimerState {
+    startedAt: number;
+    holds: HoldInterval[];
+    waiting: boolean;
+    runSignature: string;
+    hasAuthoritativeStart: boolean;
+}
+
+function earliestRunStartedAt(agentRuns: AgentRunRef[], nodeId: string, featureId: string | null): { startedAt: number | undefined; runSignature: string } {
+    const matching = agentRuns.filter(
+        (run) => run.nodeId === nodeId && run.active && (run.featureId === undefined || run.featureId === featureId),
+    );
+    const runSignature = matching.map((run) => run.runId).sort().join(",");
+    const starts = matching
+        .map((run) => (run as AgentRunRef & { startedAt?: unknown }).startedAt)
+        .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+    return {
+        startedAt: starts.length > 0 ? Math.min(...starts) : undefined,
+        runSignature,
+    };
+}
+
+/**
+ * Reconciles per-node start times and hold intervals across active/waiting transitions.
+ * When a node enters waiting, an open hold starts at `now`; when it resumes active, the open hold closes at `now`.
+ */
+export function reconcileNodeTimers(
+    prev: ReadonlyMap<string, NodeTimerState>,
+    input: ActiveNodesInput,
+    now: number,
+): Map<string, NodeTimerState> {
+    const active = new Set(activeNodeIds(input));
+    const waiting = new Set(waitingNodeIds(input));
+    const tracked = new Set([...active, ...waiting]);
+    const next = new Map<string, NodeTimerState>();
+
+    for (const id of tracked) {
+        const isWaiting = waiting.has(id);
+        const { startedAt: refStart, runSignature } = earliestRunStartedAt(input.agentRuns, id, input.featureId);
+        const existing = prev.get(id);
+
+        if (!existing) {
+            next.set(id, {
+                startedAt: refStart ?? now,
+                holds: isWaiting ? [{ start: now, end: null }] : [],
+                waiting: isWaiting,
+                runSignature,
+                hasAuthoritativeStart: refStart !== undefined,
+            });
+            continue;
+        }
+
+        const holds = existing.holds.map((hold) => ({ ...hold }));
+        if (!existing.waiting && isWaiting) {
+            holds.push({ start: now, end: null });
+        } else if (existing.waiting && !isWaiting) {
+            for (let i = holds.length - 1; i >= 0; i--) {
+                const hold = holds[i];
+                if (hold && hold.end === null) {
+                    hold.end = now;
+                    break;
+                }
+            }
+        }
+
+        const runChanged = runSignature !== "" && runSignature !== existing.runSignature;
+        next.set(id, {
+            startedAt: refStart ?? existing.startedAt,
+            holds,
+            waiting: isWaiting,
+            runSignature: runSignature || existing.runSignature,
+            hasAuthoritativeStart: refStart !== undefined ? true : runChanged ? false : existing.hasAuthoritativeStart,
+        });
+    }
+
+    return next;
 }
