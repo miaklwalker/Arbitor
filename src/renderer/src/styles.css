@@ -70,3 +70,9 @@
 
 /* Tailwind v4 resets buttons to the default cursor; v16 (Tailwind v3) used a pointer. */
 button { cursor: pointer; }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse {
+    animation: none;
+  }
+}
