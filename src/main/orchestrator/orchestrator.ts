@@ -5,6 +5,7 @@ import { and, desc, eq, inArray, isNull, like } from "drizzle-orm";
 import type { AccountStatus, Action, FlowEvent, ModalView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState } from "#shared/contract.ts";
 import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, MODELS, modelByKey, type StageConfigs } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
+import { SPLIT_NODE } from "../agents/nodes.ts";
 import type { RunHub } from "../agents/run-hub.ts";
 import { type AgentRuntime, QuotaError } from "../agents/runtime.ts";
 import type { Db } from "../db/client.ts";
@@ -14,6 +15,7 @@ import { matches, schedulable } from "../workspace/reservations.ts";
 import { detectAccounts as defaultDetect, scanRepo as defaultScan } from "../onboarding/index.ts";
 import { CALIBRATION_QUESTIONS, initialOnboarding, type OnboardingEvent, type OnboardingState, reduceOnboarding, restoreOnboarding, serializeDraft } from "../onboarding/onboarding.ts";
 import * as P from "./prompts.ts";
+import { resolveTargetNode, routeVerifyFindings, upstreamTargets } from "./return-targets.ts";
 
 const V16_CHIPS = ["Lighter spacing", "Simpler layout", "Show status badges", "More keyboard-driven"];
 const MAX_VERIFY_LOOPS = 3;
@@ -28,6 +30,13 @@ export function verifyAllowance(tasks: number): number {
 
 /** The feature has used its verifier passes; it pauses until you look. */
 class VerifyBudgetError extends Error {}
+
+/** Raised inside a parallel task when the verifier routes work back to an earlier stage node. */
+class StageReturnSignal extends Error {
+    constructor(readonly target: { stage: "design" | "spec"; from: string; modelKeys: string[]; feedback: string }) {
+        super("stage-return");
+    }
+}
 
 interface TaskState {
     id: string;
@@ -48,6 +57,8 @@ interface TaskState {
     /** Rounds used in the current budget (resets after you clarify). */
     budgetUsed?: number;
     fixing?: Array<"code" | "test">;
+    /** Pending targeted track feedback (e.g. from merged feature verification). */
+    fixFeedback?: { code?: string; test?: string };
 }
 
 /** Everything needed to resume a feature after a restart (PLAN §8). */
@@ -62,10 +73,13 @@ interface Checkpoint {
     /** Which step of the stage we are in; waiting steps resume by re-showing the modal. */
     step: "working" | "waiting";
     designModels: string[];
+    /** When set, only these Design model keys re-run while other design nodes keep their prototypes. */
+    designTargets?: string[];
     prototypes: Prototype[];
     pickedProtoId?: string;
     revisionFeedback: string;
     specModel?: string;
+    specFeedback?: string;
     spec?: string;
     decision?: { id: string; question: string; options: Array<{ id: string; label: string; summary: string; html: string }> };
     behaviorChoice?: string;
@@ -81,6 +95,7 @@ interface Checkpoint {
     verifyRuns?: number;
     verifyAllowance?: number;
     lit: string[];
+    fixingNodes?: string[];
     passed?: boolean;
     merged?: string;
 }
@@ -182,6 +197,7 @@ export class Orchestrator {
             parallelNodes: f ? this.parallelNodes(f) : [],
             verify: f ? this.verifyState(f) : { tasks: [], rounds: [] },
             lit: f?.lit ?? ["idea"],
+            ...(f?.fixingNodes?.length ? { fixingNodes: f.fixingNodes } : {}),
             permission: this.d.broker.current(),
             specGap: this.specGap ? { id: this.specGap.id, question: this.specGap.question } : null,
             agentRuns: this.d.hub.refs(),
@@ -486,29 +502,42 @@ export class Orchestrator {
 
     private async runDesign(): Promise<void> {
         const f = this.need();
-        this.working("design arena · generating 3 prototypes per model");
-        if (f.iteration === 1) this.light(f.designModels.map((k) => ({ from: "idea", to: nodeId.design(k) })));
+        const targets = f.designTargets?.length ? f.designTargets : f.designModels;
+        this.working(f.designTargets?.length ? `design arena · revising ${targets.join(", ")}` : "design arena · generating 3 prototypes per model");
+        if (f.iteration === 1 && !f.designTargets?.length) this.light(f.designModels.map((k) => ({ from: "idea", to: nodeId.design(k) })));
         const scratch = await this.scratch(f, "design");
         await this.guard(async () => {
             const previous = f.prototypes.map((p) => p.name);
+            const actualModels = [...targets];
             const results = await Promise.all(
-                f.designModels.map((slotKey, i) => {
+                targets.map((slotKey, tIdx) => {
+                    const slotIndex = f.designModels.indexOf(slotKey);
                     const { system, prompt } = P.designPrompt({ idea: f.idea, repo: f.repo, feedback: f.revisionFeedback, previous });
                     const fallbacks = [...this.stageConfigs.design, ...fallbacksFor(slotKey)].filter((k) => !f.designModels.includes(k));
                     return this.routed(slotKey, fallbacks, (key) => {
-                        if (f.designModels[i] !== key) {
-                            f.designModels[i] = key;
+                        actualModels[tIdx] = key;
+                        if (slotIndex >= 0 && f.designModels[slotIndex] !== key) {
+                            f.designModels[slotIndex] = key;
                             f.lit = ["idea", ...f.designModels.map(nodeId.design)];
+                            if (f.fixingNodes?.length) {
+                                f.fixingNodes = f.fixingNodes.map((id) => (id === nodeId.design(slotKey) ? nodeId.design(key) : id));
+                            }
                             this.push();
                         }
                         return this.d.runtime.run({ featureId: f.id, role: `design:${key}`, label: `${key} · design`, modelKey: key, cwd: scratch, system, prompt, schema: P.prototypesSchema, signal: this.abort.signal });
                     });
                 }),
             );
-            let n = 0;
-            f.prototypes = results.flatMap((r, i) =>
-                r.data.prototypes.map((p) => ({ id: randomUUID().slice(0, 8), tag: String(++n).padStart(2, "0"), name: p.name, pitch: p.pitch, html: p.html, modelKey: f.designModels[i] ?? "" })),
-            );
+            const generated = results.flatMap((r, tIdx) => {
+                const modelKey = actualModels[tIdx] ?? "";
+                return r.data.prototypes.map((p) => ({ id: randomUUID().slice(0, 8), tag: "", name: p.name, pitch: p.pitch, html: p.html, modelKey }));
+            });
+            const replaced = new Set([...targets, ...actualModels]);
+            const combined = f.designTargets?.length ? [...f.prototypes.filter((p) => !replaced.has(p.modelKey)), ...generated] : generated;
+            f.prototypes = combined.map((p, idx) => ({ ...p, tag: String(idx + 1).padStart(2, "0") }));
+            if (f.pickedProtoId && !f.prototypes.some((p) => p.id === f.pickedProtoId)) f.pickedProtoId = undefined;
+            f.designTargets = undefined;
+            f.fixingNodes = undefined;
             this.artifact(f, "prototype", f.prototypes);
             f.stage = "design";
             this.waiting(f.iteration > 1 ? "design arena · revised prototypes" : "design arena · choose prototype");
@@ -543,11 +572,22 @@ export class Orchestrator {
         const specModel = f.specModel ?? "Carbon";
         const scratch = await this.scratch(f, "behavior");
         await this.guard(async () => {
-            const { system, prompt } = P.behaviorPrompt({ idea: f.idea, repo: f.repo, protoName: proto.name, protoHtml: proto.html, feedback: f.revisionFeedback });
+            const targets = upstreamTargets(f, "spec");
+            const feedback = [f.revisionFeedback, f.specFeedback].filter(Boolean).join("\n\n");
+            const { system, prompt } = P.behaviorPrompt({ idea: f.idea, repo: f.repo, protoName: proto.name, protoHtml: proto.html, feedback, targets });
             const result = await this.routed(specModel, [...this.stageConfigs.spec, ...fallbacksFor(specModel)], (key) => {
                 f.specModel = key;
                 return this.d.runtime.run({ featureId: f.id, role: "behavior", label: `${key} · behavior`, modelKey: key, cwd: scratch, system, prompt, schema: P.behaviorSchema, signal: this.abort.signal });
             });
+            if (result.data.sendBack) {
+                const target = resolveTargetNode(result.data.sendBack.nodeId, targets) ?? targets.find((t) => t.nodeId === nodeId.design(proto.modelKey)) ?? targets[0];
+                if (target?.stage === "design" && target.modelKey) {
+                    return await this.returnToDesignNodes(f, nodeId.spec(f.specModel ?? specModel), [target.modelKey], result.data.sendBack.reason);
+                }
+            }
+            if (!result.data.spec || !result.data.decision) throw new Error("Behavior agent returned no spec or decision.");
+            f.specFeedback = undefined;
+            f.fixingNodes = undefined;
             f.spec = result.data.spec;
             f.decision = {
                 id: randomUUID().slice(0, 8),
@@ -593,12 +633,21 @@ export class Orchestrator {
         this.working("parallel clean-room · splitting into tasks");
         await this.guard(async () => {
             const scratch = await this.scratch(f, "split");
+            const targets = upstreamTargets(f, "split");
             const split = await this.routed(DEFAULT_TRACKS.split, fallbacksFor(DEFAULT_TRACKS.split), (key) =>
                 this.d.runtime.run({
                     featureId: f.id, role: "split", label: `${key} · split`, modelKey: key, cwd: scratch,
-                    ...P.splitPrompt({ spec: f.spec ?? "", repo: f.repo }), schema: P.splitSchema, signal: this.abort.signal,
+                    ...P.splitPrompt({ spec: f.spec ?? "", repo: f.repo, targets }), schema: P.splitSchema, signal: this.abort.signal,
                 }),
             );
+            if (split.data.sendBack) {
+                const target = resolveTargetNode(split.data.sendBack.nodeId, targets) ?? targets.find((x) => x.stage === "spec");
+                if (target?.stage === "design" && target.modelKey) {
+                    return await this.returnToDesignNodes(f, SPLIT_NODE, [target.modelKey], split.data.sendBack.reason);
+                }
+                return await this.returnToSpecNode(f, SPLIT_NODE, target?.modelKey ?? f.specModel ?? "Carbon", split.data.sendBack.reason);
+            }
+            if (split.data.tasks.length === 0) throw new Error("Split planner returned no tasks.");
             f.testCommand = split.data.testCommand;
             f.tasks = split.data.tasks.map((task, i) => {
                 const tid = `t${i + 1}`;
@@ -609,6 +658,7 @@ export class Orchestrator {
                     buildBranch: `${base}-build`, testBranch: `${base}-test`, verifyBranch: base, status: "queued",
                 };
             });
+            this.d.db.delete(t.tasks).where(eq(t.tasks.featureId, f.id)).run();
             this.d.db.insert(t.tasks).values(f.tasks.map((task) => ({
                 id: `${f.id}-${task.id}`, featureId: f.id, title: task.title, description: task.description,
                 files: task.files, testFiles: task.testFiles, branch: task.verifyBranch, status: "queued" as const,
@@ -629,35 +679,94 @@ export class Orchestrator {
      */
     private async scheduleTasks(f: Checkpoint): Promise<void> {
         const running = new Map<string, Promise<void>>();
-        while (f.tasks.some((task) => task.status === "queued" || task.status === "running" || task.status === "verifying")) {
-            const queued = f.tasks.filter((task) => task.status === "queued");
-            const active = f.tasks.filter((task) => task.status === "running" || task.status === "verifying");
-            const reserve = (task: TaskState) => ({ id: task.id, files: [...task.files, ...task.testFiles] });
-            for (const pick of schedulable(queued.map(reserve), active.map(reserve))) {
-                const task = f.tasks.find((x) => x.id === pick.id);
-                if (!task) continue;
-                task.status = "running";
-                this.reserve(f, task);
-                running.set(task.id, this.runTask(f, task).finally(() => running.delete(task.id)));
+        const taskAbort = new AbortController();
+        const onParentAbort = () => taskAbort.abort();
+        this.abort.signal.addEventListener("abort", onParentAbort, { once: true });
+        let returnSignal: StageReturnSignal | null = null;
+        try {
+            while (f.tasks.some((task) => task.status === "queued" || task.status === "running" || task.status === "verifying")) {
+                const queued = f.tasks.filter((task) => task.status === "queued");
+                const active = f.tasks.filter((task) => task.status === "running" || task.status === "verifying");
+                const reserve = (task: TaskState) => ({ id: task.id, files: [...task.files, ...task.testFiles] });
+                for (const pick of schedulable(queued.map(reserve), active.map(reserve))) {
+                    const task = f.tasks.find((x) => x.id === pick.id);
+                    if (!task) continue;
+                    task.status = "running";
+                    this.reserve(f, task);
+                    const p = this.runTask(f, task, taskAbort.signal)
+                        .catch((err) => {
+                            if (err instanceof StageReturnSignal && !returnSignal) {
+                                returnSignal = err;
+                                taskAbort.abort();
+                                return;
+                            }
+                            if (taskAbort.signal.aborted && !this.abort.signal.aborted && returnSignal) return;
+                            throw err;
+                        })
+                        .finally(() => running.delete(task.id));
+                    running.set(task.id, p);
+                }
+                this.checkpoint();
+                if (running.size === 0) break;
+                await Promise.race(running.values());
+                if (returnSignal) {
+                    await Promise.allSettled(running.values());
+                    break;
+                }
             }
-            this.checkpoint();
-            if (running.size === 0) break;
-            await Promise.race(running.values());
+        } finally {
+            this.abort.signal.removeEventListener("abort", onParentAbort);
+        }
+        if (returnSignal) {
+            const sig = returnSignal as StageReturnSignal;
+            if (sig.target.stage === "design") {
+                return this.returnToDesignNodes(f, sig.target.from, sig.target.modelKeys, sig.target.feedback);
+            }
+            return this.returnToSpecNode(f, sig.target.from, sig.target.modelKeys[0] ?? f.specModel ?? "Carbon", sig.target.feedback);
         }
         if (f.tasks.some((task) => task.status === "failed")) throw new Error("A task couldn't be verified.");
         await this.integrate();
     }
 
-    private async runTask(f: Checkpoint, task: TaskState): Promise<void> {
+    private async runTask(f: Checkpoint, task: TaskState, signal: AbortSignal = this.abort.signal): Promise<void> {
         const buildDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-build`, task.buildBranch, f.baseBranch);
         const testDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-test`, task.testBranch, f.baseBranch);
-        await Promise.all([this.runBuild(f, task, buildDir), this.runTests(f, task, testDir)]);
+        if (task.fixFeedback && (task.fixFeedback.code || task.fixFeedback.test)) {
+            const { code, test } = task.fixFeedback;
+            delete task.fixFeedback;
+            await this.runTargetedTracks(f, task, buildDir, testDir, code, test, signal);
+        } else {
+            await Promise.all([this.runBuild(f, task, buildDir, undefined, signal), this.runTests(f, task, testDir, undefined, signal)]);
+        }
+        await this.verifyLoop(f, task, buildDir, testDir, signal);
+    }
 
+    private async runTargetedTracks(
+        f: Checkpoint,
+        task: TaskState,
+        buildDir: string,
+        testDir: string,
+        codeFeedback: string | undefined,
+        testFeedback: string | undefined,
+        signal: AbortSignal,
+    ): Promise<boolean> {
+        const before = await Promise.all([gitOps.git(buildDir, ["rev-parse", "HEAD"]), gitOps.git(testDir, ["rev-parse", "HEAD"])]);
+        await Promise.all([
+            codeFeedback ? this.runBuild(f, task, buildDir, codeFeedback, signal) : Promise.resolve(),
+            testFeedback ? this.runTests(f, task, testDir, testFeedback, signal) : Promise.resolve(),
+        ]);
+        const after = await Promise.all([gitOps.git(buildDir, ["rev-parse", "HEAD"]), gitOps.git(testDir, ["rev-parse", "HEAD"])]);
+        return (!codeFeedback || before[0] === after[0]) && (!testFeedback || before[1] === after[1]);
+    }
+
+    private async verifyLoop(f: Checkpoint, task: TaskState, buildDir: string, testDir: string, signal: AbortSignal): Promise<void> {
+        const pickedProto = f.prototypes.find((p) => p.id === f.pickedProtoId) ?? f.prototypes[0];
+        const defaultDesignNodeId = pickedProto ? nodeId.design(pickedProto.modelKey) : undefined;
         for (let loop = 1; ; loop++) {
             task.status = "verifying";
             task.budgetUsed = loop;
             task.fixing = [];
-            const verdict = await this.verifyTask(f, task);
+            const verdict = await this.verifyTask(f, task, signal);
             task.rounds = [...(task.rounds ?? []), this.round(task.id, task.title, (task.rounds?.length ?? 0) + 1, verdict)];
             this.checkpoint();
             this.push();
@@ -670,31 +779,49 @@ export class Orchestrator {
             for (const finding of verdict.findings) {
                 this.d.db.insert(t.verifyFindings).values({ id: randomUUID(), featureId: f.id, taskId: task.id, loop, fault: finding.fault, note: finding.note }).run();
             }
-            const notes = (fault: string) => verdict.findings.filter((x) => x.fault === fault).map((x) => `- ${x.note}`).join("\n");
-            const gaps = verdict.findings.filter((x) => x.fault === "spec");
+            const targets = upstreamTargets(f, "verify", task.id);
+            const routed = routeVerifyFindings(verdict.findings, targets, { defaultTaskId: task.id, defaultDesignNodeId });
+            const verifier = f.verifier ?? this.verifierModel();
+            if (routed.designTargets.length > 0) {
+                throw new StageReturnSignal({
+                    stage: "design",
+                    from: nodeId.verify(verifier),
+                    modelKeys: routed.designTargets.map((d) => d.modelKey),
+                    feedback: routed.designTargets.flatMap((d) => d.notes).join("\n"),
+                });
+            }
+            if (routed.specTargets.length > 0) {
+                const target = routed.specTargets[0]!;
+                throw new StageReturnSignal({
+                    stage: "spec",
+                    from: nodeId.verify(verifier),
+                    modelKeys: [target.modelKey],
+                    feedback: target.notes.join("\n"),
+                });
+            }
+            const gaps = routed.specGaps;
             if (loop >= MAX_VERIFY_LOOPS) {
                 const answer = await this.askSpecGap(`The verifier still fails "${task.title}" after ${MAX_VERIFY_LOOPS} rounds:\n${verdict.findings.map((x) => `• (${x.fault}) ${x.note}`).join("\n")}\n\nHow should it proceed?`);
+                if (signal.aborted) return;
                 f.spec = `${f.spec}\n\n## Clarification\n${answer}`;
                 loop = 0;
             } else {
                 for (const gap of gaps) {
-                    const answer = await this.askSpecGap(gap.note);
-                    f.spec = `${f.spec}\n\n## Clarification\n${gap.note}\n→ ${answer}`;
+                    const answer = await this.askSpecGap(gap);
+                    if (signal.aborted) return;
+                    f.spec = `${f.spec}\n\n## Clarification\n${gap}\n→ ${answer}`;
                 }
             }
-            const codeNotes = notes("code");
-            const testNotes = notes("test");
+            const codeNotes = (routed.parallelNotes.get(`p_code_${task.id}`) ?? []).map((n) => `- ${n}`).join("\n");
+            const testNotes = (routed.parallelNotes.get(`p_test_${task.id}`) ?? []).map((n) => `- ${n}`).join("\n");
             task.fixing = [...(codeNotes || gaps.length ? (["code"] as const) : []), ...(testNotes || gaps.length ? (["test"] as const) : [])];
             task.status = "running";
-            this.d.emitFlow({ kind: "sendBack", from: nodeId.verify(f.verifier ?? this.verifierModel()), to: task.fixing.map((track) => `p_${track}_${task.id}`) });
+            this.d.emitFlow({ kind: "sendBack", from: nodeId.verify(verifier), to: task.fixing.map((track) => `p_${track}_${task.id}`) });
             this.working(`verifier sent back ${task.title.toLowerCase()} · fixing`);
-            const before = await Promise.all([gitOps.git(buildDir, ["rev-parse", "HEAD"]), gitOps.git(testDir, ["rev-parse", "HEAD"])]);
-            await Promise.all([
-                codeNotes || gaps.length ? this.runBuild(f, task, buildDir, codeNotes || "The spec was clarified; update the code to match.") : Promise.resolve(),
-                testNotes || gaps.length ? this.runTests(f, task, testDir, testNotes || "The spec was clarified; update the tests to match.") : Promise.resolve(),
-            ]);
-            const after = await Promise.all([gitOps.git(buildDir, ["rev-parse", "HEAD"]), gitOps.git(testDir, ["rev-parse", "HEAD"])]);
-            if (before[0] === after[0] && before[1] === after[1]) {
+            const codeFeed = codeNotes || (gaps.length ? "The spec was clarified; update the code to match." : undefined);
+            const testFeed = testNotes || (gaps.length ? "The spec was clarified; update the tests to match." : undefined);
+            const unchanged = await this.runTargetedTracks(f, task, buildDir, testDir, codeFeed, testFeed, signal);
+            if (unchanged) {
                 // Nothing changed, so verifying again can only fail the same way (and spend the verifier's usage).
                 const answer = await this.askSpecGap(
                     `"${task.title}" came back from the ${task.fixing.join(" and ")} track${task.fixing.length > 1 ? "s" : ""} with no changes, so verifying again would fail the same way:\n${verdict.findings.map((x) => `• (${x.fault}) ${x.note}`).join("\n")}\n\nHow should it proceed?`,
@@ -702,15 +829,20 @@ export class Orchestrator {
                 f.spec = `${f.spec}\n\n## Clarification\n${answer}`;
                 loop = 0;
                 const told = `The verifier's findings were:\n${verdict.findings.map((x) => `- (${x.fault}) ${x.note}`).join("\n")}\n\nYour last attempt changed nothing. The developer says: ${answer}`;
-                await Promise.all([
-                    task.fixing.includes("code") ? this.runBuild(f, task, buildDir, told) : Promise.resolve(),
-                    task.fixing.includes("test") ? this.runTests(f, task, testDir, told) : Promise.resolve(),
-                ]);
+                await this.runTargetedTracks(
+                    f,
+                    task,
+                    buildDir,
+                    testDir,
+                    task.fixing.includes("code") ? told : undefined,
+                    task.fixing.includes("test") ? told : undefined,
+                    signal,
+                );
             }
         }
     }
 
-    private async runBuild(f: Checkpoint, task: TaskState, dir: string, feedback?: string): Promise<void> {
+    private async runBuild(f: Checkpoint, task: TaskState, dir: string, feedback?: string, signal: AbortSignal = this.abort.signal): Promise<void> {
         const { system, prompt } = P.buildPrompt({ spec: f.spec ?? "", task, ...(feedback ? { feedback } : {}) });
         const result = await this.routed(task.buildModel, fallbacksFor(task.buildModel), (key) => {
             if (key !== task.buildModel) {
@@ -722,7 +854,7 @@ export class Orchestrator {
             return this.d.runtime.run({
                 featureId: f.id, role: `build:${task.id}`, label: `${key} · code`, modelKey: key, cwd: dir, system, prompt,
                 writeScope: { patterns: task.files, outside: "ask" },
-                ...(task.buildSession ? { resumeSessionId: task.buildSession } : {}), signal: this.abort.signal,
+                ...(task.buildSession ? { resumeSessionId: task.buildSession } : {}), signal,
             });
         });
         task.buildSession = result.sessionId;
@@ -730,7 +862,7 @@ export class Orchestrator {
         this.checkpoint();
     }
 
-    private async runTests(f: Checkpoint, task: TaskState, dir: string, feedback?: string): Promise<void> {
+    private async runTests(f: Checkpoint, task: TaskState, dir: string, feedback?: string, signal: AbortSignal = this.abort.signal): Promise<void> {
         const { system, prompt } = P.testPrompt({ spec: f.spec ?? "", task, testCommand: f.testCommand ?? "npm test", ...(feedback ? { feedback } : {}) });
         const result = await this.routed(task.testModel, fallbacksFor(task.testModel), (key) => {
             if (key !== task.testModel) {
@@ -742,7 +874,7 @@ export class Orchestrator {
             return this.d.runtime.run({
                 featureId: f.id, role: `test:${task.id}`, label: `${key} · test`, modelKey: key, cwd: dir, system, prompt,
                 writeScope: { patterns: task.testFiles, outside: "deny" },
-                ...(task.testSession ? { resumeSessionId: task.testSession } : {}), signal: this.abort.signal,
+                ...(task.testSession ? { resumeSessionId: task.testSession } : {}), signal,
             });
         });
         task.testSession = result.sessionId;
@@ -767,7 +899,7 @@ export class Orchestrator {
         this.checkpoint();
     }
 
-    private async verifyTask(f: Checkpoint, task: TaskState) {
+    private async verifyTask(f: Checkpoint, task: TaskState, signal: AbortSignal = this.abort.signal) {
         this.spendVerify(f);
         const verifier = this.verifierModel();
         f.verifier = verifier;
@@ -790,8 +922,9 @@ export class Orchestrator {
         const parallel = this.parallelNodes(f).filter((n) => n.id.endsWith(`_${task.id}`));
         this.light(parallel.map((n) => ({ from: n.id, to: nodeId.verify(verifier) })), 820);
 
-        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: `Task "${task.title}": ${task.description}` });
-        const result = await this.d.runtime.run({ featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
+        const targets = upstreamTargets(f, "verify", task.id);
+        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: `Task "${task.title}": ${task.description}`, targets });
+        const result = await this.d.runtime.run({ featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal });
         // The verifier reports; it never changes the code it judges.
         await gitOps.git(dir, ["reset", "-q", "--hard"]);
         await gitOps.git(dir, ["clean", "-q", "-fd"]);
@@ -854,7 +987,8 @@ export class Orchestrator {
         f.stage = "verify";
         this.spendVerify(f);
         const verifier = this.verifierModel();
-        const branch = `arbiter/${f.id}`;
+        f.verifier = verifier;
+        const branch = `arbiter/${f.id}/feature`;
         f.featureBranch = branch;
         const name = `${f.id}-feature`;
         const dir = path.join(gitOps.worktreeRoot(f.repo), name);
@@ -865,18 +999,64 @@ export class Orchestrator {
 
         if (f.tasks.length > 1) {
             this.working("verifying the merged feature · full suite");
-            const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite." });
+            const targets = upstreamTargets(f, "verify");
+            const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets });
             const result = await this.d.runtime.run({ featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
             await gitOps.git(dir, ["reset", "-q", "--hard"]);
-            f.featureRounds = [...(f.featureRounds ?? []), this.round("feature", "Whole feature", (f.featureRounds?.length ?? 0) + 1, result.data)];
+            const roundNum = (f.featureRounds?.length ?? 0) + 1;
+            f.featureRounds = [...(f.featureRounds ?? []), this.round("feature", "Whole feature", roundNum, result.data)];
             this.push();
             if (result.data.verdict === "fail") {
-                // Every task goes back: arcs from the verifier to all track nodes.
-                this.d.emitFlow({ kind: "sendBack", from: nodeId.verify(verifier), to: this.parallelNodes(f).map((n) => n.id) });
-                const answer = await this.askSpecGap(`The merged feature fails verification:\n${result.data.findings.map((x) => `• (${x.fault}) ${x.note}`).join("\n")}\n\nHow should it proceed?`);
-                f.spec = `${f.spec}\n\n## Clarification\n${answer}`;
-                for (const task of f.tasks) task.status = "queued";
-                return this.runBuildAndTest();
+                for (const finding of result.data.findings) {
+                    this.d.db.insert(t.verifyFindings).values({ id: randomUUID(), featureId: f.id, taskId: "feature", loop: roundNum, fault: finding.fault, note: finding.note }).run();
+                }
+                const pickedProto = f.prototypes.find((p) => p.id === f.pickedProtoId) ?? f.prototypes[0];
+                const routed = routeVerifyFindings(result.data.findings, targets, pickedProto ? { defaultDesignNodeId: nodeId.design(pickedProto.modelKey) } : {});
+                if (routed.designTargets.length > 0) {
+                    await gitOps.removeWorktree(f.repo, dir).catch(() => undefined);
+                    return await this.returnToDesignNodes(f, nodeId.verify(verifier), routed.designTargets.map((d) => d.modelKey), routed.designTargets.flatMap((d) => d.notes).join("\n"));
+                }
+                if (routed.specTargets.length > 0) {
+                    await gitOps.removeWorktree(f.repo, dir).catch(() => undefined);
+                    const target = routed.specTargets[0]!;
+                    return await this.returnToSpecNode(f, nodeId.verify(verifier), target.modelKey, target.notes.join("\n"));
+                }
+
+                const gaps = routed.specGaps;
+                for (const gap of gaps) {
+                    const answer = await this.askSpecGap(gap);
+                    if (this.abort.signal.aborted) return;
+                    f.spec = `${f.spec}\n\n## Clarification\n${gap}\n→ ${answer}`;
+                }
+
+                const fallbackAll = routed.parallelNotes.size === 0;
+                const sentBackNodes: string[] = [];
+                for (const task of f.tasks) {
+                    const codeNotes = (routed.parallelNotes.get(`p_code_${task.id}`) ?? []).map((n) => `- ${n}`).join("\n");
+                    const testNotes = (routed.parallelNotes.get(`p_test_${task.id}`) ?? []).map((n) => `- ${n}`).join("\n");
+                    const codeFeed = codeNotes || (fallbackAll && gaps.length ? "The merged feature failed verification and the spec was clarified; update the code to match." : undefined);
+                    const testFeed = testNotes || (fallbackAll && gaps.length ? "The merged feature failed verification and the spec was clarified; update the tests to match." : undefined);
+                    if (!codeFeed && !testFeed) continue;
+                    task.fixing = [...(codeFeed ? (["code"] as const) : []), ...(testFeed ? (["test"] as const) : [])];
+                    task.fixFeedback = { ...(codeFeed ? { code: codeFeed } : {}), ...(testFeed ? { test: testFeed } : {}) };
+                    task.status = "queued";
+                    for (const track of task.fixing) sentBackNodes.push(`p_${track}_${task.id}`);
+                }
+
+                await gitOps.removeWorktree(f.repo, dir).catch(() => undefined);
+                if (sentBackNodes.length === 0) {
+                    // Fallback: no targetable node matched, send back all tracks.
+                    for (const task of f.tasks) {
+                        task.fixing = ["code", "test"];
+                        task.fixFeedback = { code: "The merged feature failed verification; review and fix.", test: "The merged feature failed verification; review and fix." };
+                        task.status = "queued";
+                        sentBackNodes.push(`p_code_${task.id}`, `p_test_${task.id}`);
+                    }
+                }
+                this.d.emitFlow({ kind: "sendBack", from: nodeId.verify(verifier), to: sentBackNodes });
+                f.stage = "parallel";
+                this.working(`verifier sent back ${sentBackNodes.length === 1 ? sentBackNodes[0] : `${sentBackNodes.length} nodes`} · fixing`);
+                return await this.scheduleTasks(f);
             }
             f.summary = result.data.summary;
         }
@@ -893,6 +1073,62 @@ export class Orchestrator {
         f.passed = false;
         this.waiting("review · final implementation");
         this.showReview();
+    }
+
+    private async cleanupWorktreesForReturn(f: Checkpoint): Promise<void> {
+        for (const task of f.tasks) await this.removeTaskWorktrees(f, task, true);
+        if (f.featureBranch) await gitOps.git(f.repo, ["branch", "-D", f.featureBranch]).catch(() => undefined);
+        this.d.db
+            .update(t.fileReservations)
+            .set({ releasedAt: new Date() })
+            .where(and(like(t.fileReservations.taskId, `${f.id}-%`), isNull(t.fileReservations.releasedAt)))
+            .run();
+    }
+
+    private async returnToDesignNodes(f: Checkpoint, from: string, modelKeys: string[], feedback: string): Promise<void> {
+        const targets = [...new Set(modelKeys)].filter((k) => f.designModels.includes(k));
+        const resolved = targets.length ? targets : f.designModels.slice(0, 1);
+        const to = resolved.map(nodeId.design);
+        this.decision(f, f.stage, "agent-send-back", { from, to, stage: "design", feedback });
+        this.d.emitFlow({ kind: "sendBack", from, to });
+        await this.cleanupWorktreesForReturn(f);
+        f.iteration += 1;
+        f.revisionFeedback = feedback;
+        f.designTargets = resolved;
+        f.fixingNodes = to;
+        f.specFeedback = undefined;
+        f.spec = undefined;
+        f.decision = undefined;
+        f.behaviorChoice = undefined;
+        f.tasks = [];
+        f.featureBranch = undefined;
+        f.featureRounds = undefined;
+        f.summary = undefined;
+        f.diffStat = undefined;
+        f.lit = ["idea", ...f.designModels.map(nodeId.design)];
+        f.stage = "design";
+        this.d.db.update(t.features).set({ iteration: f.iteration }).where(eq(t.features.id, f.id)).run();
+        await this.runDesign();
+    }
+
+    private async returnToSpecNode(f: Checkpoint, from: string, modelKey: string, feedback: string): Promise<void> {
+        const targetNodeId = nodeId.spec(modelKey);
+        this.decision(f, f.stage, "agent-send-back", { from, to: [targetNodeId], stage: "spec", feedback });
+        this.d.emitFlow({ kind: "sendBack", from, to: [targetNodeId] });
+        await this.cleanupWorktreesForReturn(f);
+        f.specModel = modelKey;
+        f.specFeedback = feedback;
+        f.fixingNodes = [targetNodeId];
+        f.decision = undefined;
+        f.behaviorChoice = undefined;
+        f.tasks = [];
+        f.featureBranch = undefined;
+        f.featureRounds = undefined;
+        f.summary = undefined;
+        f.diffStat = undefined;
+        f.lit = ["idea", ...f.designModels.map(nodeId.design), targetNodeId];
+        f.stage = "spec";
+        await this.runBehavior();
     }
 
     // ── 06 · Review ──────────────────────────────────────────────────────────
@@ -977,6 +1213,9 @@ export class Orchestrator {
         for (const task of f.tasks) await this.removeTaskWorktrees(f, task, true);
         if (f.featureBranch) await gitOps.git(f.repo, ["branch", "-D", f.featureBranch]).catch(() => undefined);
         f.iteration += 1;
+        f.designTargets = undefined;
+        f.fixingNodes = undefined;
+        f.specFeedback = undefined;
         f.tasks = [];
         f.summary = undefined;
         f.lit = ["idea", ...f.designModels.map(nodeId.design)];

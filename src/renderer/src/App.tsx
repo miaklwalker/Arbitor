@@ -52,7 +52,7 @@ export function App() {
                 editingStageKey: latest.current.editing,
                 designModels: latest.current.view?.designModels ?? [],
                 selectedNodeId: latest.current.inspecting,
-                fixingNodeIds: fixingNodeIds(latest.current.view?.verify),
+                fixingNodeIds: fixingNodeIds(latest.current.view?.verify, latest.current.view?.fixingNodes),
                 verifyLabel: verifyLabel(latest.current.view?.verify),
             }),
             (key) => setEditingStageKey((cur) => (cur === key ? null : (key as keyof StageConfigs))),

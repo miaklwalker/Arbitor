@@ -27,7 +27,7 @@ export interface TrackNode {
     label: string;
 }
 
-export type Fault = "test" | "code" | "spec";
+export type Fault = "test" | "code" | "spec" | "design";
 
 /** One verifier pass: over a task, or (taskId "feature") over the merged feature. */
 export interface VerifyRound {
@@ -38,7 +38,7 @@ export interface VerifyRound {
     verifier: string;
     verdict: "pass" | "fail";
     summary: string;
-    findings: Array<{ fault: Fault; note: string }>;
+    findings: Array<{ fault: Fault; nodeId?: string; note: string }>;
     at: number;
 }
 
@@ -152,6 +152,8 @@ export interface ViewState {
     verify: VerifyState;
     /** Node ids lit so far, so a reload repaints the canvas. */
     lit: string[];
+    /** Non-parallel node ids currently re-running work sent back to them (e.g. d_hydrogen, s_hydrogen). */
+    fixingNodes?: string[];
     /** Permission and spec-gap prompts sit on top of whatever the stage shows. */
     permission: PermissionPrompt | null;
     specGap: SpecGapPrompt | null;

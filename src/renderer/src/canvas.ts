@@ -238,11 +238,47 @@ export class StageCanvas {
     }
 
     /**
-     * The verifier rejected one or both incoming tracks: v16's loop-back arc from
-     * the verify node to each rejected track, all at once. The track's forward
-     * line to Verify is erased; it draws again when the fixed work comes back.
+     * An agent returned work to specific target node(s) (e.g. a single `p_test_t1`,
+     * `p_code_t2`, or an earlier-stage node like `d_hydrogen`). When targeting an
+     * earlier stage, downstream stages are cleared while sibling nodes in the
+     * target stage remain intact.
      */
     sendBack(from: string, to: string[]): void {
+        const stageOrder: Record<StageKey, number> = { idea: 0, design: 1, spec: 2, parallel: 3, verify: 4, review: 5 };
+        const fromStage: StageKey | undefined = from === "p_split" ? "parallel" : this.find(from)?.stage;
+        const targetStages = to.map((id) => this.find(id)?.stage).filter((s): s is StageKey => s !== undefined);
+        const earliestTargetIdx = targetStages.length ? Math.min(...targetStages.map((s) => stageOrder[s])) : undefined;
+        const fromIdx = fromStage !== undefined ? stageOrder[fromStage] : undefined;
+
+        if (earliestTargetIdx !== undefined && (fromIdx === undefined || earliestTargetIdx < fromIdx - 1 || earliestTargetIdx < stageOrder.parallel)) {
+            this.activeLights = this.activeLights.filter((l) => {
+                const dst = this.find(l.edge.to);
+                return dst ? stageOrder[dst.stage] <= earliestTargetIdx : false;
+            });
+            this.pendingLights = this.pendingLights.filter((p) => {
+                const dst = this.find(p.pair.to);
+                return dst ? stageOrder[dst.stage] <= earliestTargetIdx : false;
+            });
+            this.nodes.forEach((n) => {
+                if (stageOrder[n.stage] > earliestTargetIdx) {
+                    n.lit = false;
+                    n.current = false;
+                    n.revealAlpha = 0;
+                }
+            });
+            this.edges.forEach((e) => {
+                const dst = this.find(e.to);
+                if (dst && stageOrder[dst.stage] > earliestTargetIdx) e.progress = 0;
+            });
+            for (const [key, trace] of this.sendBackTraces) {
+                const fNode = this.find(trace.from);
+                const tNode = this.find(trace.to);
+                if ((fNode && stageOrder[fNode.stage] > earliestTargetIdx) || (tNode && stageOrder[tNode.stage] > earliestTargetIdx)) {
+                    this.sendBackTraces.delete(key);
+                }
+            }
+        }
+
         to.forEach((id, i) => {
             const forward = `${id}>${from}`;
             const edge = this.findEdge(id, from);
@@ -338,6 +374,12 @@ export class StageCanvas {
     private find(id: string) { return this.nodes.find((n) => n.id === id); }
     private findEdge(from: string, to: string) { return this.edges.find((e) => e.from === from && e.to === to); }
     private ptOf(n: GraphNode) { return { x: n.x * this.cw, y: n.y * this.ch }; }
+    private pointForId(id: string): { x: number; y: number } | null {
+        const n = this.find(id);
+        if (n) return this.ptOf(n);
+        if (id === "p_split") return { x: 0.6 * this.cw, y: 0.47 * this.ch };
+        return null;
+    }
 
     // Computes ONE single smooth horizontal-tangent curve with gentle slow-breathing wispy wave
     private singleWispPoint(p0: { x: number; y: number }, p3: { x: number; y: number }, u: number, meta: WispMeta) {
@@ -529,36 +571,33 @@ export class StageCanvas {
             }
         }
 
-        // 3c. Verify → track loop-backs: the same return arc, looping just under its two nodes.
+        // 3c. Agent → target node loop-backs: the same return arc, looping just under its two nodes.
         const loopDepth = (a: { y: number }, b: { y: number }) => Math.min(this.ch * 0.95, Math.max(a.y, b.y) + this.ch * 0.22);
         for (const [key, trace] of this.sendBackTraces) {
             if (this.sendBackArcs.some((x) => `${x.from}>${x.to}` === key)) continue;
-            const a = this.find(trace.from);
-            const b = this.find(trace.to);
-            if (!a || !b) continue;
-            const pA = this.ptOf(a);
-            const pB = this.ptOf(b);
+            const pA = this.pointForId(trace.from);
+            const pB = this.pointForId(trace.to);
+            if (!pA || !pB) continue;
             this.drawSingleFuzzyWhiteLine((u) => this.returnArcSinglePoint(pA, pB, u, trace.meta, loopDepth(pA, pB)), trace.meta, 1, pal, 0.25);
         }
         for (let i = this.sendBackArcs.length - 1; i >= 0; i--) {
             const arc = this.sendBackArcs[i];
             if (!arc) continue;
-            const a = this.find(arc.from);
+            const pA = this.pointForId(arc.from);
             const b = this.find(arc.to);
-            if (!a || !b) {
+            if (!pA || !b) {
                 this.sendBackArcs.splice(i, 1);
                 continue;
             }
             if (!arc.startTime) arc.startTime = now;
             const raw = Math.min(1, (now - arc.startTime) / arc.duration);
             const eased = easeInOutCubic(raw);
-            const pA = this.ptOf(a);
             const pB = this.ptOf(b);
             const depth = loopDepth(pA, pB);
             this.drawSingleFuzzyWhiteLine((u) => this.returnArcSinglePoint(pA, pB, u, arc.meta, depth), arc.meta, eased, pal, 0.9);
             this.drawTravellingWispHead(this.returnArcSinglePoint(pA, pB, eased, arc.meta, depth), [], pal);
             if (raw >= 1) {
-                // The rejected track glows while it fixes.
+                // The rejected node glows while it fixes.
                 b.lit = true;
                 b.current = true;
                 this.sendBackTraces.set(`${arc.from}>${arc.to}`, { from: arc.from, to: arc.to, meta: arc.meta });

@@ -114,7 +114,7 @@ export const verifyFindings = sqliteTable("verify_findings", {
     featureId: text("feature_id").notNull(),
     taskId: text("task_id"),
     loop: integer("loop").notNull(),
-    fault: text("fault", { enum: ["test", "code", "spec"] }).notNull(),
+    fault: text("fault", { enum: ["test", "code", "spec", "design"] }).notNull(),
     note: text("note").notNull(),
     createdAt: createdAt(),
 });
