@@ -3,7 +3,7 @@ import type { AccountStatus } from "#shared/contract.ts";
 import { MODELS, type Provider } from "#shared/models.ts";
 import { detectingAccounts } from "./onboarding.ts";
 
-/** ACP account detection (PLAN §9.1): both providers in parallel, each with its own timeout. */
+/** Account detection (PLAN §9.1): every provider in parallel, each with its own timeout. */
 
 export const DETECT_TIMEOUT_MS = 10_000;
 
@@ -13,7 +13,16 @@ export interface ProbeResult {
 }
 export type Probe = (provider: Provider, signal: AbortSignal) => Promise<ProbeResult>;
 
-const MISSING = { "claude-code": "claude not found", antigravity: "agy not found" } as const;
+const MISSING = { "claude-code": "claude not found", antigravity: "agy not found", openai: "codex not found" } as const;
+
+/** OpenAI: `codex login status` exits 0 once `codex login` has signed in. */
+function probeCodex(signal: AbortSignal): Promise<ProbeResult> {
+    return new Promise((resolve) => {
+        const child = spawn("codex", ["login", "status"], { stdio: ["ignore", "ignore", "ignore"], signal });
+        child.once("error", () => resolve({ connected: false, reason: MISSING.openai }));
+        child.once("close", (code) => resolve(code === 0 ? { connected: true } : { connected: false, reason: "not signed in (run codex login)" }));
+    });
+}
 
 /** Claude Code: `claude auth status` must report a signed-in account. */
 function probeClaude(signal: AbortSignal): Promise<ProbeResult> {
@@ -77,7 +86,8 @@ function probeAgy(signal: AbortSignal): Promise<ProbeResult> {
 }
 
 /** Default probe: asks each provider itself, so an installed but signed-out CLI is `missing`. */
-export const cliProbe: Probe = (provider, signal) => (provider === "claude-code" ? probeClaude(signal) : probeAgy(signal));
+export const cliProbe: Probe = (provider, signal) =>
+    provider === "claude-code" ? probeClaude(signal) : provider === "openai" ? probeCodex(signal) : probeAgy(signal);
 
 function account(provider: Provider, result: ProbeResult): AccountStatus {
     const base = detectingAccounts().find((a) => a.provider === provider) as AccountStatus;
@@ -92,7 +102,7 @@ export interface DetectOptions {
     onUpdate?: (accounts: AccountStatus[]) => void;
 }
 
-/** Resolves with [Claude Code, Antigravity]; a provider that doesn't answer in time is `missing` ("timed out"). */
+/** Resolves with [Claude Code, Antigravity, OpenAI]; a provider that doesn't answer in time is `missing` ("timed out"). */
 export async function detectAccounts(options: DetectOptions = {}): Promise<AccountStatus[]> {
     const probe = options.probe ?? cliProbe;
     const timeoutMs = options.timeoutMs ?? DETECT_TIMEOUT_MS;

@@ -1,14 +1,25 @@
 import { describe, expect, it } from "vitest";
+import { knownPools } from "#shared/models.ts";
 import { fallbacksFor, resetMs, verifyAllowance } from "./orchestrator.ts";
 
 describe("fallbacksFor", () => {
     it("tries the other subscription first", () => {
-        expect(fallbacksFor("Carbon")[0]).toBe("Sonnet");
-        expect(fallbacksFor("Sonnet")[0]).toBe("Carbon");
-        expect(fallbacksFor("Carbon")).not.toContain("Carbon");
+        expect(fallbacksFor("Hydrogen")[0]).toBe("Sonnet");
+        expect(fallbacksFor("Sonnet")[0]).toBe("Hydrogen");
+        expect(fallbacksFor("Hydrogen")).not.toContain("Hydrogen");
     });
     it("never reroutes onto the verifier's Opus", () => {
-        for (const key of ["Carbon", "Sonnet", "Neon", "Opus"]) expect(fallbacksFor(key)).not.toContain("Opus");
+        for (const key of ["Hydrogen", "Sonnet", "Opus"]) expect(fallbacksFor(key)).not.toContain("Opus");
+    });
+});
+
+describe("GPT-5.5", () => {
+    it("is a fallback like any other non-Opus model, after a different provider's", () => {
+        expect(fallbacksFor("Sonnet")).toEqual(["Hydrogen", "GPT-5.5"]);
+        expect(fallbacksFor("GPT-5.5")).toEqual(["Hydrogen", "Sonnet"]);
+    });
+    it("is kept in any saved stage pool", () => {
+        expect(knownPools({ design: ["GPT-5.5"], spec: ["GPT-5.5"], verify: ["Opus", "GPT-5.5"] })).toEqual({ design: ["GPT-5.5"], spec: ["GPT-5.5"], verify: ["Opus", "GPT-5.5"] });
     });
 });
 

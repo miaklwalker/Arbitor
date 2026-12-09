@@ -34,7 +34,7 @@ Do not create or edit any files. Answer with the JSON object only.`,
 ${input.idea}
 
 The project lives at ${input.repo}. You may read it (read-only) to match its stack, components and visual language.
-${input.feedback ? `\nThe developer reviewed an earlier round and asked for: ${input.feedback}\nMake all three directions honour that.` : ""}
+${input.feedback ? `\nFeedback from the previous round: ${input.feedback}\nMake all three directions honour that.` : ""}
 ${input.previous.length ? `\nDirections already shown (do not repeat them): ${input.previous.join("; ")}` : ""}
 
 Return {"prototypes":[{name,pitch,html} ×3]}.`,
@@ -118,7 +118,7 @@ export const splitSchema = z.object({
         .describe("Set ONLY if the behavior spec or UI design is contradictory or unbuildable and must go back to a single upstream node"),
 });
 
-export function splitPrompt(input: { spec: string; repo: string; targets?: UpstreamTarget[] }) {
+export function splitPrompt(input: { spec: string; repo: string; targets?: UpstreamTarget[]; feedback?: string }) {
     const targetList = formatTargetsForPrompt(input.targets ?? []);
     return {
         system: `${SHARED}
@@ -133,6 +133,7 @@ Locked behaviour spec:
 ${input.spec}
 ${targetList ? `\nUpstream nodes you can return work to if needed:\n${targetList}` : ""}
 
+${input.feedback ? `Revision feedback:\n${input.feedback}\n` : ""}
 Return {"tasks":[{title, description, files[], testFiles[]}], "testCommand": "..."} (or include "sendBack": {"nodeId": "...", "reason": "..."} with tasks: []).`,
     };
 }
@@ -151,7 +152,7 @@ ${input.task.description}
 
 Spec:
 ${input.spec}
-${input.feedback ? `\nThe verifier sent this back to you. Fix it:\n${input.feedback}` : ""}
+${input.feedback ? `\nRevision feedback for the implementation:\n${input.feedback}` : ""}
 
 When done, reply with a short summary of what you built.`,
     };
@@ -169,7 +170,7 @@ ${input.task.description}
 
 Spec:
 ${input.spec}
-${input.feedback ? `\nThe verifier sent this back to you. Fix the tests:\n${input.feedback}` : ""}
+${input.feedback ? `\nRevision feedback for the tests:\n${input.feedback}` : ""}
 
 When done, reply with a short list of the behaviours your tests cover.`,
     };
@@ -200,7 +201,7 @@ export const verdictSchema = z.object({
     summary: z.string().describe("Two or three sentences for the developer: what was built and how it was verified"),
 });
 
-export function verifyPrompt(input: { spec: string; testCommand: string; scope: string; targets?: UpstreamTarget[] }) {
+export function verifyPrompt(input: { spec: string; testCommand: string; scope: string; targets?: UpstreamTarget[]; feedback?: string }) {
     const targetList = formatTargetsForPrompt(input.targets ?? []);
     return {
         system: `${SHARED}
@@ -218,6 +219,7 @@ Spec:
 ${input.spec}
 ${targetList ? `\nUpstream nodes you can return work to:\n${targetList}` : ""}
 
+${input.feedback ? `Recheck requested by Review:\n${input.feedback}\n` : ""}
 Return {"verdict": "pass"|"fail", "findings": [{fault, nodeId?, note}], "summary": "..."}.`,
     };
 }

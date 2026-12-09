@@ -122,12 +122,12 @@ if (cfg.mode === "hang") {
                     result = {
                         sessionId: "sess-1",
                         models: {
-                            currentModelId: cfg.name === "claude" ? "opus" : "gemini-4-carbon-high",
+                            currentModelId: cfg.name === "claude" ? "opus" : "gemini-4-hydrogen-high",
                             availableModels: [
                                 { modelId: "opus", name: "Opus" },
                                 { modelId: "sonnet", name: "Sonnet" },
-                                { modelId: "gemini-4-carbon-high", name: "Carbon" },
-                                { modelId: "gemini-4-neon-high", name: "Neon" }
+                                { modelId: "gemini-4-hydrogen-high", name: "Hydrogen" },
+                                { modelId: "gemini-4-hydrogen-low", name: "Hydrogen (Low)" }
                             ]
                         }
                     };
@@ -253,7 +253,7 @@ describe("ACP account detection adapter (§5.1)", () => {
         });
 
         const accounts = await runDetect();
-        expect(accounts).toHaveLength(2);
+        expect(accounts).toHaveLength(3);
         expect(accounts[0]).toMatchObject({
             provider: "claude-code",
             label: "Claude Code",
@@ -264,8 +264,22 @@ describe("ACP account detection adapter (§5.1)", () => {
             provider: "antigravity",
             label: "Antigravity",
             state: "connected",
-            models: ["Carbon", "Neon"],
+            models: ["Hydrogen"],
         });
+    });
+
+    it("detects OpenAI from `codex login status`: exit 0 connected, otherwise missing", async () => {
+        await configureProviders({ claude: { mode: "not-installed" }, agy: { mode: "not-installed" } });
+        const codex = path.join(binDir, "codex");
+        expect((await runDetect())[2]).toEqual({ provider: "openai", label: "OpenAI", state: "missing", models: [], reason: "codex not found" });
+
+        await writeFile(codex, `#!${process.execPath}\nprocess.exit(process.argv.slice(2).join(" ") === "login status" ? 0 : 2);\n`, "utf8");
+        await chmod(codex, 0o755);
+        expect((await runDetect())[2]).toEqual({ provider: "openai", label: "OpenAI", state: "connected", models: ["GPT-5.5"] });
+
+        await writeFile(codex, `#!${process.execPath}\nprocess.exit(1);\n`, "utf8");
+        expect((await runDetect())[2]).toMatchObject({ provider: "openai", state: "missing", models: [] });
+        await rm(codex, { force: true });
     });
 
     it("starts detection for both providers in parallel", async () => {
@@ -275,7 +289,7 @@ describe("ACP account detection adapter (§5.1)", () => {
         });
 
         const accounts = await runDetect();
-        expect(accounts.map((a) => a.state)).toEqual(["connected", "connected"]);
+        expect(accounts.map((a) => a.state)).toEqual(["connected", "connected", "missing"]);
 
         const rawLog = await readFile(logFile, "utf8");
         const events = rawLog
@@ -305,7 +319,7 @@ describe("ACP account detection adapter (§5.1)", () => {
         });
 
         const accounts = await runDetect();
-        expect(accounts).toHaveLength(2);
+        expect(accounts).toHaveLength(3);
         expect(accounts[0]?.provider).toBe("claude-code");
         expect(accounts[0]?.label).toBe("Claude Code");
         expect(accounts[0]?.state).toBe("missing");
@@ -349,7 +363,7 @@ describe("ACP account detection adapter (§5.1)", () => {
             provider: "antigravity",
             label: "Antigravity",
             state: "connected",
-            models: ["Carbon", "Neon"],
+            models: ["Hydrogen"],
         });
     });
 

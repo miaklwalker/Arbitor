@@ -40,6 +40,9 @@ async function setupFixture() {
     db.insert(t.settings).values({ key: "onboarding.completedAt", value: now, updatedAt: now }).run();
     db.insert(t.projects).values({ id: "p1", path: repoDir, name: "repo", baseBranch: "main", overrides: null }).run();
     db.insert(t.settings).values({ key: "currentProject", value: "p1", updatedAt: now }).run();
+    db.insert(t.settings).values({
+        key: "stageConfigs", value: { design: ["Opus", "Hydrogen"], spec: ["Hydrogen"], verify: ["Opus"] }, updatedAt: now,
+    }).run();
 }
 
 function makeOrchestrator(handler: (call: AgentCall<any>) => Promise<AgentResult<any>>) {
@@ -60,6 +63,11 @@ function makeOrchestrator(handler: (call: AgentCall<any>) => Promise<AgentResult
         log: () => {},
     });
     return { orch, states, flows };
+}
+
+async function acceptSuggestedReturn(orch: Orchestrator, target: "design" | "spec", nodes: string[]) {
+    expect(orch.view().modal).toMatchObject({ kind: "verifyFailed", suggested: { target, nodes } });
+    await orch.act({ type: "sendBack", target, nodes, chips: [], text: "" });
 }
 
 beforeEach(setupFixture);
@@ -185,7 +193,7 @@ describe("node-targeted send-back across multi-node stages", () => {
         expect(sendBacks).toEqual([{ kind: "sendBack", from: "v_opus", to: ["p_test_t1"] }]);
     });
 
-    it("returns work from verify to a single Design node (d_carbon) while keeping sibling Design node prototypes", async () => {
+    it("returns work from verify to a single Design node (d_hydrogen) while keeping sibling Design node prototypes", async () => {
         const calls: Array<{ role: string; modelKey: string }> = [];
         let verifyRound = 0;
 
@@ -237,21 +245,21 @@ describe("node-targeted send-back across multi-node stages", () => {
                     usage: { inputTokens: 1, outputTokens: 1 },
                 };
             }
-            if (call.role === "build:t1") {
+            if (["build:t1", "build:r2-t1"].includes(call.role)) {
                 await writeFile(path.join(call.cwd, "src/ui.tsx"), `export const ui = '${Date.now()}';\n`);
                 return { data: undefined, text: "ok", sessionId: "b1", threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
-            if (call.role === "test:t1") {
+            if (["test:t1", "test:r2-t1"].includes(call.role)) {
                 await writeFile(path.join(call.cwd, "src/ui.test.tsx"), "// ok\n");
                 return { data: undefined, text: "ok", sessionId: "t1", threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
-            if (call.role === "verify:t1") {
+            if (["verify:t1", "verify:r2-t1"].includes(call.role)) {
                 verifyRound += 1;
                 if (verifyRound === 1) {
                     return {
                         data: {
                             verdict: "fail",
-                            findings: [{ fault: "design", nodeId: "d_carbon", note: "UI layout is not clean enough" }],
+                            findings: [{ fault: "design", nodeId: "d_hydrogen", note: "UI layout is not clean enough" }],
                             summary: "UI mockup needs rework",
                         },
                         text: "",
@@ -269,31 +277,34 @@ describe("node-targeted send-back across multi-node stages", () => {
         await orch.act({ type: "start", prompt: "Improve UI" });
         const design1 = orch.view().modal as Extract<ViewState["modal"], { kind: "design" }>;
         expect(design1.prototypes).toHaveLength(6);
-        // Pick Carbon's prototype (index 3)
-        const carbonProto = design1.prototypes.find((p) => p.modelKey === "Carbon")!;
+        // Pick Hydrogen's prototype (index 3)
+        const carbonProto = design1.prototypes.find((p) => p.modelKey === "Hydrogen")!;
         await orch.act({ type: "pickPrototype", id: carbonProto.id });
         await orch.act({ type: "lockBehavior", optionId: "opt0" });
 
-        // Verify sent work back ONLY to d_carbon; modal is back on Design with Opus prototypes kept and Carbon revised!
+        expect(orch.view().stage).toBe("verify");
+        await acceptSuggestedReturn(orch, "design", ["d_hydrogen"]);
+
+        // Only Hydrogen's prototypes are regenerated.
         expect(orch.view().stage).toBe("design");
         expect(orch.view().iteration).toBe(2);
         const design2 = orch.view().modal as Extract<ViewState["modal"], { kind: "design" }>;
-        expect(design2.revisionFeedback).toBe("UI layout is not clean enough");
+        expect(design2.revisionFeedback).toContain("UI layout is not clean enough");
         expect(design2.prototypes.filter((p) => p.modelKey === "Opus").map((p) => p.name)).toEqual(["Opus Initial 1", "Opus Initial 2", "Opus Initial 3"]);
-        expect(design2.prototypes.filter((p) => p.modelKey === "Carbon").map((p) => p.name)).toEqual(["Carbon Revised 1", "Carbon Revised 2", "Carbon Revised 3"]);
+        expect(design2.prototypes.filter((p) => p.modelKey === "Hydrogen").map((p) => p.name)).toEqual(["Hydrogen Revised 1", "Hydrogen Revised 2", "Hydrogen Revised 3"]);
 
-        // Only design:Carbon ran on iteration 2 (not design:Opus)
+        // Only design:Hydrogen ran on iteration 2 (not design:Opus)
         expect(calls.filter((c) => c.role === "design:Opus")).toHaveLength(1);
-        expect(calls.filter((c) => c.role === "design:Carbon")).toHaveLength(2);
+        expect(calls.filter((c) => c.role === "design:Hydrogen")).toHaveLength(2);
 
-        // Canvas received single-node sendBack and fixingNodes included d_carbon while revising
-        expect(flows.some((f) => f.kind === "sendBack" && f.from === "v_opus" && f.to.length === 1 && f.to[0] === "d_carbon")).toBe(true);
-        expect(states.some((s) => s.fixingNodes?.includes("d_carbon"))).toBe(true);
+        // Canvas received single-node sendBack and fixingNodes included d_hydrogen while revising
+        expect(flows.some((f) => f.kind === "sendBack" && f.from === "v_opus" && f.to.length === 1 && f.to[0] === "d_hydrogen")).toBe(true);
+        expect(states.some((s) => s.fixingNodes?.includes("d_hydrogen"))).toBe(true);
         expect(orch.view().fixingNodes).toBeUndefined();
 
-        // Picking a revised Carbon prototype finishes cleanly (note re-splitting doesn't hit DB PK collision!)
-        const revisedCarbon = design2.prototypes.find((p) => p.modelKey === "Carbon")!;
-        await orch.act({ type: "pickPrototype", id: revisedCarbon.id });
+        // Picking a revised Hydrogen prototype finishes cleanly (note re-splitting doesn't hit DB PK collision!)
+        const revisedHydrogen = design2.prototypes.find((p) => p.modelKey === "Hydrogen")!;
+        await orch.act({ type: "pickPrototype", id: revisedHydrogen.id });
         expect(orch.view().stage).toBe("spec");
         await orch.act({ type: "lockBehavior", optionId: "opt0" });
         expect(orch.view().stage).toBe("review");
@@ -358,14 +369,16 @@ describe("node-targeted send-back across multi-node stages", () => {
         const design1 = orch.view().modal as Extract<ViewState["modal"], { kind: "design" }>;
         const opusProto = design1.prototypes.find((p) => p.modelKey === "Opus")!;
         await orch.act({ type: "pickPrototype", id: opusProto.id });
+        expect(orch.view().stage).toBe("spec");
+        await acceptSuggestedReturn(orch, "design", ["d_opus"]);
 
         expect(orch.view().stage).toBe("design");
         expect(calls.filter((r) => r === "design:Opus")).toHaveLength(2);
-        expect(calls.filter((r) => r === "design:Carbon")).toHaveLength(1);
-        expect(flows.some((f) => f.kind === "sendBack" && f.from === "s_carbon" && f.to.length === 1 && f.to[0] === "d_opus")).toBe(true);
+        expect(calls.filter((r) => r === "design:Hydrogen")).toHaveLength(1);
+        expect(flows.some((f) => f.kind === "sendBack" && f.from === "s_hydrogen" && f.to.length === 1 && f.to[0] === "d_opus")).toBe(true);
     });
 
-    it("returns work from merged verification to a single UI code node (p_code_t2) and allows Split to return to spec", async () => {
+    it("returns work from merged verification to a single UI code node (p_code_r2-t2) and allows Split to return to spec", async () => {
         const calls: string[] = [];
         let splitCalls = 0;
         let featureVerifyCalls = 0;
@@ -412,7 +425,7 @@ describe("node-targeted send-back across multi-node stages", () => {
                         data: {
                             tasks: [],
                             testCommand: "npm test",
-                            sendBack: { nodeId: "s_carbon", reason: "Clarify UI empty state" },
+                            sendBack: { nodeId: "s_hydrogen", reason: "Clarify UI empty state" },
                         },
                         text: "",
                         sessionId: undefined,
@@ -434,24 +447,24 @@ describe("node-targeted send-back across multi-node stages", () => {
                     usage: { inputTokens: 1, outputTokens: 1 },
                 };
             }
-            if (call.role === "build:t1") {
+            if (call.role === "build:r2-t1") {
                 await writeFile(path.join(call.cwd, "src/api.ts"), "export const api = 2;\n");
                 return { data: undefined, text: "ok", sessionId: "b1", threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
-            if (call.role === "test:t1") {
+            if (call.role === "test:r2-t1") {
                 await writeFile(path.join(call.cwd, "src/api.test.ts"), "// ok\n");
                 return { data: undefined, text: "ok", sessionId: "t1", threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
-            if (call.role === "build:t2") {
+            if (call.role === "build:r2-t2") {
                 const v = call.prompt.includes("The verifier sent this back to you") ? "v3" : "v2";
                 await writeFile(path.join(call.cwd, "src/ui.tsx"), `export const ui = '${v}';\n`);
                 return { data: undefined, text: "ok", sessionId: "b2", threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
-            if (call.role === "test:t2") {
+            if (call.role === "test:r2-t2") {
                 await writeFile(path.join(call.cwd, "src/ui.test.tsx"), "// ok\n");
                 return { data: undefined, text: "ok", sessionId: "t2", threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
-            if (call.role === "verify:t1" || call.role === "verify:t2") {
+            if (call.role === "verify:r2-t1" || call.role === "verify:r2-t2") {
                 return { data: { verdict: "pass", findings: [], summary: "ok" }, text: "", sessionId: undefined, threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
             if (call.role === "verify:feature") {
@@ -460,7 +473,7 @@ describe("node-targeted send-back across multi-node stages", () => {
                     return {
                         data: {
                             verdict: "fail",
-                            findings: [{ fault: "code", nodeId: "p_code_t2", note: "UI contrast is too low" }],
+                            findings: [{ fault: "code", nodeId: "p_code_r2-t2", note: "UI contrast is too low" }],
                             summary: "UI needs polish",
                         },
                         text: "",
@@ -480,21 +493,23 @@ describe("node-targeted send-back across multi-node stages", () => {
         await orch.act({ type: "pickPrototype", id: protoId });
         await orch.act({ type: "lockBehavior", optionId: "opt0" });
 
-        // Split sent back to s_carbon -> user confirms revised Behavior spec
+        expect(orch.view().stage).toBe("parallel");
+        await acceptSuggestedReturn(orch, "spec", ["s_hydrogen"]);
+
         expect(orch.view().stage).toBe("spec");
         await orch.act({ type: "lockBehavior", optionId: "opt0" });
 
-        // Verifier sent back only p_code_t2, then re-verified and passed to Review
+        // Verifier sent back only p_code_r2-t2, then re-verified and passed to Review
         expect(orch.view().stage).toBe("review");
-        expect(calls.filter((r) => r === "build:t2")).toHaveLength(2);
-        expect(calls.filter((r) => r === "test:t2")).toHaveLength(1);
-        expect(calls.filter((r) => r === "build:t1")).toHaveLength(1);
-        expect(calls.filter((r) => r === "test:t1")).toHaveLength(1);
+        expect(calls.filter((r) => r === "build:r2-t2")).toHaveLength(2);
+        expect(calls.filter((r) => r === "test:r2-t2")).toHaveLength(1);
+        expect(calls.filter((r) => r === "build:r2-t1")).toHaveLength(1);
+        expect(calls.filter((r) => r === "test:r2-t1")).toHaveLength(1);
 
         const sendBacks = flows.filter((f): f is Extract<FlowEvent, { kind: "sendBack" }> => f.kind === "sendBack");
         expect(sendBacks).toEqual([
-            { kind: "sendBack", from: "p_split", to: ["s_carbon"] },
-            { kind: "sendBack", from: "v_opus", to: ["p_code_t2"] },
+            { kind: "sendBack", from: "p_split", to: ["s_hydrogen"], rewindTo: "spec" },
+            { kind: "sendBack", from: "v_opus", to: ["p_code_r2-t2"] },
         ]);
     });
 });

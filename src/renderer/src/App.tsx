@@ -70,7 +70,7 @@ export function App() {
             } else if (event.kind === "return") {
                 sc.returnToDesign(v?.designModels ?? [], () => {});
             } else if (event.kind === "sendBack") {
-                sc.sendBack(event.from, event.to);
+                sc.sendBack(event.from, event.to, event.rewindTo);
             } else {
                 sc.reset();
                 if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, ["idea"]);

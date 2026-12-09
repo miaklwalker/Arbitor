@@ -10,7 +10,7 @@ import {
     spawnHandleToAcpTransport,
 } from "@tanstack/ai-acp";
 import { claudeCodeText } from "@tanstack/ai-claude-code";
-import { openaiText } from "@tanstack/ai-openai";
+import { codexText } from "@tanstack/ai-codex";
 import { defineSandbox, withApprovalContinuation, withSandbox } from "@tanstack/ai-sandbox";
 import { localProcessSandbox } from "@tanstack/ai-sandbox-local-process";
 import type { z } from "zod";
@@ -19,6 +19,7 @@ import type { PermissionBroker } from "./broker.ts";
 import { ARBITER_POLICY, classifyAcpRequest, classifyClaudeRequest, commandOf, outsideScope, pathsOf, shellScopeMiss, type WriteScope } from "./policy.ts";
 import { nodeForRole } from "./nodes.ts";
 import type { RunHub } from "./run-hub.ts";
+import { changedPaths, revertPaths } from "../workspace/git.ts";
 import { withSessionModel } from "./session-model.ts";
 
 /** Claude Code's and Antigravity's usage-limit messages. */
@@ -75,9 +76,9 @@ interface PendingApproval {
     title: string;
 }
 
-const SCRUB = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"];
+const SCRUB = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"];
 const PASS = [
-    "USER", "HOME", "PATH", "LANG", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "CLAUDE_CODE_OAUTH_TOKEN",
+    "USER", "HOME", "PATH", "LANG", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME",
     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE",
 ];
 
@@ -99,7 +100,7 @@ export class AgentRuntime {
     ): Promise<AgentResult<S extends z.ZodType ? z.infer<S> : undefined>> {
         const model = modelByKey(call.modelKey);
         const threadId = `${call.featureId}:${call.role}:${randomUUID().slice(0, 8)}`;
-        let sessionId = model.provider === "openai" ? undefined : call.resumeSessionId;
+        let sessionId = call.resumeSessionId;
         let messages: Array<ModelMessage | Record<string, unknown>> = [{ role: "user", content: call.prompt }];
         let text = "";
         let data: unknown;
@@ -125,7 +126,7 @@ export class AgentRuntime {
                     ...(call.schema ? { outputSchema: call.schema } : {}),
                     ...(sessionId ? { modelOptions: { sessionId } } : {}),
                     ...(call.signal ? { abortController: abortFrom(call.signal) } : {}),
-                    ...(model.provider === "openai" ? {} : { middleware: [withSandbox(this.sandboxFor(call.cwd))] }),
+                    middleware: [withSandbox(this.sandboxFor(call.cwd, model.provider !== "openai"))],
                 } as unknown as Parameters<typeof chat>[0]) as unknown as AsyncIterable<Record<string, unknown>>;
 
                 for await (const chunk of stream) {
@@ -167,6 +168,7 @@ export class AgentRuntime {
                 throw new Error(`${call.label} failed: ${error}`);
             }
             if (pending.length === 0) {
+                if (model.provider === "openai" && call.writeScope) await this.enforceScopeAfter(call);
                 if (call.schema && data === undefined) data = parseTrailingJson(text);
                 const parsed = call.schema ? call.schema.parse(data) : undefined;
                 return { data: parsed as never, text, sessionId, threadId, usage };
@@ -190,11 +192,16 @@ export class AgentRuntime {
         throw new Error(`${call.label} kept asking for permission; stopped after 25 rounds.`);
     }
 
-    private sandboxFor(dir: string) {
+    /**
+     * `workspace` is left off for Codex: with it, the adapter writes its
+     * projection marker at the host path re-rooted inside `dir`
+     * (`<worktree>/var/folders/…`), which would be committed with the task.
+     */
+    private sandboxFor(dir: string, withWorkspace = true) {
         return defineSandbox({
             id: "arbiter",
             provider: localProcessSandbox({ dir, removeOnDestroy: false, scrubEnv: SCRUB, passEnv: PASS }),
-            workspace: { source: { type: "none" } },
+            ...(withWorkspace ? { workspace: { source: { type: "none" } } } : {}),
             lifecycle: { reuse: "none", destroyOnComplete: true },
             policy: ARBITER_POLICY,
             fileEvents: false,
@@ -203,13 +210,19 @@ export class AgentRuntime {
 
     private adapterFor(model: ModelInfo, call: AgentCall<z.ZodType | undefined>) {
         if (model.provider === "openai") {
-            if (!call.role.startsWith("design:") && call.role !== "behavior") {
-                throw new Error("OpenAI is available for Design and Behavior.");
-            }
-            if (!process.env.OPENAI_API_KEY?.trim()) {
-                throw new Error("Set OPENAI_API_KEY in the environment that launches Arbiter to use OpenAI.");
-            }
-            return openaiText(model.modelId as Parameters<typeof openaiText>[0]);
+            // The Codex CLI on your `codex login` (ChatGPT plan), never an API key.
+            // `codex exec` can't stop to ask, so Codex's own sandbox does the
+            // fencing: writes only inside this worktree or scratch folder (not its
+            // git refs, which live in the main repo), and no network. Write scopes
+            // are checked when the run ends (enforceScopeAfter).
+            // No `cwd`: the sandbox's root is already `call.cwd`, and the adapter
+            // resolves its cwd inside that root.
+            return codexText(model.modelId, {
+                authMode: "host",
+                sandboxMode: "workspace-write",
+                approvalPolicy: "never",
+                skipGitRepoCheck: true,
+            });
         }
         if (model.provider === "claude-code") {
             const adapter = claudeCodeText(model.modelId as never, {
@@ -239,6 +252,31 @@ export class AgentRuntime {
             onPermissionRequest: (request) => this.decideAcp(request, call),
             openTransport: (ctx) => openAgyTransport(ctx, model.modelId, this.log),
         });
+    }
+
+    /**
+     * Codex has no permission callback, so a clean-room track's writes outside
+     * its files are judged after the run: a `deny` scope reverts them, an `ask`
+     * scope asks you whether to keep them.
+     */
+    private async enforceScopeAfter(call: AgentCall<z.ZodType | undefined>): Promise<void> {
+        if (!call.writeScope) return;
+        // The sandbox's own bookkeeping files aren't the agent's writes.
+        const written = (await changedPaths(call.cwd)).filter((p) => !p.startsWith(".tanstack-"));
+        const stray = outsideScope(written, call.cwd, call.writeScope);
+        if (stray.length === 0) return;
+        const keep =
+            call.writeScope.outside === "ask" &&
+            (await this.broker.request({
+                featureId: call.featureId,
+                agent: call.label,
+                key: `scope:${stray.join(",")}`,
+                title: `Keep writes outside this task's files: ${stray.join(", ")}`,
+                detail: `The task reserved ${call.writeScope.patterns.join(", ") || "no files"}. Declining puts them back.`,
+            }));
+        if (keep) return;
+        await revertPaths(call.cwd, stray);
+        this.log(`[${call.label}] reverted writes outside its files: ${stray.join(", ")}`);
     }
 
     private async decideClaude(request: ClaudePermissionRequest, call: AgentCall<z.ZodType | undefined>): Promise<ClaudePermissionAnswer> {

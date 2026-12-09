@@ -67,7 +67,7 @@ export async function shareDependencies(repo: string, dir: string): Promise<void
  * node_modules link, and the scratch files the Claude Code runner writes into
  * its working directory. In .git/info/exclude, shared by every worktree.
  */
-export const LOCAL_EXCLUDES = ["/node_modules", "/tanstack-claude-*", "/.tanstack-mcp-bridge-*"];
+export const LOCAL_EXCLUDES = ["/node_modules", "/tanstack-claude-*", "/.tanstack-mcp-bridge-*", "/.tanstack-projected-*", "/.tanstack-output-schema-*"];
 
 export async function excludeLocal(repo: string): Promise<void> {
     const exclude = path.join(repo, ".git", "info", "exclude");
@@ -155,4 +155,31 @@ export async function featureDiff(dir: string, base: string): Promise<{ files: C
 
 export async function diffStat(dir: string, base: string): Promise<string> {
     return git(dir, ["diff", "--stat", `${base}...HEAD`]);
+}
+
+/** Every path with uncommitted changes in `dir` (modified, added, deleted, untracked), relative to it. */
+export async function changedPaths(dir: string): Promise<string[]> {
+    const { stdout } = await run("git", ["status", "--porcelain=v1", "-z", "-uall"], { cwd: dir, maxBuffer: 64 * 1024 * 1024 });
+    const parts = stdout.split("\0");
+    const paths: string[] = [];
+    for (let i = 0; i < parts.length; i++) {
+        const entry = parts[i] ?? "";
+        if (entry.length < 4) continue;
+        paths.push(entry.slice(3));
+        // A rename or copy is followed by its source path.
+        if (entry[0] === "R" || entry[0] === "C") paths.push(parts[++i] ?? "");
+    }
+    return [...new Set(paths.filter(Boolean))];
+}
+
+/** Puts `paths` back to how HEAD has them: tracked files restored, new files removed. */
+export async function revertPaths(dir: string, paths: string[]): Promise<void> {
+    for (const p of paths) {
+        const tracked = await git(dir, ["ls-tree", "--name-only", "HEAD", "--", p]).catch(() => "");
+        if (tracked) await git(dir, ["checkout", "HEAD", "--", p]);
+        else {
+            await git(dir, ["rm", "-q", "--cached", "--ignore-unmatch", "--", p]).catch(() => undefined);
+            await rm(path.join(dir, p), { force: true });
+        }
+    }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Action, ModalView, OnboardingView, PermissionPrompt, SpecGapPrompt } from "#shared/contract.ts";
+import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type SpecGapPrompt } from "#shared/contract.ts";
 import { splitPatch } from "./diff-view.ts";
 import { OnboardingCard } from "./onboarding.tsx";
 
@@ -38,6 +38,14 @@ export function ModalBody(props: {
             return <SpecCard modal={modal} act={act} />;
         case "review":
             return <ReviewCard modal={modal} act={act} />;
+        case "verifyFailed":
+            return (
+                <div className="space-y-4">
+                    <h2 className="font-medium">{modal.title}</h2>
+                    <p className="text-sm whitespace-pre-line">{modal.findings}</p>
+                    <LoopBackForm targets={modal.targets} {...(modal.suggested ? { suggested: modal.suggested } : {})} act={act} />
+                </div>
+            );
         case "error":
             return <ErrorCard modal={modal} act={act} />;
     }
@@ -132,6 +140,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
 
 function SpecCard({ modal, act }: { modal: Extract<ModalView, { kind: "spec" }>; act: Act }) {
     const [chosen, setChosen] = useState(modal.decision.options[0]?.id ?? "");
+    const [askingFeedback, setAskingFeedback] = useState(false);
     return (
         <div className="space-y-5">
             <p className="text-xs font-mono text-[var(--muted-foreground)]">
@@ -158,11 +167,18 @@ function SpecCard({ modal, act }: { modal: Extract<ModalView, { kind: "spec" }>;
                     </div>
                 ))}
             </div>
-            <div className="flex justify-end">
-                <button type="button" onClick={() => act({ type: "lockBehavior", optionId: chosen })} className="px-5 py-2 rounded-full selected-fill text-xs font-mono font-medium">
-                    Lock &amp; Synthesize →
-                </button>
-            </div>
+            {askingFeedback ? (
+                <LoopBackForm targets={LOOP_BACK_TARGETS.spec} act={act} cancel={() => setAskingFeedback(false)} />
+            ) : (
+                <div className="flex flex-wrap justify-between gap-3 text-xs font-mono">
+                    <button type="button" onClick={() => setAskingFeedback(true)} className="px-4 py-2 rounded-full quiet-box">
+                        Send back…
+                    </button>
+                    <button type="button" onClick={() => act({ type: "lockBehavior", optionId: chosen })} className="px-5 py-2 rounded-full selected-fill font-medium">
+                        Lock &amp; Synthesize →
+                    </button>
+                </div>
+            )}
         </div>
     );
 }
@@ -255,8 +271,6 @@ function PatchView({ text }: { text: string }) {
 
 function ReviewControls({ modal, act }: { modal: Extract<ModalView, { kind: "review" }>; act: Act }) {
     const [askingFeedback, setAskingFeedback] = useState(false);
-    const [chips, setChips] = useState<string[]>([]);
-    const [text, setText] = useState("");
     const [picked, setPicked] = useState(0);
 
     if (modal.passed) {
@@ -298,43 +312,7 @@ function ReviewControls({ modal, act }: { modal: Extract<ModalView, { kind: "rev
     }
 
     if (askingFeedback) {
-        const send = () => act({ type: "sendBack", chips, text });
-        return (
-            <div className="rounded-xl p-4 quiet-box space-y-3.5 text-xs">
-                <div className="flex items-center justify-between font-mono">
-                    <span>What do you want different?</span>
-                    <button type="button" onClick={() => setAskingFeedback(false)} className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
-                        Cancel
-                    </button>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                    {modal.chips.map((c) => (
-                        <button
-                            key={c}
-                            type="button"
-                            onClick={() => setChips(chips.includes(c) ? chips.filter((x) => x !== c) : [...chips, c])}
-                            className={`px-2.5 py-1 rounded-full quiet-box ${chips.includes(c) ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}
-                        >
-                            {c}
-                        </button>
-                    ))}
-                </div>
-                <input
-                    type="text"
-                    autoComplete="off"
-                    value={text}
-                    onChange={(e) => setText(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && send()}
-                    placeholder="Enter custom feedback for the Design Arena..."
-                    className="w-full bg-transparent py-2 px-3 rounded-lg quiet-box focus:outline-none placeholder:text-[var(--muted-foreground)]"
-                />
-                <div className="flex justify-end">
-                    <button type="button" onClick={send} className="px-4 py-2 rounded-full selected-fill font-mono font-medium">
-                        Send to Design Arena ↺
-                    </button>
-                </div>
-            </div>
-        );
+        return <LoopBackForm targets={LOOP_BACK_TARGETS.review} options={modal.chips} act={act} cancel={() => setAskingFeedback(false)} />;
     }
 
     return (
@@ -346,6 +324,73 @@ function ReviewControls({ modal, act }: { modal: Extract<ModalView, { kind: "rev
                 Pass ✓
             </button>
         </div>
+    );
+}
+
+function LoopBackForm({ targets, options = [], suggested, act, cancel }: {
+    targets: readonly LoopBackTarget[];
+    options?: string[];
+    /** The agent's pick: preselected, and "only these nodes" is on until you untick it. */
+    suggested?: { target: LoopBackTarget; nodes: string[]; label: string };
+    act: Act;
+    cancel?: () => void;
+}) {
+    const [target, setTarget] = useState(suggested && targets.includes(suggested.target) ? suggested.target : targets[0]!);
+    const [onlySuggested, setOnlySuggested] = useState(true);
+    const [chips, setChips] = useState<string[]>([]);
+    const [text, setText] = useState("");
+    const narrowed = suggested !== undefined && target === suggested.target;
+    return (
+        <form
+            className="rounded-xl p-4 quiet-box space-y-3 text-xs"
+            onSubmit={(event) => {
+                event.preventDefault();
+                act({ type: "sendBack", target, ...(narrowed && onlySuggested ? { nodes: suggested.nodes } : {}), chips: target === "design" ? chips : [], text });
+            }}
+        >
+            <label className="flex flex-wrap items-center gap-2 font-mono">
+                Return to
+                <select value={target} onChange={(event) => setTarget(event.target.value as LoopBackTarget)} className="px-3 py-1.5 rounded-lg quiet-box">
+                    {targets.map((stage) => <option key={stage} value={stage}>{LOOP_BACK_LABELS[stage]}</option>)}
+                </select>
+            </label>
+            {narrowed && (
+                <label className="flex items-center gap-2 font-mono">
+                    <input type="checkbox" checked={onlySuggested} onChange={(event) => setOnlySuggested(event.target.checked)} />
+                    Only {suggested.label} (suggested)
+                </label>
+            )}
+            {target === "design" && options.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                    {options.map((chip) => (
+                        <button
+                            key={chip}
+                            type="button"
+                            aria-pressed={chips.includes(chip)}
+                            onClick={() => setChips(chips.includes(chip) ? chips.filter((item) => item !== chip) : [...chips, chip])}
+                            className={`px-2.5 py-1 rounded-full quiet-box ${chips.includes(chip) ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}
+                        >
+                            {chip}
+                        </button>
+                    ))}
+                </div>
+            )}
+            <input
+                type="text"
+                aria-label="Revision feedback"
+                autoComplete="off"
+                value={text}
+                onChange={(event) => setText(event.target.value)}
+                placeholder="What should this stage revisit?"
+                className="w-full bg-transparent py-2 px-3 rounded-lg quiet-box focus:outline-none placeholder:text-[var(--muted-foreground)]"
+            />
+            <div className="flex items-center justify-end gap-3 font-mono">
+                {cancel && <button type="button" onClick={cancel} className="text-[var(--muted-foreground)]">Cancel</button>}
+                <button type="submit" className="px-4 py-2 rounded-full selected-fill font-medium">
+                    Send to {LOOP_BACK_LABELS[target]} ↺
+                </button>
+            </div>
+        </form>
     );
 }
 

@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { and, desc, eq, inArray, isNull, like } from "drizzle-orm";
+import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type LoopBackTarget } from "#shared/contract.ts";
 import type { AccountStatus, Action, FlowEvent, ModalView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState } from "#shared/contract.ts";
-import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, MODELS, modelByKey, type StageConfigs } from "#shared/models.ts";
+import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, type StageConfigs } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
 import { SPLIT_NODE } from "../agents/nodes.ts";
 import type { RunHub } from "../agents/run-hub.ts";
@@ -15,6 +16,7 @@ import { matches, schedulable } from "../workspace/reservations.ts";
 import { detectAccounts as defaultDetect, scanRepo as defaultScan } from "../onboarding/index.ts";
 import { CALIBRATION_QUESTIONS, initialOnboarding, type OnboardingEvent, type OnboardingState, reduceOnboarding, restoreOnboarding, serializeDraft } from "../onboarding/onboarding.ts";
 import * as P from "./prompts.ts";
+import { featureBranch, taskBranches } from "./branches.ts";
 import { resolveTargetNode, routeVerifyFindings, upstreamTargets } from "./return-targets.ts";
 
 const V16_CHIPS = ["Lighter spacing", "Simpler layout", "Show status badges", "More keyboard-driven"];
@@ -33,9 +35,27 @@ class VerifyBudgetError extends Error {}
 
 /** Raised inside a parallel task when the verifier routes work back to an earlier stage node. */
 class StageReturnSignal extends Error {
-    constructor(readonly target: { stage: "design" | "spec"; from: string; modelKeys: string[]; feedback: string }) {
+    constructor(
+        readonly findings: string,
+        readonly suggested: ReturnSuggestion,
+    ) {
         super("stage-return");
     }
+}
+
+/** Where an agent wants work to go: a stage and the exact node(s) in it. */
+interface ReturnSuggestion {
+    target: LoopBackTarget;
+    nodes: string[];
+}
+
+const STAGE_NAMES: Record<StageKey, string> = { idea: "Idea", design: "Design Arena", spec: "Behavior", parallel: "Build & Test", verify: "Verify", review: "Review" };
+
+/** The earliest stage routed findings point at (Design before Behavior), or none when they stay within Build & Test. */
+function suggestionFrom(routed: ReturnType<typeof routeVerifyFindings>): ReturnSuggestion | undefined {
+    if (routed.designTargets.length) return { target: "design", nodes: routed.designTargets.map((d) => d.nodeId) };
+    if (routed.specTargets.length) return { target: "spec", nodes: routed.specTargets.slice(0, 1).map((d) => d.nodeId) };
+    return undefined;
 }
 
 interface TaskState {
@@ -78,8 +98,12 @@ interface Checkpoint {
     prototypes: Prototype[];
     pickedProtoId?: string;
     revisionFeedback: string;
+    buildFeedback?: string;
+    verifyFeedback?: string;
+    verificationFailure?: string;
+    /** An agent's request to send work back: the stages you may pick and its own suggestion. */
+    returnRequest?: { targets: LoopBackTarget[]; suggested?: ReturnSuggestion };
     specModel?: string;
-    specFeedback?: string;
     spec?: string;
     decision?: { id: string; question: string; options: Array<{ id: string; label: string; summary: string; html: string }> };
     behaviorChoice?: string;
@@ -117,8 +141,6 @@ export interface OrchestratorDeps {
     log: (msg: string) => void;
 }
 
-const STAGE_NAMES: Record<string, string> = { idea: "Idea", design: "Design", spec: "Behavior", parallel: "Build & Test", verify: "Verify", review: "Review" };
-
 export const nodeId = {
     design: (key: string) => `d_${key.toLowerCase()}`,
     spec: (key: string) => `s_${key.toLowerCase()}`,
@@ -150,7 +172,7 @@ export class Orchestrator {
 
     async init(): Promise<void> {
         const saved = this.d.db.select().from(t.settings).where(eq(t.settings.key, "stageConfigs")).get();
-        if (saved) this.stageConfigs = saved.value as StageConfigs;
+        if (saved) this.stageConfigs = knownPools(saved.value as Partial<StageConfigs>);
         const limits = this.d.db.select().from(t.settings).where(eq(t.settings.key, "modelLimits")).get();
         for (const [key, until] of Object.entries((limits?.value ?? {}) as Record<string, number>)) {
             if (until > Date.now()) this.limited.set(key, until);
@@ -227,7 +249,7 @@ export class Orchestrator {
             case "reflect":
                 return this.reflect(action.choice);
             case "sendBack":
-                return this.sendBack(action.chips, action.text);
+                return this.sendBack(action.target ?? "design", action.chips, action.text, action.nodes ?? []);
             case "reset":
                 return this.reset();
             case "stop":
@@ -558,7 +580,8 @@ export class Orchestrator {
         if (!proto) return;
         f.pickedProtoId = protoId;
         this.decision(f, "design", "pick-prototype", { protoId, name: proto.name, modelKey: proto.modelKey, iteration: f.iteration, shown: f.prototypes.map((p) => ({ id: p.id, modelKey: p.modelKey, name: p.name })) });
-        f.specModel = this.stageConfigs.spec[0] ?? "Carbon";
+        f.specModel = this.stageConfigs.spec[0] ?? DEFAULT_STAGE_CONFIGS.spec[0] ?? "Hydrogen";
+        f.stage = "spec";
         this.working("routing chosen prototype to behavior spec");
         this.light([{ from: nodeId.design(proto.modelKey), to: nodeId.spec(f.specModel) }]);
         await this.runBehavior();
@@ -569,24 +592,23 @@ export class Orchestrator {
     private async runBehavior(): Promise<void> {
         const f = this.need();
         const proto = this.picked(f);
-        const specModel = f.specModel ?? "Carbon";
+        const specModel = f.specModel ?? "Hydrogen";
         const scratch = await this.scratch(f, "behavior");
         await this.guard(async () => {
             const targets = upstreamTargets(f, "spec");
-            const feedback = [f.revisionFeedback, f.specFeedback].filter(Boolean).join("\n\n");
-            const { system, prompt } = P.behaviorPrompt({ idea: f.idea, repo: f.repo, protoName: proto.name, protoHtml: proto.html, feedback, targets });
+            const { system, prompt } = P.behaviorPrompt({ idea: f.idea, repo: f.repo, protoName: proto.name, protoHtml: proto.html, feedback: f.revisionFeedback, targets });
             const result = await this.routed(specModel, [...this.stageConfigs.spec, ...fallbacksFor(specModel)], (key) => {
                 f.specModel = key;
                 return this.d.runtime.run({ featureId: f.id, role: "behavior", label: `${key} · behavior`, modelKey: key, cwd: scratch, system, prompt, schema: P.behaviorSchema, signal: this.abort.signal });
             });
             if (result.data.sendBack) {
                 const target = resolveTargetNode(result.data.sendBack.nodeId, targets) ?? targets.find((t) => t.nodeId === nodeId.design(proto.modelKey)) ?? targets[0];
-                if (target?.stage === "design" && target.modelKey) {
-                    return await this.returnToDesignNodes(f, nodeId.spec(f.specModel ?? specModel), [target.modelKey], result.data.sendBack.reason);
+                if (target?.stage === "design") {
+                    f.stage = "spec";
+                    return this.requestReturn(f, `${f.specModel ?? specModel} asks for another design pass:\n${result.data.sendBack.reason}`, ["design"], { target: "design", nodes: [target.nodeId] });
                 }
             }
             if (!result.data.spec || !result.data.decision) throw new Error("Behavior agent returned no spec or decision.");
-            f.specFeedback = undefined;
             f.fixingNodes = undefined;
             f.spec = result.data.spec;
             f.decision = {
@@ -596,9 +618,8 @@ export class Orchestrator {
             };
             this.artifact(f, "behavior", { spec: f.spec, decision: f.decision });
             f.stage = "spec";
-            // v16: on a revision round the behaviour rule is already locked, so go straight on.
+            // A Review → Design revision carries the locked interaction rule forward.
             if (f.iteration > 1 && f.behaviorChoice) {
-                this.working("behavior locked · synthesizing code & blind tests");
                 await this.lockBehavior(f.behaviorChoice, true);
                 return;
             }
@@ -637,36 +658,33 @@ export class Orchestrator {
             const split = await this.routed(DEFAULT_TRACKS.split, fallbacksFor(DEFAULT_TRACKS.split), (key) =>
                 this.d.runtime.run({
                     featureId: f.id, role: "split", label: `${key} · split`, modelKey: key, cwd: scratch,
-                    ...P.splitPrompt({ spec: f.spec ?? "", repo: f.repo, targets }), schema: P.splitSchema, signal: this.abort.signal,
+                    ...P.splitPrompt({ spec: f.spec ?? "", repo: f.repo, targets, ...(f.buildFeedback ? { feedback: f.buildFeedback } : {}) }), schema: P.splitSchema, signal: this.abort.signal,
                 }),
             );
             if (split.data.sendBack) {
                 const target = resolveTargetNode(split.data.sendBack.nodeId, targets) ?? targets.find((x) => x.stage === "spec");
-                if (target?.stage === "design" && target.modelKey) {
-                    return await this.returnToDesignNodes(f, SPLIT_NODE, [target.modelKey], split.data.sendBack.reason);
-                }
-                return await this.returnToSpecNode(f, SPLIT_NODE, target?.modelKey ?? f.specModel ?? "Carbon", split.data.sendBack.reason);
+                const stage = target?.stage === "design" ? "design" : "spec";
+                const node = target?.nodeId ?? nodeId.spec(f.specModel ?? DEFAULT_STAGE_CONFIGS.spec[0] ?? "Hydrogen");
+                return this.requestReturn(f, `The split planner can't divide this into tasks yet:\n${split.data.sendBack.reason}`, ["spec", "design"], { target: stage, nodes: [node] });
             }
             if (split.data.tasks.length === 0) throw new Error("Split planner returned no tasks.");
             f.testCommand = split.data.testCommand;
             f.tasks = split.data.tasks.map((task, i) => {
-                const tid = `t${i + 1}`;
-                const base = `arbiter/${f.id}/${tid}`;
+                const tid = f.iteration === 1 ? `t${i + 1}` : `r${f.iteration}-t${i + 1}`;
                 return {
                     id: tid, title: task.title, description: task.description, files: task.files, testFiles: task.testFiles,
                     buildModel: DEFAULT_TRACKS.build, testModel: DEFAULT_TRACKS.test,
-                    buildBranch: `${base}-build`, testBranch: `${base}-test`, verifyBranch: base, status: "queued",
+                    ...taskBranches(f.id, tid), status: "queued",
                 };
             });
-            this.d.db.delete(t.tasks).where(eq(t.tasks.featureId, f.id)).run();
             this.d.db.insert(t.tasks).values(f.tasks.map((task) => ({
                 id: `${f.id}-${task.id}`, featureId: f.id, title: task.title, description: task.description,
                 files: task.files, testFiles: task.testFiles, branch: task.verifyBranch, status: "queued" as const,
-            }))).run();
+            }))).onConflictDoNothing().run();
             this.artifact(f, "split", split.data);
 
             this.working("parallel clean-room · writing code & tests separately");
-            const specNode = nodeId.spec(f.specModel ?? "Carbon");
+            const specNode = nodeId.spec(f.specModel ?? "Hydrogen");
             this.light(this.parallelNodes(f).map((n) => ({ from: specNode, to: n.id })));
 
             await this.scheduleTasks(f);
@@ -713,17 +731,21 @@ export class Orchestrator {
                     await Promise.allSettled(running.values());
                     break;
                 }
+                if (f.verificationFailure) break;
             }
         } finally {
             this.abort.signal.removeEventListener("abort", onParentAbort);
         }
         if (returnSignal) {
+            // A verifier pointed at an earlier stage: the other tasks are stopped
+            // and you choose where the work goes (nothing restarts by itself).
             const sig = returnSignal as StageReturnSignal;
-            if (sig.target.stage === "design") {
-                return this.returnToDesignNodes(f, sig.target.from, sig.target.modelKeys, sig.target.feedback);
-            }
-            return this.returnToSpecNode(f, sig.target.from, sig.target.modelKeys[0] ?? f.specModel ?? "Carbon", sig.target.feedback);
+            f.stage = "verify";
+            for (const task of f.tasks) if (task.status !== "done") this.release(f, task);
+            this.requestReturn(f, sig.findings, LOOP_BACK_TARGETS.verify, sig.suggested);
+            return;
         }
+        if (f.verificationFailure) return;
         if (f.tasks.some((task) => task.status === "failed")) throw new Error("A task couldn't be verified.");
         await this.integrate();
     }
@@ -736,7 +758,7 @@ export class Orchestrator {
             delete task.fixFeedback;
             await this.runTargetedTracks(f, task, buildDir, testDir, code, test, signal);
         } else {
-            await Promise.all([this.runBuild(f, task, buildDir, undefined, signal), this.runTests(f, task, testDir, undefined, signal)]);
+            await Promise.all([this.runBuild(f, task, buildDir, f.buildFeedback, signal), this.runTests(f, task, testDir, f.buildFeedback, signal)]);
         }
         await this.verifyLoop(f, task, buildDir, testDir, signal);
     }
@@ -782,24 +804,20 @@ export class Orchestrator {
             const targets = upstreamTargets(f, "verify", task.id);
             const routed = routeVerifyFindings(verdict.findings, targets, { defaultTaskId: task.id, defaultDesignNodeId });
             const verifier = f.verifier ?? this.verifierModel();
-            if (routed.designTargets.length > 0) {
-                throw new StageReturnSignal({
-                    stage: "design",
-                    from: nodeId.verify(verifier),
-                    modelKeys: routed.designTargets.map((d) => d.modelKey),
-                    feedback: routed.designTargets.flatMap((d) => d.notes).join("\n"),
-                });
-            }
-            if (routed.specTargets.length > 0) {
-                const target = routed.specTargets[0]!;
-                throw new StageReturnSignal({
-                    stage: "spec",
-                    from: nodeId.verify(verifier),
-                    modelKeys: [target.modelKey],
-                    feedback: target.notes.join("\n"),
-                });
+            const findingsText = [`Could not verify "${task.title}".`, ...verdict.findings.map((finding) => `• (${finding.fault}) ${finding.note}`)].join("\n");
+            const suggested = suggestionFrom(routed);
+            if (suggested) {
+                task.status = "failed";
+                throw new StageReturnSignal(findingsText, suggested);
             }
             const gaps = routed.specGaps;
+            if (f.tasks.length === 1 && (gaps.length > 0 || loop >= MAX_VERIFY_LOOPS)) {
+                f.stage = "verify";
+                task.status = "failed";
+                this.release(f, task);
+                this.requestReturn(f, findingsText, LOOP_BACK_TARGETS.verify);
+                return;
+            }
             if (loop >= MAX_VERIFY_LOOPS) {
                 const answer = await this.askSpecGap(`The verifier still fails "${task.title}" after ${MAX_VERIFY_LOOPS} rounds:\n${verdict.findings.map((x) => `• (${x.fault}) ${x.note}`).join("\n")}\n\nHow should it proceed?`);
                 if (signal.aborted) return;
@@ -985,10 +1003,9 @@ export class Orchestrator {
     private async integrate(): Promise<void> {
         const f = this.need();
         f.stage = "verify";
-        this.spendVerify(f);
         const verifier = this.verifierModel();
         f.verifier = verifier;
-        const branch = `arbiter/${f.id}/feature`;
+        const branch = featureBranch(f.id, f.iteration);
         f.featureBranch = branch;
         const name = `${f.id}-feature`;
         const dir = path.join(gitOps.worktreeRoot(f.repo), name);
@@ -997,30 +1014,26 @@ export class Orchestrator {
         await gitOps.addWorktree(f.repo, name, branch, f.baseBranch);
         for (const task of f.tasks) await gitOps.mergeInto(dir, task.verifyBranch, `Merge ${task.title}`);
 
-        if (f.tasks.length > 1) {
+        if (f.tasks.length > 1 || f.verifyFeedback !== undefined) {
+            this.spendVerify(f);
             this.working("verifying the merged feature · full suite");
             const targets = upstreamTargets(f, "verify");
-            const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets });
+            const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets, ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}) });
             const result = await this.d.runtime.run({ featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
             await gitOps.git(dir, ["reset", "-q", "--hard"]);
             const roundNum = (f.featureRounds?.length ?? 0) + 1;
             f.featureRounds = [...(f.featureRounds ?? []), this.round("feature", "Whole feature", roundNum, result.data)];
-            this.push();
+            this.artifact(f, "verdict", { task: "feature", ...result.data });
             if (result.data.verdict === "fail") {
                 for (const finding of result.data.findings) {
                     this.d.db.insert(t.verifyFindings).values({ id: randomUUID(), featureId: f.id, taskId: "feature", loop: roundNum, fault: finding.fault, note: finding.note }).run();
                 }
+                const findingsText = [result.data.summary, ...result.data.findings.map((x) => `• (${x.fault}) ${x.note}`)].join("\n");
                 const pickedProto = f.prototypes.find((p) => p.id === f.pickedProtoId) ?? f.prototypes[0];
                 const routed = routeVerifyFindings(result.data.findings, targets, pickedProto ? { defaultDesignNodeId: nodeId.design(pickedProto.modelKey) } : {});
-                if (routed.designTargets.length > 0) {
-                    await gitOps.removeWorktree(f.repo, dir).catch(() => undefined);
-                    return await this.returnToDesignNodes(f, nodeId.verify(verifier), routed.designTargets.map((d) => d.modelKey), routed.designTargets.flatMap((d) => d.notes).join("\n"));
-                }
-                if (routed.specTargets.length > 0) {
-                    await gitOps.removeWorktree(f.repo, dir).catch(() => undefined);
-                    const target = routed.specTargets[0]!;
-                    return await this.returnToSpecNode(f, nodeId.verify(verifier), target.modelKey, target.notes.join("\n"));
-                }
+                // Findings for an earlier stage: you choose (the suggestion is preselected).
+                const suggested = suggestionFrom(routed);
+                if (suggested) return this.requestReturn(f, findingsText, LOOP_BACK_TARGETS.verify, suggested);
 
                 const gaps = routed.specGaps;
                 for (const gap of gaps) {
@@ -1029,6 +1042,7 @@ export class Orchestrator {
                     f.spec = `${f.spec}\n\n## Clarification\n${gap}\n→ ${answer}`;
                 }
 
+                // Findings for specific tracks go straight back to them (within the verify budget).
                 const fallbackAll = routed.parallelNotes.size === 0;
                 const sentBackNodes: string[] = [];
                 for (const task of f.tasks) {
@@ -1042,17 +1056,10 @@ export class Orchestrator {
                     task.status = "queued";
                     for (const track of task.fixing) sentBackNodes.push(`p_${track}_${task.id}`);
                 }
+                // Nothing pointed anywhere: ask rather than re-run every track blind.
+                if (sentBackNodes.length === 0) return this.requestReturn(f, findingsText, LOOP_BACK_TARGETS.verify);
 
                 await gitOps.removeWorktree(f.repo, dir).catch(() => undefined);
-                if (sentBackNodes.length === 0) {
-                    // Fallback: no targetable node matched, send back all tracks.
-                    for (const task of f.tasks) {
-                        task.fixing = ["code", "test"];
-                        task.fixFeedback = { code: "The merged feature failed verification; review and fix.", test: "The merged feature failed verification; review and fix." };
-                        task.status = "queued";
-                        sentBackNodes.push(`p_code_${task.id}`, `p_test_${task.id}`);
-                    }
-                }
                 this.d.emitFlow({ kind: "sendBack", from: nodeId.verify(verifier), to: sentBackNodes });
                 f.stage = "parallel";
                 this.working(`verifier sent back ${sentBackNodes.length === 1 ? sentBackNodes[0] : `${sentBackNodes.length} nodes`} · fixing`);
@@ -1075,60 +1082,39 @@ export class Orchestrator {
         this.showReview();
     }
 
-    private async cleanupWorktreesForReturn(f: Checkpoint): Promise<void> {
-        for (const task of f.tasks) await this.removeTaskWorktrees(f, task, true);
-        if (f.featureBranch) await gitOps.git(f.repo, ["branch", "-D", f.featureBranch]).catch(() => undefined);
-        this.d.db
-            .update(t.fileReservations)
-            .set({ releasedAt: new Date() })
-            .where(and(like(t.fileReservations.taskId, `${f.id}-%`), isNull(t.fileReservations.releasedAt)))
-            .run();
+    /**
+     * An agent (Behavior, the split planner, or the verifier) wants work to go
+     * back to an earlier stage. It never goes by itself: the feature waits for
+     * you, with the agent's target preselected.
+     */
+    private requestReturn(f: Checkpoint, findings: string, targets: readonly LoopBackTarget[], suggested?: ReturnSuggestion): void {
+        f.verificationFailure = findings;
+        f.returnRequest = { targets: [...targets], ...(suggested ? { suggested } : {}) };
+        this.waiting(`${STAGE_NAMES[f.stage]} · choose where to send the findings`);
+        this.showVerifyFailure();
     }
 
-    private async returnToDesignNodes(f: Checkpoint, from: string, modelKeys: string[], feedback: string): Promise<void> {
-        const targets = [...new Set(modelKeys)].filter((k) => f.designModels.includes(k));
-        const resolved = targets.length ? targets : f.designModels.slice(0, 1);
-        const to = resolved.map(nodeId.design);
-        this.decision(f, f.stage, "agent-send-back", { from, to, stage: "design", feedback });
-        this.d.emitFlow({ kind: "sendBack", from, to });
-        await this.cleanupWorktreesForReturn(f);
-        f.iteration += 1;
-        f.revisionFeedback = feedback;
-        f.designTargets = resolved;
-        f.fixingNodes = to;
-        f.specFeedback = undefined;
-        f.spec = undefined;
-        f.decision = undefined;
-        f.behaviorChoice = undefined;
-        f.tasks = [];
-        f.featureBranch = undefined;
-        f.featureRounds = undefined;
-        f.summary = undefined;
-        f.diffStat = undefined;
-        f.lit = ["idea", ...f.designModels.map(nodeId.design)];
-        f.stage = "design";
-        this.d.db.update(t.features).set({ iteration: f.iteration }).where(eq(t.features.id, f.id)).run();
-        await this.runDesign();
+    private showVerifyFailure(): void {
+        const f = this.need();
+        const request = f.returnRequest;
+        const suggested = request?.suggested;
+        this.modal = {
+            kind: "verifyFailed",
+            title: f.stage === "verify" ? "Verification failed" : `${STAGE_NAMES[f.stage]} asks to revisit earlier work`,
+            findings: f.verificationFailure ?? "",
+            targets: request?.targets ?? [...LOOP_BACK_TARGETS.verify],
+            ...(suggested ? { suggested: { ...suggested, label: suggested.nodes.map((id) => this.nodeLabel(f, id)).join(", ") } } : {}),
+        };
+        this.push();
     }
 
-    private async returnToSpecNode(f: Checkpoint, from: string, modelKey: string, feedback: string): Promise<void> {
-        const targetNodeId = nodeId.spec(modelKey);
-        this.decision(f, f.stage, "agent-send-back", { from, to: [targetNodeId], stage: "spec", feedback });
-        this.d.emitFlow({ kind: "sendBack", from, to: [targetNodeId] });
-        await this.cleanupWorktreesForReturn(f);
-        f.specModel = modelKey;
-        f.specFeedback = feedback;
-        f.fixingNodes = [targetNodeId];
-        f.decision = undefined;
-        f.behaviorChoice = undefined;
-        f.tasks = [];
-        f.featureBranch = undefined;
-        f.featureRounds = undefined;
-        f.summary = undefined;
-        f.diffStat = undefined;
-        f.lit = ["idea", ...f.designModels.map(nodeId.design), targetNodeId];
-        f.stage = "spec";
-        await this.runBehavior();
+    /** "Hydrogen · design" for `d_hydrogen`. */
+    private nodeLabel(f: Checkpoint, id: string): string {
+        const design = f.designModels.find((k) => nodeId.design(k) === id);
+        if (design) return `${design} · design`;
+        const spec = MODELS.find((m) => nodeId.spec(m.key) === id);
+        if (spec) return `${spec.key} · behavior`;
+        return id;
     }
 
     // ── 06 · Review ──────────────────────────────────────────────────────────
@@ -1171,17 +1157,24 @@ export class Orchestrator {
     /** Pass is your merge click: the feature branch merges into the project's base branch locally. Nothing is pushed. */
     private async pass(): Promise<void> {
         const f = this.need();
-        if (f.stage !== "review" || f.passed || !f.featureBranch) return;
+        if (this.moving || f.stage !== "review" || f.passed || !f.featureBranch) return;
+        this.moving = true;
         const current = await gitOps.currentBranch(f.repo);
         if (current !== f.baseBranch || !(await gitOps.isClean(f.repo))) {
             this.fail(`To merge, ${f.repo} needs ${f.baseBranch} checked out with no uncommitted changes (it has ${current}${(await gitOps.isClean(f.repo)) ? "" : " with changes"}). The feature is ready on branch ${f.featureBranch}.`);
             return;
         }
-        await gitOps.mergeInto(f.repo, f.featureBranch, `Arbiter: ${f.idea}`);
+        try {
+            await gitOps.mergeInto(f.repo, f.featureBranch, `Arbiter: ${f.idea}`);
+        } catch (error) {
+            this.fail(error instanceof Error ? error.message : String(error));
+            return;
+        }
         f.passed = true;
         f.merged = `${f.featureBranch} → ${f.baseBranch}`;
         this.decision(f, "review", "pass", { iteration: f.iteration });
         this.d.db.update(t.features).set({ status: "merged", stage: "review", checkpoint: f, updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
+        this.moving = false;
         this.status = "review · merged";
         this.showReview();
     }
@@ -1202,26 +1195,107 @@ export class Orchestrator {
         return [`Prefer ${proto.modelKey} for ${proto.name.toLowerCase()} interfaces`, ...(rule ? [`Default to ${rule.label.toLowerCase()} in future features`] : [])];
     }
 
-    /** "Not quite right…": feedback goes back to the Design Arena for another round. */
-    private async sendBack(chips: string[], text: string): Promise<void> {
-        const f = this.need();
-        if (this.moving || f.stage !== "review") return;
-        f.revisionFeedback = [...chips, text.trim()].filter(Boolean).join(" · ") || "Lighter visual chrome and tighter spacing";
-        this.decision(f, "review", "send-back", { chips, text, iteration: f.iteration });
-        this.working("returning feedback to design arena");
-        this.d.emitFlow({ kind: "return" });
-        for (const task of f.tasks) await this.removeTaskWorktrees(f, task, true);
-        if (f.featureBranch) await gitOps.git(f.repo, ["branch", "-D", f.featureBranch]).catch(() => undefined);
+    private async sendBack(target: LoopBackTarget, chips: string[], text: string, nodes: string[] = []): Promise<void> {
+        const f = this.feature;
+        // An agent's request names the stages it may go to; otherwise the stage's own list.
+        const allowed = f?.returnRequest?.targets ?? (f ? LOOP_BACK_TARGETS[f.stage] : []);
+        if (!f || this.moving || f.passed || !allowed.includes(target)) return;
+        if (f.stage === "verify" && !f.verificationFailure) return;
+
+        const source = f.stage;
+        const verifierNode = nodeId.verify(f.verifier ?? this.verifierModel());
+        const specNode = nodeId.spec(f.specModel ?? DEFAULT_STAGE_CONFIGS.spec[0] ?? "Hydrogen");
+        const designNodes = f.designModels.map(nodeId.design);
+        const trackNodes = this.parallelNodes(f).map((n) => n.id);
+        const chosen = (all: string[]) => (nodes.some((n) => all.includes(n)) ? all.filter((n) => nodes.includes(n)) : all);
+        const specTarget = nodes.find((n) => MODELS.some((m) => nodeId.spec(m.key) === n)) ?? specNode;
+        const destinations = { design: chosen(designNodes), spec: [specTarget], parallel: trackNodes, verify: [verifierNode] };
+        const litByTarget = {
+            design: designNodes,
+            spec: [...designNodes, specNode],
+            parallel: [...designNodes, specNode],
+            verify: [...designNodes, specNode, ...trackNodes, verifierNode],
+        };
+        const feedback = [f.verificationFailure, ...chips, text.trim()].filter(Boolean).join("\n") ||
+            (source === "review" && target === "design" ? "Lighter visual chrome and tighter spacing" : "");
+        this.decision(f, source, "send-back", { target, chips, text, feedback, iteration: f.iteration });
+
+        // Emit while the old nodes are still on the canvas.
+        if (source === "review" && target === "design") this.d.emitFlow({ kind: "return" });
+        else this.d.emitFlow({
+            kind: "sendBack",
+            from: source === "spec" ? specNode : source === "verify" ? verifierNode : source === "parallel" ? SPLIT_NODE : "review",
+            to: destinations[target],
+            rewindTo: target,
+        });
+
+        const oldTasks = f.tasks;
+        const featureDir = path.join(gitOps.worktreeRoot(f.repo), `${f.id}-feature`);
         f.iteration += 1;
-        f.designTargets = undefined;
-        f.fixingNodes = undefined;
-        f.specFeedback = undefined;
-        f.tasks = [];
-        f.summary = undefined;
-        f.lit = ["idea", ...f.designModels.map(nodeId.design)];
-        f.stage = "design";
-        this.d.db.update(t.features).set({ iteration: f.iteration }).where(eq(t.features.id, f.id)).run();
-        await this.runDesign();
+        f.stage = target;
+        f.lit = ["idea", ...litByTarget[target]];
+        delete f.featureBranch;
+        delete f.diffStat;
+        delete f.verificationFailure;
+        delete f.returnRequest;
+        delete f.verifyFeedback;
+        delete f.designTargets;
+        delete f.fixingNodes;
+        if (target !== "verify") {
+            f.tasks = [];
+            delete f.summary;
+            delete f.testCommand;
+            delete f.featureRounds;
+            delete f.verifyRuns;
+            delete f.verifyAllowance;
+            delete f.buildFeedback;
+        }
+        if (target === "design" || target === "spec") {
+            f.revisionFeedback = [f.revisionFeedback, feedback].filter(Boolean).join("\n");
+            delete f.spec;
+            delete f.decision;
+            if (source !== "review" || target !== "design") delete f.behaviorChoice;
+        }
+        if (target === "design") {
+            delete f.pickedProtoId;
+            // Only the chosen design nodes re-run; the others keep their prototypes.
+            const only = f.designModels.filter((k) => nodes.includes(nodeId.design(k)));
+            if (only.length && only.length < f.designModels.length) {
+                f.designTargets = only;
+                f.fixingNodes = only.map(nodeId.design);
+            }
+        }
+        if (target === "spec") {
+            const model = MODELS.find((m) => nodes.includes(nodeId.spec(m.key)));
+            if (model) {
+                f.specModel = model.key;
+                f.fixingNodes = [nodeId.spec(model.key)];
+            }
+        }
+        if (target === "parallel") f.buildFeedback = feedback;
+        if (target === "verify") {
+            f.verifyFeedback = feedback;
+            f.verifyAllowance = Math.max(f.verifyAllowance ?? 0, (f.verifyRuns ?? 0) + 1);
+        }
+
+        this.working(`returning to ${LOOP_BACK_LABELS[target]}`);
+        const signal = this.abort.signal;
+        await this.guard(async () => {
+            if (source === "verify" && oldTasks.every((task) => task.status === "done")) {
+                await gitOps.removeWorktree(f.repo, featureDir);
+            }
+            if (target !== "verify") {
+                for (const task of oldTasks) {
+                    this.release(f, task);
+                    await this.removeTaskWorktrees(f, task);
+                }
+            }
+            if (signal.aborted) return;
+            if (target === "design") return this.runDesign();
+            if (target === "spec") return this.runBehavior();
+            if (target === "parallel") return this.runBuildAndTest();
+            return this.integrate();
+        });
     }
 
     /**
@@ -1273,6 +1347,8 @@ export class Orchestrator {
         if ((f.verifyRuns ?? 0) >= (f.verifyAllowance ?? Number.POSITIVE_INFINITY)) f.verifyAllowance = (f.verifyRuns ?? 0) + Math.max(1, f.tasks.length);
         if (f.step === "waiting") {
             this.moving = false;
+            // An agent's request to send work back waits on you, whatever the stage.
+            if (f.verificationFailure) return this.showVerifyFailure();
             if (f.stage === "design") return this.showDesign();
             if (f.stage === "spec") return this.showSpec();
             if (f.stage === "review") return this.showReview();
@@ -1348,7 +1424,7 @@ export class Orchestrator {
         if (!f) return;
         this.d.db
             .update(t.features)
-            .set({ checkpoint: f, stage: f.stage, status: f.passed ? "merged" : status, updatedAt: new Date() })
+            .set({ checkpoint: f, stage: f.stage, iteration: f.iteration, branch: f.featureBranch ?? null, status: f.passed ? "merged" : status, updatedAt: new Date() })
             .where(eq(t.features.id, f.id))
             .run();
     }
@@ -1386,12 +1462,9 @@ export class Orchestrator {
         this.d.db.update(t.fileReservations).set({ releasedAt: new Date() }).where(eq(t.fileReservations.taskId, `${f.id}-${task.id}`)).run();
     }
 
-    private async removeTaskWorktrees(f: Checkpoint, task: TaskState, deleteBranches = false): Promise<void> {
+    private async removeTaskWorktrees(f: Checkpoint, task: TaskState): Promise<void> {
         for (const suffix of ["build", "test", "verify"]) {
             await gitOps.removeWorktree(f.repo, path.join(gitOps.worktreeRoot(f.repo), `${f.id}-${task.id}-${suffix}`)).catch(() => undefined);
-        }
-        if (deleteBranches) {
-            for (const b of [task.buildBranch, task.testBranch, task.verifyBranch]) await gitOps.git(f.repo, ["branch", "-D", b]).catch(() => undefined);
         }
     }
 
@@ -1418,6 +1491,8 @@ export class Orchestrator {
         const order = [...new Set([key, ...fallbacks])];
         let last: QuotaError | undefined;
         for (const k of order) {
+            // A checkpoint from before a provider dropped a model (Carbon, Neon): use the fallbacks.
+            if (!MODELS.some((m) => m.key === k)) continue;
             const until = this.limited.get(k);
             if (until && until > Date.now()) {
                 last ??= new QuotaError(k, `${k} is out of usage until ${new Date(until).toLocaleTimeString()}`);
@@ -1469,7 +1544,7 @@ export class Orchestrator {
  * onto them is how a quota outage turns into an Opus bill. Out of options → pause.
  */
 export function fallbacksFor(key: string): string[] {
-    const provider = modelByKey(key)?.provider;
+    const provider = MODELS.find((m) => m.key === key)?.provider;
     const others = MODELS.filter((m) => m.key !== key && !m.opusClass);
     return [...others.filter((m) => m.provider !== provider), ...others.filter((m) => m.provider === provider)].map((m) => m.key);
 }

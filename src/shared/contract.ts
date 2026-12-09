@@ -3,6 +3,24 @@ import type { Provider, StageConfigs } from "./models.ts";
 /** v16's six visible stages. */
 export type StageKey = "idea" | "design" | "spec" | "parallel" | "verify" | "review";
 
+export type LoopBackTarget = "design" | "spec" | "parallel" | "verify";
+
+export const LOOP_BACK_TARGETS: Record<StageKey, readonly LoopBackTarget[]> = {
+    idea: [],
+    design: [],
+    spec: ["design"],
+    parallel: [],
+    verify: ["parallel", "spec", "design"],
+    review: ["design", "spec", "parallel", "verify"],
+};
+
+export const LOOP_BACK_LABELS: Record<LoopBackTarget, string> = {
+    design: "Design Arena",
+    spec: "Behavior",
+    parallel: "Build & Test",
+    verify: "Verify",
+};
+
 /** One Design Arena option: a real, rendered HTML mockup from one model. */
 export interface Prototype {
     id: string;
@@ -75,7 +93,7 @@ export type OnboardingStep = "connect" | "scan" | "propose" | "calibrate" | "rea
 
 export interface AccountStatus {
     provider: Provider;
-    label: "Claude Code" | "Antigravity";
+    label: "Claude Code" | "Antigravity" | "OpenAI";
     state: "detecting" | "connected" | "missing";
     /** Model keys. */
     models: string[];
@@ -134,6 +152,18 @@ export type ModalView =
           merged: string;
           reflection: "saved" | "none" | null;
       }
+    /**
+     * Findings that need you to pick where work goes: a failed verification, or
+     * an agent (Behavior, the split planner) asking to revisit an earlier stage.
+     * `suggested` is the agent's own pick, preselected; it never goes by itself.
+     */
+    | {
+          kind: "verifyFailed";
+          title: string;
+          findings: string;
+          targets: LoopBackTarget[];
+          suggested?: { target: LoopBackTarget; nodes: string[]; label: string };
+      }
     | { kind: "error"; message: string; canRetry: boolean };
 
 export interface ViewState {
@@ -179,8 +209,8 @@ export interface AgentRunRef {
 export type FlowEvent =
     | { kind: "light"; pairs: Array<{ from: string; to: string }>; duration?: number }
     | { kind: "return" }
-    /** The verifier rejected tracks: v16's loop-back arc from the verify node to each one. */
-    | { kind: "sendBack"; from: string; to: string[] }
+    /** Animate a return from a stage node to one or more earlier nodes. */
+    | { kind: "sendBack"; from: string; to: string[]; rewindTo?: LoopBackTarget }
     | { kind: "reset" };
 
 /** Everything the renderer can ask the orchestrator to do. */
@@ -191,7 +221,8 @@ export type Action =
     | { type: "lockBehavior"; optionId: string }
     | { type: "pass" }
     | { type: "reflect"; choice: number | null }
-    | { type: "sendBack"; chips: string[]; text: string }
+    /** `nodes`: only these nodes of the target stage re-run (e.g. one design model). */
+    | { type: "sendBack"; target?: LoopBackTarget; nodes?: string[]; chips: string[]; text: string }
     | { type: "reset" }
     /** Stop the agents now; the feature pauses where it is and Retry resumes it. */
     | { type: "stop" }

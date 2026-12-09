@@ -108,7 +108,7 @@ function Connect({ modal, act, detecting, noneFound }: { modal: OnboardingView; 
     const count = availableOf(modal.accounts).length;
     return (
         <>
-            <Header title="Connecting your accounts" subtitle="Found through ACP. Nothing to sign in to." step="connect" />
+            <Header title="Connecting your accounts" subtitle="Found from the CLIs signed in on this Mac." step="connect" />
             <div className="space-y-2 text-xs font-mono">
                 {modal.accounts.map((a) => (
                     <div key={a.provider} className="flex items-center justify-between rounded-xl px-4 py-3 quiet-box">
