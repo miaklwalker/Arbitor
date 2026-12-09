@@ -1,0 +1,1365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arbiter — Single Wispy White Line</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    /* v9 Clean Micro-Dot Background */
+    .dot-field {
+      background-image: radial-gradient(
+        color-mix(in srgb, var(--foreground) 9%, transparent) 1px,
+        transparent 1px
+      );
+      background-size: 24px 24px;
+    }
+
+    /* Gentle Screen Darkening Scrim for Centered Modals */
+    .modal-scrim {
+      background-color: rgba(0, 0, 0, 0.54);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      transition: opacity 340ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .scrim-hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .modal-card {
+      background-color: color-mix(in srgb, var(--card) 94%, var(--background) 6%);
+      border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+      box-shadow: 0 24px 64px -16px rgba(0, 0, 0, 0.48);
+      transition: transform 340ms cubic-bezier(0.16, 1, 0.3, 1),
+                  opacity 340ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .scrim-hidden .modal-card {
+      transform: translateY(10px) scale(0.985);
+      opacity: 0;
+    }
+
+    .hairline-b { border-bottom: 1px solid color-mix(in srgb, var(--border) 52%, transparent); }
+    .hairline-t { border-top: 1px solid color-mix(in srgb, var(--border) 52%, transparent); }
+    .quiet-box {
+      border: 1px solid color-mix(in srgb, var(--border) 62%, transparent);
+      background-color: color-mix(in srgb, var(--background) 75%, var(--card) 25%);
+      transition: border-color 180ms ease, background-color 180ms ease;
+    }
+    .quiet-box:hover {
+      border-color: color-mix(in srgb, var(--foreground) 52%, transparent);
+    }
+    .selected-fill {
+      background-color: var(--foreground);
+      color: var(--background);
+      border-color: var(--foreground);
+    }
+    .subtle-fill {
+      background-color: color-mix(in srgb, var(--foreground) 5.5%, transparent);
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] dot-field antialiased m-0 p-0 min-h-screen overflow-hidden flex flex-col">
+
+  <!-- v9 Constellation Logo & Monospace Header -->
+  <header class="relative z-30 max-w-6xl w-full mx-auto px-5 sm:px-8 pt-5 pb-2 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+    <div class="flex items-center gap-3">
+      <button onclick="resetAll()" class="flex items-center gap-2.5 text-left">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" class="text-[var(--foreground)]">
+          <circle cx="2.2" cy="8" r="1.7" fill="currentColor" />
+          <circle cx="6.2" cy="4.2" r="1.4" fill="currentColor" fill-opacity="0.72" />
+          <circle cx="6.2" cy="11.8" r="1.4" fill="currentColor" fill-opacity="0.42" />
+          <circle cx="10.4" cy="3.2" r="1.4" fill="currentColor" fill-opacity="0.72" />
+          <circle cx="10.4" cy="8" r="1.4" fill="currentColor" fill-opacity="0.88" />
+          <circle cx="10.4" cy="12.8" r="1.4" fill="currentColor" fill-opacity="0.42" />
+          <circle cx="14" cy="8" r="1.7" fill="currentColor" />
+        </svg>
+        <span class="font-semibold tracking-[0.14em] uppercase">Arbiter</span>
+      </button>
+      <span class="text-[var(--muted-foreground)] opacity-35">/</span>
+      <span id="headerStatus" class="font-mono text-[var(--muted-foreground)]">awaiting intent</span>
+    </div>
+
+    <div class="flex items-center gap-4 font-mono text-xs text-[var(--muted-foreground)]">
+      <span id="iterationBadge" class="hidden text-[var(--foreground)]"></span>
+      <button onclick="togglePeekCanvas()" id="peekBtn" class="hidden hover:text-[var(--foreground)] transition">
+        peek canvas
+      </button>
+      <button onclick="resetAll()" id="resetLink" class="hidden hover:text-[var(--foreground)] transition">
+        ↺ new idea
+      </button>
+    </div>
+  </header>
+
+  <!-- Full-Viewport Neural Stage Canvas -->
+  <div id="canvasHost" class="relative flex-1 w-full min-h-[480px]">
+    <canvas id="stageCanvas" class="w-full h-full block"></canvas>
+
+    <!-- Optional Stage Pin Popover (When clicking a Stage Name on the canvas) -->
+    <div id="stageConfigBar" class="hidden absolute top-11 left-1/2 -translate-x-1/2 w-full max-w-lg rounded-2xl modal-card px-4 py-3 text-xs space-y-2.5 z-20"></div>
+  </div>
+
+  <!-- Gently Darkened Full-Screen Centered Modal Overlay -->
+  <div id="modalOverlay" class="fixed inset-0 z-20 modal-scrim flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
+    <div id="modalContent" class="modal-card rounded-2xl w-full max-w-xl p-5 sm:p-6 max-h-[84vh] overflow-y-auto">
+      <!-- Populated dynamically when a stage pauses for human input -->
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // ASYMMETRIC STAGE TOPOLOGY
+    // =========================================================================
+    const ALL_MODELS = ['Opus', 'Carbon', 'Sonnet', 'Flash'];
+
+    const stageConfigs = {
+      design: { title: 'Design',   x: 0.22, models: ['Opus', 'Carbon', 'Sonnet'] },
+      spec:   { title: 'Behavior', x: 0.40, models: ['Carbon'] },
+      verify: { title: 'Verify',   x: 0.79, models: ['Opus'] }
+    };
+
+    const STAGES = [
+      { key: 'idea',     title: 'Idea',         x: 0.06, configurable: false },
+      { key: 'design',   title: 'Design',       x: 0.22, configurable: true },
+      { key: 'spec',     title: 'Behavior',     x: 0.40, configurable: true },
+      { key: 'parallel', title: 'Build & Test', x: 0.60, configurable: false },
+      { key: 'verify',   title: 'Verify',       x: 0.79, configurable: true },
+      { key: 'review',   title: 'Review',       x: 0.94, configurable: false }
+    ];
+
+    const ASYM_Y = {
+      1: [0.47],
+      2: [0.30, 0.68],
+      3: [0.22, 0.50, 0.79],
+      4: [0.19, 0.40, 0.62, 0.83]
+    };
+
+    let nodes = [];
+    let edges = [];
+    let editingStageKey = null;
+    let flowTimers = [];
+
+    function clearFlowTimers() {
+      flowTimers.forEach(clearTimeout);
+      flowTimers = [];
+    }
+
+    // Strictly ONE cohesive line per connection — zero splitting vine strands!
+    // Uses concentric soft-focus mist passes along the EXACT same gently breathing centerline,
+    // plus tiny delicate white dust specks hugging close to that single fuzzy line.
+    function createSingleWispyLineMeta(seedIdx = 0) {
+      const motes = [];
+      for (let m = 0; m < 10; m++) {
+        motes.push({
+          u: 0.10 + Math.random() * 0.80,
+          // Tightly hugging the single fuzzy line (±6px max) so it reads as one dusty wisp, never vines
+          offset: (Math.random() - 0.5) * 11,
+          phase: Math.random() * Math.PI * 2,
+          speed: 0.012 + Math.random() * 0.014,
+          r: 0.55 + Math.random() * 0.8
+        });
+      }
+      return {
+        phaseA: seedIdx * 1.3 + Math.random() * Math.PI,
+        phaseB: seedIdx * 0.7 + Math.random() * Math.PI,
+        motes
+      };
+    }
+
+    function buildGraph() {
+      nodes = [];
+      edges = [];
+
+      nodes.push({ id: 'idea', stage: 'idea', x: 0.06, y: 0.51, model: '', lit: true, current: true, pinned: false, revealAlpha: 0 });
+
+      const dModels = stageConfigs.design.models;
+      dModels.forEach((m, i) => {
+        nodes.push({
+          id: `d_${m.toLowerCase()}`, stage: 'design', x: 0.22, y: ASYM_Y[dModels.length][i],
+          model: m, lit: false, current: false, pinned: dModels.length === 1, revealAlpha: 0
+        });
+      });
+
+      const sModels = stageConfigs.spec.models;
+      sModels.forEach((m, i) => {
+        nodes.push({
+          id: `s_${m.toLowerCase()}`, stage: 'spec', x: 0.40, y: ASYM_Y[sModels.length][i],
+          model: m, lit: false, current: false, pinned: sModels.length === 1, revealAlpha: 0
+        });
+      });
+
+      [
+        { id: 'p_oracle', model: 'Opus · test',   y: 0.21 },
+        { id: 'p_code1',  model: 'Carbon · code', y: 0.46 },
+        { id: 'p_code2',  model: 'Sonnet · code', y: 0.64 },
+        { id: 'p_unit',   model: 'Gemini Flash',  y: 0.83 }
+      ].forEach(slot => {
+        nodes.push({
+          id: slot.id, stage: 'parallel', x: 0.60, y: slot.y,
+          model: slot.model, lit: false, current: false, pinned: false, revealAlpha: 0
+        });
+      });
+
+      const vModels = stageConfigs.verify.models;
+      vModels.forEach((m, i) => {
+        nodes.push({
+          id: `v_${m.toLowerCase()}`, stage: 'verify', x: 0.79, y: ASYM_Y[vModels.length][i],
+          model: `${m} · verify`, lit: false, current: false, pinned: vModels.length === 1, revealAlpha: 0
+        });
+      });
+
+      nodes.push({ id: 'review', stage: 'review', x: 0.94, y: 0.50, model: '', lit: false, current: false, pinned: false, revealAlpha: 0 });
+
+      const inStage = k => nodes.filter(n => n.stage === k);
+      let idxCounter = 0;
+      for (let i = 0; i < STAGES.length - 1; i++) {
+        inStage(STAGES[i].key).forEach(a => {
+          inStage(STAGES[i + 1].key).forEach(b => {
+            edges.push({
+              from: a.id,
+              to: b.id,
+              progress: 0,
+              meta: createSingleWispyLineMeta(idxCounter++)
+            });
+          });
+        });
+      }
+    }
+    buildGraph();
+
+    // =========================================================================
+    // 6 DISTINCT PROTOTYPE DIRECTIONS (3 per active Design Arena model)
+    // =========================================================================
+    const PROTOTYPE_ARCHETYPES = [
+      {
+        id: 'spotlight', ownerSlot: 0, tag: '01',
+        name: 'Minimal Spotlight List',
+        pitch: 'Pure typographic rows, zero outer chrome, keyboard-first.',
+        render: (full, rev) => renderProtoSpotlight(full, rev)
+      },
+      {
+        id: 'grid', ownerSlot: 0, tag: '02',
+        name: 'Spatial Action Tiles',
+        pitch: '2×2 tactile shortcut cards with single-key triggers.',
+        render: (full, rev) => renderProtoTiles(full, rev)
+      },
+      {
+        id: 'split', ownerSlot: 0, tag: '03',
+        name: 'Split Inspector Pane',
+        pitch: 'Left command list paired with live dry-run preview on right.',
+        render: (full, rev) => renderProtoSplit(full, rev)
+      },
+      {
+        id: 'dock', ownerSlot: 1, tag: '04',
+        name: 'Floating Pill Dock',
+        pitch: 'Compact single-line horizontal launcher strip.',
+        render: (full, rev) => renderProtoDock(full, rev)
+      },
+      {
+        id: 'tokens', ownerSlot: 1, tag: '05',
+        name: 'Tokenized Verb → Target',
+        pitch: 'Structured inline parameter pills as you type.',
+        render: (full, rev) => renderProtoTokens(full, rev)
+      },
+      {
+        id: 'scoped', ownerSlot: 1, tag: '06',
+        name: 'Scoped Category Switcher',
+        pitch: 'Instant Ship / Test / Git filter tabs above compact rows.',
+        render: (full, rev) => renderProtoScoped(full, rev)
+      }
+    ];
+
+    // =========================================================================
+    // SINGLE FUZZY WISPY WHITE LINE RENDERER
+    // =========================================================================
+    const canvas = document.getElementById('stageCanvas');
+    const ctx = canvas.getContext('2d');
+    let cw = 1000, ch = 540, frameTick = 0;
+    let activeLights = [];
+    let returnArcLight = null;
+    let returnArcMeta = createSingleWispyLineMeta(99);
+    let persistentReturnArcs = 0;
+    let hoveredStageKey = null;
+
+    const swatch = document.createElement('canvas').getContext('2d');
+    swatch.canvas.width = 1; swatch.canvas.height = 1;
+
+    function resolveRgb(cssCol) {
+      swatch.clearRect(0, 0, 1, 1);
+      swatch.fillStyle = cssCol;
+      swatch.fillRect(0, 0, 1, 1);
+      const d = swatch.getImageData(0, 0, 1, 1).data;
+      return [d[0], d[1], d[2]];
+    }
+
+    let cachedPal = null;
+    function getPalette() {
+      if (cachedPal) return cachedPal;
+      const s = getComputedStyle(document.documentElement);
+      const fg = resolveRgb(s.getPropertyValue('--foreground').trim() || '#f5f6fa');
+      const bg = resolveRgb(s.getPropertyValue('--background').trim() || '#0d0e12');
+      const muted = resolveRgb(s.getPropertyValue('--muted-foreground').trim() || '#888');
+      const bgLum = (0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]) / 255;
+      const isDark = bgLum < 0.5;
+
+      cachedPal = {
+        fg, muted, isDark,
+        silk: isDark ? [236, 240, 252] : [36, 40, 52],
+        orb:  isDark ? [214, 224, 245] : [48, 54, 70],
+        core: isDark ? [255, 255, 255] : [16, 18, 24]
+      };
+      return cachedPal;
+    }
+
+    window.addEventListener('themechange', () => { cachedPal = null; });
+
+    function rgb(arr, a) {
+      return `rgba(${arr[0]}, ${arr[1]}, ${arr[2]}, ${Math.max(0, Math.min(1, a))})`;
+    }
+
+    function resize() {
+      const r = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      cw = r.width || 1000;
+      ch = r.height || 540;
+      canvas.width = Math.round(cw * dpr);
+      canvas.height = Math.round(ch * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    new ResizeObserver(resize).observe(document.getElementById('canvasHost'));
+
+    function findNode(id) { return nodes.find(n => n.id === id); }
+    function findEdge(from, to) { return edges.find(e => e.from === from && e.to === to); }
+    function ptOf(n) { return { x: n.x * cw, y: n.y * ch }; }
+
+    // Computes ONE single smooth horizontal-tangent curve with gentle slow-breathing wispy wave
+    function singleWispPoint(p0, p3, u, meta) {
+      const spanX = p3.x - p0.x;
+      const p1x = p0.x + spanX * 0.50;
+      const p2x = p3.x - spanX * 0.50;
+      const inv = 1 - u;
+
+      const x = inv*inv*inv*p0.x + 3*inv*inv*u*p1x + 3*inv*u*u*p2x + u*u*u*p3.x;
+      const baseY = inv*inv*inv*p0.y + 3*inv*inv*u*p0.y + 3*inv*u*u*p3.y + u*u*u*p3.y;
+
+      // Subtle slow fluid wave (±4.5px max, pinned strictly to 0 at both nodes so it crests smoothly through orbs)
+      const envelope = Math.pow(Math.sin(Math.PI * u), 1.5);
+      const gentleWave =
+        Math.sin(u * Math.PI * 1.6 - frameTick * 0.014 + meta.phaseA) * 3.8 +
+        Math.cos(u * Math.PI * 2.4 + frameTick * 0.010 + meta.phaseB) * 1.8;
+
+      return { x, y: baseY + envelope * gentleWave };
+    }
+
+    function returnArcSinglePoint(pStart, pEnd, u, meta) {
+      const cp1 = { x: pStart.x - (pStart.x - pEnd.x) * 0.25, y: ch * 0.92 };
+      const cp2 = { x: pEnd.x + (pStart.x - pEnd.x) * 0.25,   y: ch * 0.92 };
+      const inv = 1 - u;
+      const x = inv*inv*inv*pStart.x + 3*inv*inv*u*cp1.x + 3*inv*u*u*cp2.x + u*u*u*pEnd.x;
+      const y = inv*inv*inv*pStart.y + 3*inv*inv*u*cp1.y + 3*inv*u*u*cp2.y + u*u*u*pEnd.y;
+      const env = Math.sin(Math.PI * u);
+      const wave = Math.sin(u * Math.PI * 2.0 - frameTick * 0.015 + meta.phaseA) * 4.5;
+      return { x, y: y + env * wave };
+    }
+
+    // Draws ONE single fuzzy, wispy, softly glowing white line along `ptFn`
+    function drawSingleFuzzyWhiteLine(ptFn, meta, progress, pal, alphaScale = 1) {
+      if (progress <= 0) return;
+      const steps = 38;
+
+      // Sample the single shared centerline once so all fuzzy concentric layers align 100% as ONE line!
+      const pts = [];
+      for (let i = 0; i <= steps; i++) {
+        pts.push(ptFn((i / steps) * progress));
+      }
+
+      function traceCenterline() {
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+      }
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      // Concentric soft-focus fuzzy passes on the EXACT SAME single curve (creates soft smoky edge falloff, zero vines!)
+      const layers = [
+        { width: 18.0, alpha: 0.032, col: pal.silk },
+        { width: 11.0, alpha: 0.065, col: pal.silk },
+        { width: 6.2,  alpha: 0.135, col: pal.silk },
+        { width: 3.2,  alpha: 0.30,  col: pal.silk },
+        { width: 1.45, alpha: 0.72,  col: pal.core }
+      ];
+
+      for (const L of layers) {
+        traceCenterline();
+        ctx.strokeStyle = rgb(L.col, L.alpha * alphaScale);
+        ctx.lineWidth = L.width;
+        ctx.stroke();
+      }
+
+      // Delicate tiny stardust motes hovering right within the single line's fuzzy halo
+      for (const m of meta.motes) {
+        if (m.u > progress) continue;
+        const p = ptFn(m.u);
+        const env = Math.sin(Math.PI * m.u);
+        const mx = p.x + Math.cos(frameTick * m.speed + m.phase) * 2.2;
+        const my = p.y + env * (m.offset + Math.sin(frameTick * m.speed + m.phase) * 2.6);
+        const twinkle = 0.15 + 0.42 * (0.5 + 0.5 * Math.sin(frameTick * m.speed * 1.7 + m.phase));
+
+        ctx.fillStyle = rgb(pal.core, twinkle * alphaScale);
+        ctx.beginPath();
+        ctx.arc(mx, my, m.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    function drawTravellingWispHead(pos, wake, pal) {
+      ctx.save();
+      if (pal.isDark) ctx.globalCompositeOperation = 'lighter';
+
+      const aura = ctx.createRadialGradient(pos.x, pos.y, 0, pos.x, pos.y, 24);
+      aura.addColorStop(0, rgb(pal.core, 0.65));
+      aura.addColorStop(0.38, rgb(pal.silk, 0.22));
+      aura.addColorStop(1, rgb(pal.silk, 0));
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, 24, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (const s of wake) {
+        ctx.fillStyle = rgb(pal.core, s.a);
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = rgb(pal.core, 0.96);
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function easeInOutCubic(x) {
+      return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+    }
+
+    function animationLoop(now) {
+      frameTick++;
+      const pal = getPalette();
+      ctx.clearRect(0, 0, cw, ch);
+
+      // 1. Stage Names across top
+      STAGES.forEach(st => {
+        const active = state.stage === st.key || editingStageKey === st.key;
+        const hov = hoveredStageKey === st.key;
+        ctx.font = active
+          ? '600 12px ui-monospace, SFMono-Regular, monospace'
+          : '400 12px ui-monospace, SFMono-Regular, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = (active || hov) ? rgb(pal.fg, 0.94) : rgb(pal.muted, 0.48);
+        ctx.fillText(st.title, st.x * cw, 24);
+      });
+
+      // 2. Unlit routes stay virtually invisible (subtle 2.5% guide) so only the chosen single line shines
+      edges.forEach(e => {
+        if (e.progress > 0) return;
+        const p0 = ptOf(findNode(e.from));
+        const p3 = ptOf(findNode(e.to));
+        const dx = (p3.x - p0.x) * 0.50;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.bezierCurveTo(p0.x + dx, p0.y, p3.x - dx, p3.y, p3.x, p3.y);
+        ctx.strokeStyle = rgb(pal.silk, 0.025);
+        ctx.lineWidth = 0.7;
+        ctx.stroke();
+      });
+
+      // Faint return arc trace if user looped back from Review -> Design
+      if (persistentReturnArcs > 0 && !returnArcLight) {
+        const pRev = ptOf(findNode('review'));
+        const pDes = ptOf(findNode(state.designModels[0] || 'd_opus'));
+        drawSingleFuzzyWhiteLine(u => returnArcSinglePoint(pRev, pDes, u, returnArcMeta), returnArcMeta, 1, pal, 0.25);
+      }
+
+      // 3. Advance Single Forward Travelling Light(s)
+      for (let i = activeLights.length - 1; i >= 0; i--) {
+        const L = activeLights[i];
+        if (!L.startTime) L.startTime = now;
+        const raw = Math.min(1, (now - L.startTime) / L.duration);
+        const eased = easeInOutCubic(raw);
+        L.edge.progress = eased;
+
+        const p0 = ptOf(findNode(L.edge.from));
+        const p3 = ptOf(findNode(L.edge.to));
+        L.pos = singleWispPoint(p0, p3, eased, L.edge.meta);
+
+        if (Math.random() < 0.6) {
+          L.wake.push({
+            x: L.pos.x + (Math.random() - 0.5) * 9,
+            y: L.pos.y + (Math.random() - 0.5) * 9,
+            vx: (Math.random() - 0.5) * 0.2,
+            vy: (Math.random() - 0.5) * 0.2,
+            r: 0.55 + Math.random() * 0.85,
+            a: 0.65
+          });
+        }
+        L.wake.forEach(w => { w.x += w.vx; w.y += w.vy; w.a *= 0.92; });
+        L.wake = L.wake.filter(w => w.a > 0.04);
+
+        if (raw >= 1) {
+          L.edge.progress = 1;
+          const dst = findNode(L.edge.to);
+          dst.lit = true;
+          dst.current = true;
+          const done = L.onDone;
+          activeLights.splice(i, 1);
+          if (done) done();
+        }
+      }
+
+      // 3b. Advance Return Feedback Single Wispy Line (Review -> Design Arena)
+      if (returnArcLight) {
+        if (!returnArcLight.startTime) returnArcLight.startTime = now;
+        const raw = Math.min(1, (now - returnArcLight.startTime) / returnArcLight.duration);
+        const eased = easeInOutCubic(raw);
+        const pRev = ptOf(findNode('review'));
+        const pDes = ptOf(findNode(state.designModels[0]));
+
+        drawSingleFuzzyWhiteLine(u => returnArcSinglePoint(pRev, pDes, u, returnArcMeta), returnArcMeta, eased, pal, 0.9);
+        const pos = returnArcSinglePoint(pRev, pDes, eased, returnArcMeta);
+        drawTravellingWispHead(pos, [], pal);
+
+        if (raw >= 1) {
+          const cb = returnArcLight.onDone;
+          returnArcLight = null;
+          persistentReturnArcs++;
+          if (cb) cb();
+        }
+      }
+
+      // 4. Draw Each Chosen Connection as ONE Single Fuzzy Wispy White Line!
+      edges.forEach(e => {
+        if (e.progress <= 0) return;
+        const p0 = ptOf(findNode(e.from));
+        const p3 = ptOf(findNode(e.to));
+        drawSingleFuzzyWhiteLine(u => singleWispPoint(p0, p3, u, e.meta), e.meta, e.progress, pal, 1);
+      });
+
+      // 5. Draw Active Travelling Light Head
+      activeLights.forEach(L => {
+        if (L.pos) drawTravellingWispHead(L.pos, L.wake, pal);
+      });
+
+      // 6. Translucent Frosted Nodes + Centered Monospace Model Labels Underneath
+      nodes.forEach(n => {
+        const p = ptOf(n);
+        const r = n.lit ? 9.0 : (n.pinned ? 6.0 : 4.8);
+
+        if (n.lit && n.revealAlpha < 1) {
+          n.revealAlpha = Math.min(1, n.revealAlpha + 0.06);
+        }
+
+        if (n.lit) {
+          const halo = ctx.createRadialGradient(p.x, p.y, r * 0.4, p.x, p.y, r * 2.3);
+          halo.addColorStop(0, rgb(pal.orb, 0.24));
+          halo.addColorStop(1, rgb(pal.orb, 0));
+          ctx.fillStyle = halo;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, r * 2.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = n.lit ? rgb(pal.orb, 0.54) : rgb(pal.orb, n.pinned ? 0.20 : 0.12);
+        ctx.fill();
+
+        if (n.lit) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 1.9, 0, Math.PI * 2);
+          ctx.fillStyle = rgb(pal.core, 0.80);
+          ctx.fill();
+        }
+
+        if (n.lit && n.model) {
+          let text = n.model;
+          if (n.stage === 'design' && state.stage === 'design') {
+            text = '3 options';
+          }
+          ctx.font = '400 13px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = rgb(pal.fg, 0.78 * n.revealAlpha);
+          ctx.fillText(text, p.x, p.y + r + 20);
+        }
+      });
+
+      requestAnimationFrame(animationLoop);
+    }
+
+    // Canvas Stage Header Click -> Pin or Edit Stage Models
+    canvas.addEventListener('mousemove', e => {
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      let hit = null;
+      if (my <= 38) {
+        for (const st of STAGES) {
+          if (st.configurable && Math.abs(mx - st.x * cw) < 44) { hit = st.key; break; }
+        }
+      }
+      if (hit !== hoveredStageKey) {
+        hoveredStageKey = hit;
+        canvas.style.cursor = hit ? 'pointer' : 'default';
+      }
+    });
+
+    canvas.addEventListener('click', () => {
+      if (hoveredStageKey) {
+        editingStageKey = editingStageKey === hoveredStageKey ? null : hoveredStageKey;
+        renderStageEditor();
+      }
+    });
+
+    function renderStageEditor() {
+      const bar = document.getElementById('stageConfigBar');
+      if (!editingStageKey) { bar.classList.add('hidden'); return; }
+      const cfg = stageConfigs[editingStageKey];
+      bar.classList.remove('hidden');
+      bar.innerHTML = `
+        <div class="flex items-center justify-between font-mono">
+          <span><strong>${cfg.title}</strong> · ${cfg.models.length === 1 ? `pinned to ${cfg.models[0]}` : `${cfg.models.length} candidate routes`}</span>
+          <button onclick="editingStageKey=null;renderStageEditor()" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">✕</button>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono">
+          <div class="flex flex-wrap gap-1.5">
+            ${ALL_MODELS.map(m => `<button onclick="toggleStageModel('${editingStageKey}','${m}')" class="px-3 py-1 rounded-full quiet-box ${
+              cfg.models.includes(m) ? 'selected-fill font-medium' : 'text-[var(--muted-foreground)]'
+            }">${m}</button>`).join('')}
+          </div>
+          <div class="text-[var(--muted-foreground)]">
+            pin 1: ${ALL_MODELS.map(m => `<button onclick="stageConfigs['${editingStageKey}'].models=['${m}'];resetAll(true);renderStageEditor()" class="underline hover:text-[var(--foreground)] mx-0.5">${m}</button>`).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function toggleStageModel(key, m) {
+      const cfg = stageConfigs[key];
+      if (cfg.models.includes(m)) {
+        if (cfg.models.length <= 1) return;
+        cfg.models = cfg.models.filter(x => x !== m);
+      } else {
+        cfg.models.push(m);
+      }
+      resetAll(true);
+      renderStageEditor();
+    }
+
+    function sendLight(pairs, onComplete, duration = 880) {
+      nodes.forEach(n => n.current = false);
+      pairs.forEach((pair, idx) => {
+        const edge = findEdge(pair.from, pair.to);
+        if (!edge) return;
+        activeLights.push({
+          edge,
+          startTime: 0,
+          duration,
+          pos: null,
+          wake: [],
+          onDone: idx === pairs.length - 1 ? onComplete : null
+        });
+      });
+    }
+
+    // =========================================================================
+    // CENTERED DARKENED-SCREEN MODAL CONTROLLER
+    // =========================================================================
+    let peekingCanvas = false;
+
+    function showCenteredModal(wide = false) {
+      peekingCanvas = false;
+      const overlay = document.getElementById('modalOverlay');
+      const card = document.getElementById('modalContent');
+      card.className = `modal-card rounded-2xl w-full ${wide ? 'max-w-4xl' : 'max-w-xl'} p-5 sm:p-6 max-h-[84vh] overflow-y-auto`;
+      overlay.classList.remove('scrim-hidden');
+      const peek = document.getElementById('peekBtn');
+      peek.textContent = 'peek canvas';
+      peek.classList.remove('hidden');
+    }
+
+    function hideCenteredModal() {
+      document.getElementById('modalOverlay').classList.add('scrim-hidden');
+      document.getElementById('peekBtn').classList.add('hidden');
+    }
+
+    function togglePeekCanvas() {
+      if (state.moving) return;
+      peekingCanvas = !peekingCanvas;
+      const overlay = document.getElementById('modalOverlay');
+      overlay.classList.toggle('scrim-hidden', peekingCanvas);
+      document.getElementById('peekBtn').textContent = peekingCanvas ? 'show modal' : 'peek canvas';
+    }
+
+    document.getElementById('modalOverlay').addEventListener('click', e => {
+      if (e.target.id === 'modalOverlay' && !state.moving) {
+        togglePeekCanvas();
+      }
+    });
+
+    // =========================================================================
+    // APP STATE & FLOW
+    // =========================================================================
+    const state = {
+      stage: 'idea',
+      moving: false,
+      iteration: 1,
+      revisionFeedback: '',
+      quickDiffChips: [],
+      prompt: 'Minimal ⌘K command palette for deploying, running tests, and switching branches',
+
+      designModels: [],
+      pickedProtoId: 'spotlight',
+      chosenDesignNode: null,
+      chosenSpecNode: null,
+      chosenCodeNode: null,
+      chosenVerifyNode: null,
+
+      escRule: 'two_step',
+      simTwoText: 'deploy', simTwoClosed: false,
+      simOneText: 'deploy', simOneClosed: false,
+
+      passed: false,
+      askingFeedback: false,
+      reflectionState: null,
+      pickedReflection: 0,
+
+      qText: '',
+      selIdx: 0,
+      closedOverlay: false,
+      activeScope: 'All',
+      tileTriggered: null
+    };
+
+    function setHeaderStatus(msg) {
+      document.getElementById('headerStatus').textContent = msg;
+    }
+
+    function resetAll(keepEditor = false) {
+      clearFlowTimers();
+      activeLights = [];
+      returnArcLight = null;
+      persistentReturnArcs = 0;
+      buildGraph();
+
+      state.stage = 'idea';
+      state.moving = false;
+      state.iteration = 1;
+      state.revisionFeedback = '';
+      state.quickDiffChips = [];
+      state.passed = false;
+      state.askingFeedback = false;
+      state.reflectionState = null;
+      state.qText = '';
+      state.selIdx = 0;
+      state.closedOverlay = false;
+      state.tileTriggered = null;
+      state.simTwoText = 'deploy'; state.simTwoClosed = false;
+      state.simOneText = 'deploy'; state.simOneClosed = false;
+
+      setHeaderStatus('awaiting intent');
+      document.getElementById('iterationBadge').classList.add('hidden');
+      if (!keepEditor) {
+        editingStageKey = null;
+        document.getElementById('stageConfigBar').classList.add('hidden');
+      }
+      document.getElementById('resetLink').classList.add('hidden');
+      renderModal();
+    }
+
+    function finishIdea() {
+      if (state.moving) return;
+      const inp = document.getElementById('promptInput');
+      if (inp && inp.value.trim()) state.prompt = inp.value.trim();
+
+      editingStageKey = null;
+      document.getElementById('stageConfigBar').classList.add('hidden');
+      state.moving = true;
+      document.getElementById('resetLink').classList.remove('hidden');
+
+      hideCenteredModal();
+
+      const pool = nodes.filter(n => n.stage === 'design');
+      state.designModels = pool.slice(0, Math.min(2, pool.length)).map(n => n.id);
+
+      setHeaderStatus('design arena · generating 3 prototypes per model');
+      sendLight(
+        state.designModels.map(id => ({ from: 'idea', to: id })),
+        () => {
+          state.moving = false;
+          state.stage = 'design';
+          setHeaderStatus('design arena · choose prototype');
+          renderModal();
+        }
+      );
+    }
+
+    function pickPrototypeAndAdvance(protoId) {
+      if (state.moving) return;
+      const proto = PROTOTYPE_ARCHETYPES.find(p => p.id === protoId);
+      state.pickedProtoId = protoId;
+      state.qText = '';
+      state.selIdx = 0;
+      state.closedOverlay = false;
+
+      const ownerNodeId = state.designModels[Math.min(proto.ownerSlot, state.designModels.length - 1)];
+      state.chosenDesignNode = ownerNodeId;
+      state.chosenSpecNode = nodes.filter(n => n.stage === 'spec')[0].id;
+
+      state.moving = true;
+      hideCenteredModal();
+      setHeaderStatus('routing chosen prototype to behavior spec');
+
+      sendLight(
+        [{ from: state.chosenDesignNode, to: state.chosenSpecNode }],
+        () => {
+          state.stage = 'spec';
+          if (state.iteration > 1) {
+            setHeaderStatus('behavior locked · synthesizing code & blind tests');
+            flowTimers.push(setTimeout(() => {
+              state.moving = false;
+              finishBehaviorAndAutoVerify();
+            }, 380));
+          } else {
+            state.moving = false;
+            setHeaderStatus('behavior · confirm interaction rule');
+            renderModal();
+          }
+        }
+      );
+    }
+
+    function finishBehaviorAndAutoVerify() {
+      if (state.moving) return;
+      state.moving = true;
+      hideCenteredModal();
+
+      state.chosenCodeNode = 'p_code1';
+      setHeaderStatus('parallel clean-room · writing code & tests separately');
+
+      sendLight(
+        [
+          { from: state.chosenSpecNode, to: 'p_oracle' },
+          { from: state.chosenSpecNode, to: state.chosenCodeNode },
+          { from: state.chosenSpecNode, to: 'p_unit' }
+        ],
+        () => {
+          state.stage = 'parallel';
+          state.chosenVerifyNode = nodes.filter(n => n.stage === 'verify')[0].id;
+          const verifierModel = findNode(state.chosenVerifyNode).model.split(' ')[0];
+          setHeaderStatus(`${verifierModel.toLowerCase()} verifying tests & feature code`);
+
+          flowTimers.push(setTimeout(() => {
+            sendLight(
+              [
+                { from: 'p_oracle', to: state.chosenVerifyNode },
+                { from: state.chosenCodeNode, to: state.chosenVerifyNode },
+                { from: 'p_unit', to: state.chosenVerifyNode }
+              ],
+              () => {
+                state.stage = 'verify';
+                setHeaderStatus('verified · opening final implementation');
+
+                flowTimers.push(setTimeout(() => {
+                  sendLight(
+                    [{ from: state.chosenVerifyNode, to: 'review' }],
+                    () => {
+                      state.moving = false;
+                      state.stage = 'review';
+                      setHeaderStatus('review · final implementation');
+                      renderModal();
+                    },
+                    760
+                  );
+                }, 420));
+              },
+              820
+            );
+          }, 480));
+        }
+      );
+    }
+
+    function sendBackToDesignArena() {
+      if (state.moving) return;
+      const customBox = document.getElementById('customDiffInput');
+      const typed = customBox ? customBox.value.trim() : '';
+      const combined = [...state.quickDiffChips, typed].filter(Boolean).join(' · ');
+      state.revisionFeedback = combined || 'Lighter visual chrome and tighter spacing';
+
+      state.moving = true;
+      state.askingFeedback = false;
+      state.passed = false;
+      hideCenteredModal();
+      setHeaderStatus('returning feedback to design arena');
+
+      edges.forEach(e => {
+        if (e.from !== 'idea') e.progress = 0;
+      });
+      nodes.forEach(n => {
+        if (n.stage !== 'idea' && n.stage !== 'design') {
+          n.lit = false;
+          n.current = false;
+          n.revealAlpha = 0;
+        }
+      });
+
+      returnArcMeta = createSingleWispyLineMeta(state.iteration + 50);
+      returnArcLight = {
+        startTime: 0,
+        duration: 1020,
+        onDone: () => {
+          state.moving = false;
+          state.iteration += 1;
+          state.stage = 'design';
+          nodes.forEach(n => n.current = (n.stage === 'design' && state.designModels.includes(n.id)));
+
+          const badge = document.getElementById('iterationBadge');
+          badge.textContent = `round ${state.iteration}`;
+          badge.classList.remove('hidden');
+
+          setHeaderStatus('design arena · revised prototypes');
+          renderModal();
+        }
+      };
+    }
+
+    function toggleDiffChip(label) {
+      if (state.quickDiffChips.includes(label)) {
+        state.quickDiffChips = state.quickDiffChips.filter(c => c !== label);
+      } else {
+        state.quickDiffChips.push(label);
+      }
+      renderModal();
+    }
+
+    // =========================================================================
+    // CENTERED MODAL RENDERER
+    // =========================================================================
+    function renderModal() {
+      const el = document.getElementById('modalContent');
+
+      if (state.stage === 'idea') {
+        showCenteredModal(false);
+        el.innerHTML = `
+          <div class="space-y-5">
+            <div class="flex items-center justify-between text-xs font-mono text-[var(--muted-foreground)]">
+              <span>01 · INTENT</span>
+              <span>click backdrop anytime to peek at canvas</span>
+            </div>
+            <input
+              id="promptInput"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              value="${state.prompt.replace(/"/g, '&quot;')}"
+              onkeydown="if(event.key==='Enter') finishIdea()"
+              placeholder="Describe what you want crafted..."
+              class="w-full bg-transparent text-base sm:text-lg font-normal pb-3 hairline-b focus:outline-none placeholder:text-[var(--muted-foreground)]"
+            />
+            <div class="flex justify-end">
+              <button onclick="finishIdea()" class="px-5 py-2 rounded-full selected-fill text-xs font-mono font-medium hover:opacity-90 transition">
+                Start ↵
+              </button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (state.stage === 'design') {
+        showCenteredModal(true);
+        const modelCount = state.designModels.length;
+        const visibleProtos = modelCount === 1
+          ? PROTOTYPE_ARCHETYPES.slice(0, 3)
+          : PROTOTYPE_ARCHETYPES;
+
+        el.innerHTML = `
+          <div class="space-y-4">
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <p class="text-xs font-mono text-[var(--muted-foreground)]">
+                ${modelCount === 1 ? '1 model × 3 prototypes' : `${modelCount} models × 3 prototypes (${visibleProtos.length} options)`} — choose a direction:
+              </p>
+              ${state.revisionFeedback ? `
+                <span class="text-xs font-mono px-2.5 py-1 rounded-full quiet-box text-[var(--foreground)]">
+                  revision: "${state.revisionFeedback}"
+                </span>
+              ` : ''}
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              ${visibleProtos.map(p => `
+                <div class="rounded-xl p-4 quiet-box flex flex-col justify-between space-y-3.5">
+                  <div class="space-y-2.5">
+                    <div class="flex items-center justify-between text-xs">
+                      <span class="font-medium">${p.name}</span>
+                      <span class="font-mono text-[var(--muted-foreground)]">${p.tag}</span>
+                    </div>
+                    <p class="text-xs text-[var(--muted-foreground)]">${p.pitch}</p>
+                    <div class="rounded-lg subtle-fill p-3 min-h-[116px] flex flex-col justify-center">
+                      ${p.render(false, state.revisionFeedback)}
+                    </div>
+                  </div>
+
+                  <button onclick="pickPrototypeAndAdvance('${p.id}')" class="w-full py-1.5 rounded-lg quiet-box text-xs font-mono hover:bg-[var(--foreground)] hover:text-[var(--background)] transition">
+                    Select ${p.tag} →
+                  </button>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (state.stage === 'spec') {
+        showCenteredModal(false);
+        const specModel = findNode(state.chosenSpecNode).model;
+        const chosenProto = PROTOTYPE_ARCHETYPES.find(p => p.id === state.pickedProtoId);
+
+        el.innerHTML = `
+          <div class="space-y-5">
+            <p class="text-xs font-mono text-[var(--muted-foreground)]">
+              <strong class="text-[var(--foreground)]">${specModel}</strong> generated behavior previews for <strong class="text-[var(--foreground)]">${chosenProto.name}</strong> — test Escape behavior:
+            </p>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+              <div onclick="state.escRule='two_step';renderModal()" class="rounded-xl p-4 quiet-box cursor-pointer space-y-3 ${
+                state.escRule === 'two_step' ? 'ring-1 ring-[var(--foreground)]' : 'opacity-75 hover:opacity-100'
+              }">
+                <div class="flex justify-between">
+                  <span class="font-medium">Two-step clear, then close</span>
+                  <span class="font-mono">${state.escRule === 'two_step' ? '●' : '○'}</span>
+                </div>
+                <div onclick="event.stopPropagation()" class="rounded-lg subtle-fill p-2.5 space-y-2 font-mono">
+                  ${state.simTwoClosed ? `
+                    <div class="flex justify-between py-1 text-[var(--muted-foreground)]">
+                      <span>Closed on 2nd Esc</span>
+                      <button onclick="state.simTwoText='deploy';state.simTwoClosed=false;renderModal()" class="underline text-[var(--foreground)]">reset</button>
+                    </div>
+                  ` : `
+                    <div class="flex justify-between items-center hairline-b pb-1.5">
+                      <span>${state.simTwoText || 'empty'}</span>
+                      <button onclick="if(state.simTwoText){state.simTwoText='';}else{state.simTwoClosed=true;}renderModal()" class="px-2 py-0.5 rounded quiet-box">Tap Esc</button>
+                    </div>
+                    <div class="text-[var(--muted-foreground)]">${state.simTwoText ? '1st Esc clears text' : '2nd Esc closes'}</div>
+                  `}
+                </div>
+              </div>
+
+              <div onclick="state.escRule='one_step';renderModal()" class="rounded-xl p-4 quiet-box cursor-pointer space-y-3 ${
+                state.escRule === 'one_step' ? 'ring-1 ring-[var(--foreground)]' : 'opacity-75 hover:opacity-100'
+              }">
+                <div class="flex justify-between">
+                  <span class="font-medium">Single-step immediate close</span>
+                  <span class="font-mono">${state.escRule === 'one_step' ? '●' : '○'}</span>
+                </div>
+                <div onclick="event.stopPropagation()" class="rounded-lg subtle-fill p-2.5 space-y-2 font-mono">
+                  ${state.simOneClosed ? `
+                    <div class="flex justify-between py-1 text-[var(--muted-foreground)]">
+                      <span>Closed immediately</span>
+                      <button onclick="state.simOneClosed=false;renderModal()" class="underline text-[var(--foreground)]">reset</button>
+                    </div>
+                  ` : `
+                    <div class="flex justify-between items-center hairline-b pb-1.5">
+                      <span>${state.simOneText}</span>
+                      <button onclick="state.simOneClosed=true;renderModal()" class="px-2 py-0.5 rounded quiet-box">Tap Esc</button>
+                    </div>
+                    <div class="text-[var(--muted-foreground)]">1st Esc closes immediately</div>
+                  `}
+                </div>
+              </div>
+            </div>
+
+            <div class="flex justify-end">
+              <button onclick="finishBehaviorAndAutoVerify()" class="px-5 py-2 rounded-full selected-fill text-xs font-mono font-medium">
+                Lock &amp; Synthesize →
+              </button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (state.stage === 'review') {
+        showCenteredModal(false);
+        const chosenProto = PROTOTYPE_ARCHETYPES.find(p => p.id === state.pickedProtoId);
+        const verifierName = findNode(state.chosenVerifyNode).model.split(' ')[0];
+        const designerName = findNode(state.chosenDesignNode).model;
+
+        el.innerHTML = `
+          <div class="space-y-5">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[var(--muted-foreground)]">
+              <span>${chosenProto.name} (${designerName}) · verified by <strong class="text-[var(--foreground)]">${verifierName}</strong></span>
+              <span>v${state.iteration}</span>
+            </div>
+
+            <div class="rounded-xl p-5 quiet-box">
+              ${chosenProto.render(true, state.revisionFeedback)}
+            </div>
+
+            ${renderReviewControls()}
+          </div>
+        `;
+      }
+    }
+
+    function renderReviewControls() {
+      if (state.passed) {
+        if (state.reflectionState) {
+          return `
+            <div class="flex items-center justify-between text-xs font-mono text-[var(--muted-foreground)] pt-1">
+              <span>passed ✓ · ${state.reflectionState === 'saved' ? 'preference saved' : 'no profile changes'}</span>
+              <button onclick="resetAll()" class="text-[var(--foreground)]">new idea →</button>
+            </div>
+          `;
+        }
+
+        const designerName = findNode(state.chosenDesignNode).model;
+        const chosenProto = PROTOTYPE_ARCHETYPES.find(p => p.id === state.pickedProtoId);
+        const suggestions = [
+          `Prefer ${designerName} for ${chosenProto.name.toLowerCase()} interfaces`,
+          `Default to ${state.escRule === 'two_step' ? 'two-step' : 'single-step'} Escape in future overlays`
+        ];
+
+        return `
+          <div class="space-y-3 pt-3 hairline-t text-xs">
+            <div class="flex items-center justify-between font-mono">
+              <span>Passed ✓ — optional reflection?</span>
+              <button onclick="state.reflectionState='skipped';renderModal()" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Skip</button>
+            </div>
+            <div class="space-y-2">
+              ${suggestions.map((s, i) => `
+                <button onclick="state.pickedReflection=${i};renderModal()" class="w-full p-3 rounded-xl text-left quiet-box ${
+                  state.pickedReflection === i ? 'selected-fill font-medium' : ''
+                }">${s}</button>
+              `).join('')}
+            </div>
+            <div class="flex items-center justify-between pt-1 font-mono">
+              <button onclick="state.reflectionState='none';renderModal()" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">None</button>
+              <button onclick="state.reflectionState='saved';renderModal()" class="px-4 py-1.5 rounded-full selected-fill font-medium">Save</button>
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.askingFeedback) {
+        const chips = ['Lighter spacing', 'Simpler layout', 'Show status badges', 'More keyboard-driven'];
+        return `
+          <div class="rounded-xl p-4 quiet-box space-y-3.5 text-xs">
+            <div class="flex items-center justify-between font-mono">
+              <span>What do you want different?</span>
+              <button onclick="state.askingFeedback=false;renderModal()" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Cancel</button>
+            </div>
+
+            <div class="flex flex-wrap gap-1.5">
+              ${chips.map(c => `
+                <button onclick="toggleDiffChip('${c}')" class="px-2.5 py-1 rounded-full quiet-box ${
+                  state.quickDiffChips.includes(c) ? 'selected-fill font-medium' : 'text-[var(--muted-foreground)]'
+                }">${c}</button>
+              `).join('')}
+            </div>
+
+            <input
+              id="customDiffInput"
+              type="text"
+              autocomplete="off"
+              onkeydown="if(event.key==='Enter') sendBackToDesignArena()"
+              placeholder="Enter custom feedback for the Design Arena..."
+              class="w-full bg-transparent py-2 px-3 rounded-lg quiet-box focus:outline-none placeholder:text-[var(--muted-foreground)]"
+            />
+
+            <div class="flex justify-end">
+              <button onclick="sendBackToDesignArena()" class="px-4 py-2 rounded-full selected-fill font-mono font-medium">
+                Send to Design Arena ↺
+              </button>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs font-mono">
+          <button onclick="state.askingFeedback=true;renderModal()" class="px-4 py-2 rounded-full quiet-box text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+            Not quite right...
+          </button>
+          <button onclick="state.passed=true;renderModal()" class="px-5 py-2 rounded-full selected-fill font-medium">
+            Pass ✓
+          </button>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 6 DISTINCT PROTOTYPE RENDERERS
+    // =========================================================================
+    const CMDS = [
+      { label: 'Deploy preview', scope: 'Ship', key: '⌘D', detail: 'Builds edge preview (~14s)' },
+      { label: 'Run test suite', scope: 'Test', key: '⌘T', detail: 'Runs 24 unit + oracle specs' },
+      { label: 'Switch branch',  scope: 'Git',  key: '⌘B', detail: 'Checks out clean git worktree' },
+      { label: 'View logs',      scope: 'Ship', key: '⌘L', detail: 'Streams tail of edge worker' }
+    ];
+
+    function handleFinalEsc() {
+      const two = state.escRule === 'two_step';
+      if (two && state.qText) state.qText = '';
+      else state.closedOverlay = true;
+      renderModal();
+    }
+
+    function closedPlaceholder() {
+      return `<div class="py-3 text-center text-xs font-mono">
+        <button onclick="state.closedOverlay=false;renderModal()" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Reopen ⌘K (${state.escRule === 'two_step' ? '2-step Esc' : '1-step Esc'})</button>
+      </div>`;
+    }
+
+    function renderProtoSpotlight(full, rev) {
+      if (full && state.closedOverlay) return closedPlaceholder();
+      const showBadges = /badge|status/i.test(rev || '');
+      const list = CMDS.slice(0, full ? 4 : 3).filter(c => !full || c.label.toLowerCase().includes(state.qText.toLowerCase()));
+      return `
+        <div class="space-y-2 text-xs w-full">
+          ${full ? `<input id="liveFocusInput" type="text" value="${state.qText.replace(/"/g, '&quot;')}"
+            oninput="state.qText=this.value;refreshReviewInput()"
+            onkeydown="if(event.key==='Escape') handleFinalEsc()"
+            placeholder="Type a command (try Esc)..." class="w-full bg-transparent pb-2 hairline-b focus:outline-none" />`
+            : `<div class="pb-1.5 hairline-b text-[var(--muted-foreground)]">Search commands...</div>`}
+          <div class="space-y-0.5">
+            ${list.map((c, i) => `
+              <div ${full ? `onclick="state.selIdx=${i};renderModal()"` : ''} class="flex items-center justify-between px-2 py-1.5 rounded ${i === state.selIdx ? 'subtle-fill font-medium' : 'text-[var(--muted-foreground)]'} ${full ? 'cursor-pointer' : ''}">
+                <span>${c.label}${showBadges ? ` · <span class="font-mono">${c.scope}</span>` : ''}</span>
+                <span class="font-mono">${c.key}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderProtoTiles(full) {
+      if (full && state.closedOverlay) return closedPlaceholder();
+      return `
+        <div class="space-y-2 text-xs w-full">
+          ${full ? `<div class="flex justify-between items-center text-[var(--muted-foreground)] font-mono pb-1">
+            <span>Tap tile</span>
+            <button onclick="handleFinalEsc()">ESC</button>
+          </div>` : ''}
+          <div class="grid grid-cols-2 gap-1.5">
+            ${CMDS.map((c, i) => `
+              <button ${full ? `onclick="state.selIdx=${i};state.tileTriggered='${c.label}';renderModal()"` : ''} class="p-2 rounded-lg quiet-box text-left space-y-1 ${state.selIdx === i && full ? 'selected-fill' : ''}">
+                <div class="font-mono opacity-65">${c.key}</div>
+                <div class="font-medium truncate">${c.label}</div>
+              </button>
+            `).join('')}
+          </div>
+          ${full && state.tileTriggered ? `<div class="font-mono text-[var(--muted-foreground)] pt-1">Executed: ${state.tileTriggered}</div>` : ''}
+        </div>
+      `;
+    }
+
+    function renderProtoSplit(full) {
+      if (full && state.closedOverlay) return closedPlaceholder();
+      const active = CMDS[state.selIdx] || CMDS[0];
+      return `
+        <div class="grid grid-cols-12 gap-2 text-xs w-full items-center">
+          <div class="col-span-7 space-y-1">
+            ${CMDS.slice(0, 3).map((c, i) => `
+              <div ${full ? `onclick="state.selIdx=${i};renderModal()"` : ''} class="px-2 py-1 rounded truncate ${state.selIdx === i ? 'selected-fill font-medium' : 'text-[var(--muted-foreground)]'} ${full ? 'cursor-pointer' : ''}">
+                ${c.label}
+              </div>
+            `).join('')}
+          </div>
+          <div class="col-span-5 rounded-lg quiet-box p-2 space-y-1 font-mono">
+            <div class="font-semibold">${active.scope}</div>
+            <div class="text-[var(--muted-foreground)] leading-snug">${active.detail}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderProtoDock(full) {
+      if (full && state.closedOverlay) return closedPlaceholder();
+      return `
+        <div class="flex flex-wrap items-center justify-center gap-1.5 py-2 text-xs w-full">
+          ${CMDS.map((c, i) => `
+            <button ${full ? `onclick="state.selIdx=${i};renderModal()"` : ''} class="px-3 py-1.5 rounded-full quiet-box flex items-center gap-1.5 ${state.selIdx === i ? 'selected-fill font-medium' : ''}">
+              <span>${c.label}</span>
+              <span class="font-mono opacity-65">${c.key}</span>
+            </button>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    function renderProtoTokens(full) {
+      if (full && state.closedOverlay) return closedPlaceholder();
+      return `
+        <div class="space-y-2 text-xs w-full">
+          <div class="flex flex-wrap items-center gap-1.5 p-2 rounded-lg quiet-box font-mono">
+            <span class="px-2 py-0.5 rounded selected-fill">deploy</span>
+            <span class="px-2 py-0.5 rounded subtle-fill">env: preview</span>
+            ${full ? `<input id="liveFocusInput" type="text" value="${state.qText.replace(/"/g, '&quot;')}"
+              oninput="state.qText=this.value;refreshReviewInput()"
+              onkeydown="if(event.key==='Escape') handleFinalEsc()"
+              placeholder="+ token..." class="bg-transparent focus:outline-none flex-1 min-w-[60px]" />` : ''}
+          </div>
+          <div class="text-[var(--muted-foreground)] font-mono px-1">↵ execute tokenized pipeline</div>
+        </div>
+      `;
+    }
+
+    function renderProtoScoped(full) {
+      if (full && state.closedOverlay) return closedPlaceholder();
+      const scopes = ['All', 'Ship', 'Test', 'Git'];
+      const list = CMDS.filter(c => state.activeScope === 'All' || c.scope === state.activeScope).slice(0, 3);
+      return `
+        <div class="space-y-2 text-xs w-full">
+          <div class="flex items-center justify-between hairline-b pb-1.5 font-mono">
+            <div class="flex gap-1">
+              ${scopes.map(s => `
+                <button ${full ? `onclick="state.activeScope='${s}';renderModal()"` : ''} class="px-1.5 py-0.5 rounded ${state.activeScope === s ? 'selected-fill' : 'text-[var(--muted-foreground)]'}">${s}</button>
+              `).join('')}
+            </div>
+            ${full ? `<button onclick="handleFinalEsc()" class="text-[var(--muted-foreground)]">ESC</button>` : ''}
+          </div>
+          <div class="space-y-1">
+            ${list.map(c => `
+              <div class="flex justify-between px-2 py-1 rounded subtle-fill">
+                <span>${c.label}</span>
+                <span class="font-mono text-[var(--muted-foreground)]">${c.scope}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function refreshReviewInput() {
+      renderModal();
+      const inp = document.getElementById('liveFocusInput');
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    }
+
+    // Boot
+    resize();
+    requestAnimationFrame(animationLoop);
+    renderModal();
+  </script>
+</body>
+</html>
