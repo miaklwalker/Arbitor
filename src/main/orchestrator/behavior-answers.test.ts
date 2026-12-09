@@ -495,7 +495,7 @@ describe("Behavior stage answers card routing", () => {
     it("re-shows pending behaviorAnswers on restart and on stop/retry resume", async () => {
         const calls: Array<{ role: string; modelKey: string; prompt: string }> = [];
         let behaviorCalls = 0;
-        let blockFirstBehavior: (() => void) | null = null;
+        let blockFirstBehavior = null as (() => void) | null;
         let firstBehaviorStarted: (() => void) | null = null;
         const firstBehaviorPromise = new Promise<void>((resolve) => {
             firstBehaviorStarted = resolve;

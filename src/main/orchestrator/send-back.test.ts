@@ -76,9 +76,10 @@ afterEach(async () => {
 });
 
 describe("node-targeted send-back across multi-node stages", () => {
-    it("returns work from merged verification to a single test node (p_test_t1) without re-running code or sibling tasks", async () => {
+    it("returns work from the last part's full-suite verification to a single test node (p_test_t2) without re-running code or earlier parts", async () => {
         const calls: Array<{ role: string; modelKey: string; prompt: string }> = [];
         let featureVerifyCalls = 0;
+        let lastPartVerifyCalls = 0;
 
         const { orch, flows } = makeOrchestrator(async (call) => {
             calls.push({ role: call.role, modelKey: call.modelKey, prompt: call.prompt });
@@ -144,22 +145,25 @@ describe("node-targeted send-back across multi-node stages", () => {
                 return { data: undefined, text: "built ui", sessionId: "b2", threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
             if (call.role === "test:t2") {
-                await writeFile(path.join(call.cwd, "src/ui.test.tsx"), "// v1\n");
+                const v = call.prompt.includes("Revision feedback for the tests") ? "v2" : "v1";
+                await writeFile(path.join(call.cwd, "src/ui.test.tsx"), `// ${v}\n`);
                 return { data: undefined, text: "tested ui", sessionId: "t2", threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
-            if (call.role === "verify:t1" || call.role === "verify:t2") {
+            if (call.role === "verify:t1") {
                 return { data: { verdict: "pass", findings: [], summary: "task ok" }, text: "", sessionId: undefined, threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
-            if (call.role === "verify:feature") {
-                featureVerifyCalls += 1;
-                if (featureVerifyCalls === 1) {
-                    expect(call.prompt).toContain("p_test_t1");
+            if (call.role === "verify:feature") featureVerifyCalls += 1;
+            if (call.role === "verify:t2") {
+                lastPartVerifyCalls += 1;
+                if (lastPartVerifyCalls === 1) {
+                    expect(call.prompt).toContain("p_test_t2");
                     expect(call.prompt).toContain("p_code_t2");
+                    expect(call.prompt).toContain("Run the full test suite");
                     return {
                         data: {
                             verdict: "fail",
-                            findings: [{ fault: "test", nodeId: "p_test_t1", note: "API tests miss edge case" }],
-                            summary: "t1 tests are insufficient",
+                            findings: [{ fault: "test", nodeId: "p_test_t2", note: "UI tests miss edge case" }],
+                            summary: "t2 tests are insufficient",
                         },
                         text: "",
                         sessionId: undefined,
@@ -183,17 +187,23 @@ describe("node-targeted send-back across multi-node stages", () => {
 
         expect(orch.view().modal).toMatchObject({ kind: "review" });
         expect(orch.view().stage).toBe("review");
-        expect(featureVerifyCalls).toBe(2);
+        // The last part's verifier ran the full suite, so there is no separate merged-feature pass.
+        expect(featureVerifyCalls).toBe(0);
+        expect(lastPartVerifyCalls).toBe(2);
 
-        // Only test:t1 re-ran after verify:feature sent back p_test_t1; build:t1, build:t2, test:t2 ran once!
-        expect(calls.filter((c) => c.role === "test:t1")).toHaveLength(2);
-        expect(calls.filter((c) => c.role === "build:t1")).toHaveLength(1);
-        expect(calls.filter((c) => c.role === "test:t2")).toHaveLength(1);
+        // Only test:t2 re-ran after its verifier sent back p_test_t2; everything else ran once.
+        expect(calls.filter((c) => c.role === "test:t2")).toHaveLength(2);
         expect(calls.filter((c) => c.role === "build:t2")).toHaveLength(1);
+        expect(calls.filter((c) => c.role === "test:t1")).toHaveLength(1);
+        expect(calls.filter((c) => c.role === "build:t1")).toHaveLength(1);
         expect(calls.filter((c) => c.role === "split")).toHaveLength(1);
 
         const sendBacks = flows.filter((f): f is Extract<FlowEvent, { kind: "sendBack" }> => f.kind === "sendBack");
-        expect(sendBacks).toEqual([{ kind: "sendBack", from: "v_opus", to: ["p_test_t1"] }]);
+        expect(sendBacks).toEqual([
+            // Part 1 passed and looped back through Behavior to hand on part 2.
+            { kind: "sendBack", from: "v_opus", to: ["s_hydrogen"] },
+            { kind: "sendBack", from: "v_opus", to: ["p_test_t2"] },
+        ]);
     });
 
     it("returns work from verify to a single Design node (d_hydrogen) while keeping sibling Design node prototypes", async () => {
@@ -381,7 +391,7 @@ describe("node-targeted send-back across multi-node stages", () => {
         expect(flows.some((f) => f.kind === "sendBack" && f.from === "s_hydrogen" && f.to.length === 1 && f.to[0] === "d_opus")).toBe(true);
     });
 
-    it("returns work from merged verification to a single UI code node (p_code_r2-t2) and allows Split to return to spec", async () => {
+    it("returns work from the last part's verification to a single UI code node (p_code_r2-t2) and allows Split to return to spec", async () => {
         const calls: string[] = [];
         let splitCalls = 0;
         let featureVerifyCalls = 0;
@@ -459,7 +469,7 @@ describe("node-targeted send-back across multi-node stages", () => {
                 return { data: undefined, text: "ok", sessionId: "t1", threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
             if (call.role === "build:r2-t2") {
-                const v = call.prompt.includes("The verifier sent this back to you") ? "v3" : "v2";
+                const v = call.prompt.includes("Revision feedback for the implementation") ? "v3" : "v2";
                 await writeFile(path.join(call.cwd, "src/ui.tsx"), `export const ui = '${v}';\n`);
                 return { data: undefined, text: "ok", sessionId: "b2", threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
@@ -467,10 +477,10 @@ describe("node-targeted send-back across multi-node stages", () => {
                 await writeFile(path.join(call.cwd, "src/ui.test.tsx"), "// ok\n");
                 return { data: undefined, text: "ok", sessionId: "t2", threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
-            if (call.role === "verify:r2-t1" || call.role === "verify:r2-t2") {
+            if (call.role === "verify:r2-t1") {
                 return { data: { verdict: "pass", findings: [], summary: "ok" }, text: "", sessionId: undefined, threadId: "t", usage: { inputTokens: 1, outputTokens: 1 } };
             }
-            if (call.role === "verify:feature") {
+            if (call.role === "verify:r2-t2") {
                 featureVerifyCalls += 1;
                 if (featureVerifyCalls === 1) {
                     return {
@@ -512,6 +522,7 @@ describe("node-targeted send-back across multi-node stages", () => {
         const sendBacks = flows.filter((f): f is Extract<FlowEvent, { kind: "sendBack" }> => f.kind === "sendBack");
         expect(sendBacks).toEqual([
             { kind: "sendBack", from: "p_split", to: ["s_hydrogen"], rewindTo: "spec" },
+            { kind: "sendBack", from: "v_opus", to: ["s_hydrogen"] },
             { kind: "sendBack", from: "v_opus", to: ["p_code_r2-t2"] },
         ]);
     });

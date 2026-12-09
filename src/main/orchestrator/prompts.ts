@@ -124,12 +124,25 @@ export const splitSchema = z.object({
         .describe("Set ONLY if the behavior spec or UI design is contradictory or unbuildable and must go back to a single upstream node"),
 });
 
-export function splitPrompt(input: { idea: string; spec: string; repo: string; targets?: UpstreamTarget[]; feedback?: string }) {
+/** A part the split planner sees as already verified (kept through a send-back). */
+export interface PlanPart {
+    title: string;
+    description: string;
+    files: string[];
+    testFiles: string[];
+    testContract?: string;
+}
+
+export function splitPrompt(input: { idea: string; spec: string; repo: string; targets?: UpstreamTarget[]; feedback?: string; done?: PlanPart[] }) {
+    const done = input.done?.length
+        ? `\nAlready verified parts (kept, and already in the snapshot). Plan only the remaining work on top of them. If the revised spec changes what one of them should do, add a follow-up task whose files include the earlier files to bring them in line:\n${input.done.map((p, i) => `${i + 1}. ${p.title}: ${p.description}\n   build files: ${p.files.join(", ")}\n   test files: ${p.testFiles.join(", ")}`).join("\n")}\n`
+        : "";
     const targetList = formatTargetsForPrompt(input.targets ?? []);
     return {
         system: `${SHARED}
 You are the Split planner. Translate the locked behavior spec into the smallest independently assignable tasks. Prefer one task when the requested change has one coherent implementation. Leave implementation, tests, and changes to the feature scope to their own stages.
-Each task reserves the files its build track may edit and, separately, the test files its test track may edit. Reservations must not overlap between tasks, and a task's test files must not overlap its own build files.
+Each task reserves the files its build track may edit and, separately, the test files its test track may edit. Reservations must not overlap between tasks, and no file may be reserved for building in one task and for testing in another (or the same) task.
+One build worker and one test worker carry out the tasks one at a time, in the order you list them; each task starts from the verified result of the task before it. Order tasks so each can rely on the ones before it.
 Inspect the current committed checkout in this working directory only far enough to identify affected files, the public interface, and relevant test conventions. It is the same baseline the tracks will receive. Report anything the spec assumes but this snapshot lacks.
 Use the smallest change and test that satisfy the request. Reuse the existing framework, installed dependencies, scripts, and test conventions. For a small change, prefer one focused regression test. Reserve manifests, lockfiles, or runner configuration only when changing them is part of the approved request. If the project has no suitable test setup and needs one, ask for a decision instead of allocating an installation.
 If the test needs an export, module path, signature, or visible label, put the exact contract in testContract so both tracks can work without inspecting each other’s output. Set testCommand to the project’s existing verification command for Verify to execute.
@@ -143,7 +156,7 @@ ${input.idea}
 Locked behaviour spec:
 ${input.spec}
 ${targetList ? `\nUpstream nodes you can return work to if needed:\n${targetList}` : ""}
-
+${done}
 ${input.feedback ? `Revision feedback:\n${input.feedback}\n` : ""}
 Return {"tasks":[{title, description, files[], testFiles[], testContract?}], "testCommand": "..."} (or include "sendBack": {"nodeId": "...", "reason": "..."} with tasks: []).`,
     };
@@ -151,7 +164,23 @@ Return {"tasks":[{title, description, files[], testFiles[], testContract?}], "te
 
 // ── Build & Test (clean room) ────────────────────────────────────────────────
 
-export function buildPrompt(input: { spec: string; task: { title: string; description: string; files: string[]; testFiles: string[]; testContract?: string }; feedback?: string }) {
+/** The whole plan a worker carries out one part at a time; `index` is the part in progress. */
+export interface WorkerPlan {
+    index: number;
+    parts: PlanPart[];
+}
+
+function planSection(plan: WorkerPlan | undefined, role: "build" | "test"): string {
+    if (!plan || plan.parts.length < 2) return "";
+    const lines = plan.parts.map((p, i) => {
+        const mark = i === plan.index ? " ← current part" : i < plan.index ? " (done, verified, in your checkout)" : " (later)";
+        const scope = role === "build" ? `files: ${p.files.join(", ")}` : `test files: ${p.testFiles.join(", ")}`;
+        return `${i + 1}. ${p.title}${mark}\n   ${p.description}\n   ${scope}${p.testContract ? `\n   test contract: ${p.testContract}` : ""}`;
+    });
+    return `\nFeature plan. You work through these parts one at a time; you are on part ${plan.index + 1} of ${plan.parts.length}. Work only on the current part now:\n${lines.join("\n")}\n`;
+}
+
+export function buildPrompt(input: { spec: string; task: { title: string; description: string; files: string[]; testFiles: string[]; testContract?: string }; plan?: WorkerPlan; feedback?: string }) {
     return {
         system: `${SHARED}
 You are the BUILD track. Implement the task in this git worktree so it satisfies the spec.
@@ -163,14 +192,14 @@ ${input.task.description}
 
 Spec:
 ${input.spec}
-${input.task.testContract ? `\nShared test contract: ${input.task.testContract}\n` : ""}
+${input.task.testContract ? `\nShared test contract: ${input.task.testContract}\n` : ""}${planSection(input.plan, "build")}
 ${input.feedback ? `\nRevision feedback for the implementation:\n${input.feedback}` : ""}
 
 If you need a decision only the developer can make, stop before making speculative changes and reply with only ASK_DEVELOPER: followed by one concrete question. Otherwise reply with a short summary of what you built.`,
     };
 }
 
-export function testPrompt(input: { spec: string; task: { title: string; description: string; files: string[]; testFiles: string[]; testContract?: string }; feedback?: string }) {
+export function testPrompt(input: { spec: string; task: { title: string; description: string; files: string[]; testFiles: string[]; testContract?: string }; plan?: WorkerPlan; feedback?: string }) {
     return {
         system: `${SHARED}
 You are the TEST track. Write tests in this git worktree that pin down the behaviour in the spec.
@@ -182,7 +211,7 @@ ${input.task.description}
 
 Spec:
 ${input.spec}
-${input.task.testContract ? `\nShared test contract: ${input.task.testContract}\n` : ""}
+${input.task.testContract ? `\nShared test contract: ${input.task.testContract}\n` : ""}${planSection(input.plan, "test")}
 ${input.feedback ? `\nRevision feedback for the tests:\n${input.feedback}` : ""}
 
 If you need a decision only the developer can make, stop before writing speculative assertions and reply with only ASK_DEVELOPER: followed by one concrete question. Otherwise reply with the behaviours your tests cover.`,

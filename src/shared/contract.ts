@@ -44,6 +44,10 @@ export interface BehaviorDecision {
 export interface TrackNode {
     id: string;
     label: string;
+    /** The worker's model key. */
+    model?: string;
+    /** Which part of a sequential plan the worker is on, e.g. "part 2/3". */
+    part?: string;
 }
 
 export type Fault = "test" | "code" | "spec" | "design";

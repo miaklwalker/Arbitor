@@ -79,6 +79,18 @@ function suggestionFrom(routed: ReturnType<typeof routeVerifyFindings>): ReturnS
     return undefined;
 }
 
+function overlaps(a: string, b: string): boolean {
+    return a === b || matches(a, b);
+}
+
+/** A path reserved for Build by one part and for Test by another (or the same), if any. */
+function scopeClash(parts: ReadonlyArray<{ files: readonly string[]; testFiles: readonly string[] }>): string | undefined {
+    const build = parts.flatMap((p) => p.files);
+    const test = parts.flatMap((p) => p.testFiles);
+    for (const a of build) for (const b of test) if (overlaps(a, b)) return a === b ? `"${a}"` : `"${a}" / "${b}"`;
+    return undefined;
+}
+
 interface TaskState {
     id: string;
     title: string;
@@ -101,6 +113,8 @@ interface TaskState {
     fixing?: Array<"code" | "test">;
     /** Pending targeted track feedback (e.g. from merged feature verification). */
     fixFeedback?: { code?: string; test?: string };
+    /** Commit this part's worktrees branch from: the previous verified part, so parts stack. */
+    base?: string;
 }
 
 /** Everything needed to resume a feature after a restart (PLAN §8). */
@@ -144,6 +158,14 @@ interface Checkpoint {
     pendingBehaviors?: BehaviorAnswersView["items"];
     behaviorChoice?: string;
     tasks: TaskState[];
+    /**
+     * The plan's parts run one at a time through a single Build and a single
+     * Test worker, each part stacked on the one verified before it. Checkpoints
+     * from before this run every task at once and leave it unset.
+     */
+    sequential?: boolean;
+    /** Parts that passed Verify before a mid-sequence send-back; the next split plans on top of them. */
+    keptParts?: TaskState[];
     testCommand?: string;
     verifier?: string;
     featureBranch?: string;
@@ -1015,7 +1037,10 @@ export class Orchestrator {
             const signal = this.abort.signal;
             await this.runWorkflowAdvisories(f, "", "spec");
             if (signal.aborted) return;
-            const base = f.baseCommit ?? f.baseBranch;
+            const kept = f.keptParts ?? [];
+            const lastKept = kept.at(-1);
+            // After a mid-sequence send-back the planner sees the parts that already passed.
+            const base = lastKept ? await gitOps.git(f.repo, ["rev-parse", lastKept.verifyBranch]) : f.baseCommit ?? f.baseBranch;
             const planningDir = await gitOps.addPlanningWorktree(f.repo, `${f.id}-split`, base);
             const targets = upstreamTargets(f, "split");
             let split: AgentResult<z.output<typeof P.splitSchema>>;
@@ -1024,7 +1049,11 @@ export class Orchestrator {
                 split = await this.routed(DEFAULT_TRACKS.split, fallbacksFor(DEFAULT_TRACKS.split), (key) =>
                     this.runHandoff(f, "split", {
                         featureId: f.id, role: "split", label: `${key} · split`, modelKey: key, cwd: planningDir,
-                        ...P.splitPrompt({ idea: f.idea, spec: f.spec ?? "", repo: planningDir, targets, ...(f.buildFeedback ? { feedback: f.buildFeedback } : {}) }),
+                        ...P.splitPrompt({
+                            idea: f.idea, spec: f.spec ?? "", repo: planningDir, targets,
+                            ...(f.buildFeedback ? { feedback: f.buildFeedback } : {}),
+                            ...(kept.length ? { done: kept.map(({ title, description, files, testFiles }) => ({ title, description, files, testFiles })) } : {}),
+                        }),
                         schema: P.splitSchema, signal, writeScope: { patterns: [], outside: "deny" },
                     }),
                 );
@@ -1039,18 +1068,27 @@ export class Orchestrator {
                 return this.requestReturn(f, `The split planner can't divide this into tasks yet:\n${split.data.sendBack.reason}`, ["spec", "design"], { target: stage, nodes: [node] });
             }
             if (split.data.tasks.length === 0) throw new Error("Split planner returned no tasks.");
+            const clash = scopeClash([...kept, ...split.data.tasks]);
+            if (clash) {
+                throw new Error(`The split plan reserves ${clash} for both the Build and the Test worker, which would break clean-room separation. Retry asks the split planner again.`);
+            }
             f.testCommand = split.data.testCommand;
-            f.tasks = split.data.tasks.map((task, i) => {
+            // One Build and one Test worker for the whole plan, picked once by routing preference.
+            const buildModel = lastKept?.buildModel ?? this.pickWorker(f, "build");
+            const testModel = lastKept?.testModel ?? this.pickWorker(f, "test");
+            const parts: TaskState[] = split.data.tasks.map((task, i) => {
                 const tid = f.iteration === 1 ? `t${i + 1}` : `r${f.iteration}-t${i + 1}`;
                 return {
                     id: tid, title: task.title, description: task.description, files: task.files, testFiles: task.testFiles,
-                    testContract: task.testContract,
-                    buildModel: this.runWorkerModels(f).build?.[0] ?? DEFAULT_TRACKS.build,
-                    testModel: this.runWorkerModels(f).test?.[0] ?? DEFAULT_TRACKS.test,
+                    ...(task.testContract ? { testContract: task.testContract } : {}),
+                    buildModel, testModel,
                     ...taskBranches(f.id, tid), status: "queued",
                 };
             });
-            this.d.db.insert(t.tasks).values(f.tasks.map((task) => ({
+            f.sequential = true;
+            f.tasks = [...kept, ...parts];
+            delete f.keptParts;
+            this.d.db.insert(t.tasks).values(parts.map((task) => ({
                 id: `${f.id}-${task.id}`, featureId: f.id, title: task.title, description: task.description,
                 files: task.files, testFiles: task.testFiles, branch: task.verifyBranch, status: "queued" as const,
             }))).onConflictDoNothing().run();
@@ -1065,8 +1103,10 @@ export class Orchestrator {
     }
 
     /**
-     * Runs queued tasks, together when their reservations don't overlap and in
-     * turn when they do, then integrates. A fresh split and a resume both come here.
+     * Runs queued tasks, then integrates. A sequential plan runs its parts one at
+     * a time, in order; an older checkpoint runs tasks together when their
+     * reservations don't overlap and in turn when they do. A fresh split and a
+     * resume both come here.
      */
     private async scheduleTasks(f: Checkpoint): Promise<void> {
         const running = new Map<string, Promise<void>>();
@@ -1079,7 +1119,10 @@ export class Orchestrator {
                 const queued = f.tasks.filter((task) => task.status === "queued");
                 const active = f.tasks.filter((task) => task.status === "running" || task.status === "verifying");
                 const reserve = (task: TaskState) => ({ id: task.id, files: [...task.files, ...task.testFiles] });
-                for (const pick of schedulable(queued.map(reserve), active.map(reserve))) {
+                const picks = f.sequential
+                    ? (active.length || running.size ? [] : queued.slice(0, 1).map(reserve))
+                    : schedulable(queued.map(reserve), active.map(reserve));
+                for (const pick of picks) {
                     const task = f.tasks.find((x) => x.id === pick.id);
                     if (!task) continue;
                     task.status = "running";
@@ -1124,8 +1167,10 @@ export class Orchestrator {
     }
 
     private async runTask(f: Checkpoint, task: TaskState, signal: AbortSignal = this.abort.signal): Promise<void> {
-        const buildDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-build`, task.buildBranch, f.baseCommit ?? f.baseBranch);
-        const testDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-test`, task.testBranch, f.baseCommit ?? f.baseBranch);
+        if (f.sequential) await this.preparePart(f, task);
+        const base = this.taskBase(f, task);
+        const buildDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-build`, task.buildBranch, base);
+        const testDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-test`, task.testBranch, base);
         if (task.fixFeedback && (task.fixFeedback.code || task.fixFeedback.test)) {
             const { code, test } = task.fixFeedback;
             delete task.fixFeedback;
@@ -1134,6 +1179,44 @@ export class Orchestrator {
             await Promise.all([this.runBuild(f, task, buildDir, f.buildFeedback, signal), this.runTests(f, task, testDir, f.buildFeedback, signal)]);
         }
         await this.verifyLoop(f, task, buildDir, testDir, signal);
+    }
+
+    /** Where a task's worktrees start: the previous verified part for a sequential plan, else the feature's base. */
+    private taskBase(f: Checkpoint, task: TaskState): string {
+        return task.base ?? f.baseCommit ?? f.baseBranch;
+    }
+
+    /**
+     * Hands the next part to the same two workers: it stacks on the part
+     * verified before it and continues that part's Build and Test sessions.
+     */
+    private async preparePart(f: Checkpoint, task: TaskState): Promise<void> {
+        const index = f.tasks.indexOf(task);
+        const prev = f.tasks.slice(0, index).reverse().find((x) => x.status === "done");
+        if (prev) {
+            task.base ??= await gitOps.git(f.repo, ["rev-parse", prev.verifyBranch]);
+            if (task.buildModel !== prev.buildModel) delete task.buildSession;
+            if (task.testModel !== prev.testModel) delete task.testSession;
+            task.buildModel = prev.buildModel;
+            task.testModel = prev.testModel;
+            if (!task.buildSession && prev.buildSession) task.buildSession = prev.buildSession;
+            if (!task.testSession && prev.testSession) task.testSession = prev.testSession;
+        }
+        if (f.tasks.length > 1) this.working(`parallel clean-room · part ${index + 1} of ${f.tasks.length} · ${task.title}`);
+        if (prev && !task.rounds?.length) {
+            // The finished part loops back through Behavior, which hands on the next one.
+            const specNode = nodeId.spec(f.specModel ?? DEFAULT_STAGE_CONFIGS.spec[0] ?? "Hydrogen");
+            this.d.emitFlow({ kind: "sendBack", from: nodeId.verify(f.verifier ?? this.verifierModel()), to: [specNode] });
+            this.light(this.parallelNodes(f).map((n) => ({ from: specNode, to: n.id })));
+        }
+        this.checkpoint();
+    }
+
+    /** The configured pool's preferred model for a worker role. */
+    private pickWorker(f: Checkpoint, track: WorkerTrack): string {
+        const fallback = DEFAULT_TRACKS[track];
+        const pool = this.runWorkerModels(f)[track] ?? [fallback, ...fallbacksFor(fallback)];
+        return this.rankModels(f, track, pool)[0] ?? fallback;
     }
 
     private async runTargetedTracks(
@@ -1295,7 +1378,7 @@ export class Orchestrator {
     }
 
     private async runBuild(f: Checkpoint, task: TaskState, dir: string, feedback?: string, signal: AbortSignal = this.abort.signal): Promise<void> {
-        const { system, prompt } = P.buildPrompt({ spec: f.spec ?? "", task, ...(feedback ? { feedback } : {}) });
+        const { system, prompt } = P.buildPrompt({ spec: f.spec ?? "", task, ...this.planFor(f, task), ...(feedback ? { feedback } : {}) });
         const [preferred, ...fallbacks] = this.workerRoutes(f, "build", task.buildModel, Boolean(task.buildSession));
         const result = await this.routed(preferred, fallbacks, (key) => {
             if (key !== task.buildModel) {
@@ -1316,7 +1399,7 @@ export class Orchestrator {
     }
 
     private async runTests(f: Checkpoint, task: TaskState, dir: string, feedback?: string, signal: AbortSignal = this.abort.signal): Promise<void> {
-        const { system, prompt } = P.testPrompt({ spec: f.spec ?? "", task, ...(feedback ? { feedback } : {}) });
+        const { system, prompt } = P.testPrompt({ spec: f.spec ?? "", task, ...this.planFor(f, task), ...(feedback ? { feedback } : {}) });
         const [preferred, ...fallbacks] = this.workerRoutes(f, "test", task.testModel, Boolean(task.testSession));
         const result = await this.routed(preferred, fallbacks, (key) => {
             if (key !== task.testModel) {
@@ -1334,6 +1417,17 @@ export class Orchestrator {
         task.testSession = result.sessionId;
         await gitOps.commitAll(dir, `${task.title} (tests${feedback ? ", fix" : ""})`);
         this.checkpoint();
+    }
+
+    /** Every part of a sequential plan, so each worker sees the whole plan for its role. */
+    private planFor(f: Checkpoint, task: TaskState): { plan?: P.WorkerPlan } {
+        if (!f.sequential || f.tasks.length < 2) return {};
+        return {
+            plan: {
+                index: f.tasks.indexOf(task),
+                parts: f.tasks.map(({ title, description, files, testFiles, testContract }) => ({ title, description, files, testFiles, ...(testContract ? { testContract } : {}) })),
+            },
+        };
     }
 
     // ── 05 · Verify ──────────────────────────────────────────────────────────
@@ -1361,13 +1455,14 @@ export class Orchestrator {
         const dir = path.join(gitOps.worktreeRoot(f.repo), name);
         await gitOps.removeWorktree(f.repo, dir).catch(() => undefined);
         await gitOps.git(f.repo, ["branch", "-D", task.verifyBranch]).catch(() => undefined);
-        await gitOps.addWorktree(f.repo, name, task.verifyBranch, f.baseCommit ?? f.baseBranch);
+        const base = this.taskBase(f, task);
+        await gitOps.addWorktree(f.repo, name, task.verifyBranch, base);
         await gitOps.mergeInto(dir, task.buildBranch, `Merge build track: ${task.title}`);
 
-        const touched = (await gitOps.git(dir, ["diff", "--name-only", `${f.baseCommit ?? f.baseBranch}...HEAD`])).split("\n").filter(Boolean);
+        const touched = (await gitOps.git(dir, ["diff", "--name-only", `${base}...HEAD`])).split("\n").filter(Boolean);
         const intrusions = touched.filter((file) => task.testFiles.some((p) => matches(p, file)));
         for (const file of intrusions) {
-            await gitOps.git(dir, ["checkout", f.baseCommit ?? f.baseBranch, "--", file]).catch(() => gitOps.git(dir, ["rm", "-q", "-f", file]));
+            await gitOps.git(dir, ["checkout", base, "--", file]).catch(() => gitOps.git(dir, ["rm", "-q", "-f", file]));
         }
         if (intrusions.length) await gitOps.commitAll(dir, `Drop build-track edits to reserved test files: ${intrusions.join(", ")}`);
         await this.takeTestFiles(f, task, dir);
@@ -1377,7 +1472,13 @@ export class Orchestrator {
         this.light(parallel.map((n) => ({ from: n.id, to: nodeId.verify(verifier) })), 820);
 
         const targets = upstreamTargets(f, "verify", task.id);
-        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: `Task "${task.title}": ${task.description}`, targets, changedFiles: [...task.files, ...task.testFiles] });
+        // The last part of a sequential plan sits on every earlier part, so its verifier checks the whole suite.
+        const lastOfMany = f.sequential && f.tasks.length > 1 && f.tasks.at(-1) === task;
+        const scope = lastOfMany
+            ? `Task "${task.title}": ${task.description}\n\nThis is the last of ${f.tasks.length} parts, stacked on the verified earlier parts. Run the full test suite: every part must still pass.`
+            : `Task "${task.title}": ${task.description}`;
+        const changedFiles = lastOfMany ? f.tasks.flatMap((x) => [...x.files, ...x.testFiles]) : [...task.files, ...task.testFiles];
+        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope, targets, changedFiles });
         this.requireEnabled(verifier);
         this.spendVerify(f);
         const result = await this.runWithClarifications(f, { featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal });
@@ -1394,7 +1495,7 @@ export class Orchestrator {
      * whole would overwrite or conflict with the real implementation.
      */
     private async takeTestFiles(f: Checkpoint, task: TaskState, dir: string): Promise<void> {
-        const changes = (await gitOps.git(dir, ["diff", "--name-status", "--no-renames", `${f.baseCommit ?? f.baseBranch}...${task.testBranch}`]))
+        const changes = (await gitOps.git(dir, ["diff", "--name-status", "--no-renames", `${this.taskBase(f, task)}...${task.testBranch}`]))
             .split("\n")
             .filter(Boolean)
             .map((line) => {
@@ -1443,7 +1544,8 @@ export class Orchestrator {
         f.stage = "verify";
         if (f.deliveryPrepared) return this.finishDelivery(f);
         const verifier = this.verifierModel();
-        const needsVerification = f.tasks.length > 1 || f.verifyFeedback !== undefined;
+        // A sequential plan's last part already ran the full suite over every part.
+        const needsVerification = (!f.sequential && f.tasks.length > 1) || f.verifyFeedback !== undefined;
         if (needsVerification) this.requireEnabled(verifier);
         f.verifier = verifier;
         const branch = featureBranch(f.id, f.iteration);
@@ -2064,6 +2166,13 @@ export class Orchestrator {
         });
 
         const oldTasks = f.tasks;
+        // A Verify return mid-sequence keeps the parts that already passed; the next split plans on top of them.
+        const kept = source === "verify" && f.sequential && (target === "design" || target === "spec") &&
+            oldTasks.some((task) => task.status !== "done")
+            ? oldTasks.filter((task) => task.status === "done")
+            : [];
+        if (kept.length) f.keptParts = kept;
+        else delete f.keptParts;
         const featureDir = path.join(gitOps.worktreeRoot(f.repo), `${f.id}-feature`);
         f.iteration += 1;
         delete f.workflowAdvisories;
@@ -2219,10 +2328,50 @@ export class Orchestrator {
         if (f.stage === "spec") return f.decision && f.behaviorChoice ? this.lockBehavior(f.behaviorChoice, true) : this.runBehavior();
         if (f.stage === "parallel") {
             for (const task of f.tasks) if (task.status !== "done") task.status = "queued";
-            return f.tasks.length ? this.guard(() => this.continueTasks()) : this.runBuildAndTest();
+            return f.tasks.length
+                ? this.guard(async () => {
+                    await this.adoptSequential(f);
+                    await this.continueTasks();
+                })
+                : this.runBuildAndTest();
         }
         if (f.stage === "verify") return this.guard(() => this.integrate());
         this.showIdea();
+    }
+
+    /**
+     * A checkpoint from before sequential parts: when no task has done any work,
+     * it switches to one Build and one Test worker for the whole plan. Otherwise
+     * it finishes the old way, so no finished work is dropped or run twice.
+     */
+    private async adoptSequential(f: Checkpoint): Promise<void> {
+        if (f.sequential) return;
+        for (const task of f.tasks) if (await this.taskHasWork(f, task)) return;
+        const [first] = f.tasks;
+        if (!first) return;
+        for (const task of f.tasks.slice(1)) {
+            // Empty worktrees and branches from the base commit: recreate them on the part before.
+            await this.removeTaskWorktrees(f, task);
+            for (const branch of [task.buildBranch, task.testBranch]) await gitOps.git(f.repo, ["branch", "-D", branch]).catch(() => undefined);
+            task.buildModel = first.buildModel;
+            task.testModel = first.testModel;
+        }
+        f.sequential = true;
+        this.d.log(`[orchestrator] Feature ${f.id}: no task had started, so its ${f.tasks.length} task(s) now run as sequential parts.`);
+        this.checkpoint();
+    }
+
+    private async taskHasWork(f: Checkpoint, task: TaskState): Promise<boolean> {
+        if (task.status === "done" || task.buildSession || task.testSession || task.rounds?.length || task.fixFeedback) return true;
+        const base = this.taskBase(f, task);
+        for (const [branch, suffix] of [[task.buildBranch, "build"], [task.testBranch, "test"]] as const) {
+            if (!(await gitOps.git(f.repo, ["branch", "--list", branch]))) continue;
+            if (Number(await gitOps.git(f.repo, ["rev-list", "--count", `${base}..${branch}`])) > 0) return true;
+            const dir = path.join(gitOps.worktreeRoot(f.repo), `${f.id}-${task.id}-${suffix}`);
+            const dirty = await gitOps.git(dir, ["status", "--porcelain"]).catch(() => "");
+            if (dirty) return true;
+        }
+        return false;
     }
 
     private async continueTasks(): Promise<void> {
@@ -2240,11 +2389,17 @@ export class Orchestrator {
 
     // ── helpers ──────────────────────────────────────────────────────────────
 
+    /** Worker nodes on the canvas: a sequential plan shows one TEST and one BUILD node, for the part in progress. */
     private parallelNodes(f: Checkpoint): TrackNode[] {
-        return f.tasks.flatMap((task) => [
-            { id: `p_test_${task.id}`, label: `${task.testModel} · test` },
-            { id: `p_code_${task.id}`, label: `${task.buildModel} · code` },
-        ]);
+        const current = f.tasks.find((task) => task.status !== "done") ?? f.tasks.at(-1);
+        const shown = f.sequential ? (current ? [current] : []) : f.tasks;
+        return shown.flatMap((task) => {
+            const part = f.sequential && f.tasks.length > 1 ? { part: `part ${f.tasks.indexOf(task) + 1}/${f.tasks.length}` } : {};
+            return [
+                { id: `p_test_${task.id}`, label: `${task.testModel} · test`, model: task.testModel, ...part },
+                { id: `p_code_${task.id}`, label: `${task.buildModel} · code`, model: task.buildModel, ...part },
+            ];
+        });
     }
 
     private picked(f: Checkpoint): Prototype {

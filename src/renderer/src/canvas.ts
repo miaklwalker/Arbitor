@@ -33,7 +33,7 @@ function columnY(count: number, i: number): number {
 
 interface Mote { u: number; offset: number; phase: number; speed: number; r: number }
 interface WispMeta { phaseA: number; phaseB: number; motes: Mote[] }
-interface GraphNode { id: string; stage: StageKey; x: number; y: number; model: string; lit: boolean; current: boolean; pinned: boolean; revealAlpha: number; workflowStep?: WorkflowStepView }
+interface GraphNode { id: string; stage: StageKey; x: number; y: number; model: string; lit: boolean; current: boolean; pinned: boolean; revealAlpha: number; workflowStep?: WorkflowStepView; part?: string }
 interface Edge { from: string; to: string; progress: number; meta: WispMeta }
 interface Light { edge: Edge; startTime: number; duration: number; pos: { x: number; y: number } | null; wake: Array<{ x: number; y: number; vx: number; vy: number; r: number; a: number }>; onDone: (() => void) | null }
 type Palette = { fg: number[]; muted: number[]; card: number[]; border: number[]; isDark: boolean; silk: number[]; orb: number[]; core: number[] };
@@ -121,6 +121,8 @@ export class StageCanvas {
     private readonly resizeObserver: ResizeObserver;
     private iteration = 1;
     private capsuleRects = new Map<string, { x: number; y: number; w: number; h: number }>();
+    /** Faint TEST / BUILD captions over the two worker groups in Build & Test. */
+    private trackHeadings: Array<{ label: string; ids: string[] }> = [];
     hoveredStageKey: StageKey | null = null;
     hoveredNodeId: string | null = null;
 
@@ -188,20 +190,25 @@ export class StageCanvas {
         if (nodes[0]) nodes[0].lit = true;
         configs.design.forEach((m, i) => node(`d_${m.toLowerCase()}`, "design", 0.22, columnY(configs.design.length, i), m, configs.design.length === 1));
         configs.spec.forEach((m, i) => node(`s_${m.toLowerCase()}`, "spec", 0.4, columnY(configs.spec.length, i), m, configs.spec.length === 1));
+        const headings: Array<{ label: string; ids: string[] }> = [];
         for (const track of ["test", "build"] as const) {
             const role = track === "test" ? "test" : "code";
-            const tasks = parallel.filter(({ id }) => id.startsWith(`p_${role}_`));
-            const used = new Set(tasks.map(({ label }) => label));
-            const candidates = (workerCandidates?.[track] ?? [])
-                .filter((model) => !used.has(`${model} · ${role}`))
+            const tasks: TrackNode[] = parallel.filter(({ id }) => id.startsWith(`p_${role}_`));
+            const used = new Set(tasks.map(({ model, label }) => model ?? label.split(" · ")[0]));
+            const candidates: TrackNode[] = (workerCandidates?.[track] ?? [])
+                .filter((model) => !used.has(model))
                 .map((model) => ({ id: `candidate:${track}:${model}`, label: `${model} · ${track}` }));
             const group = [...tasks, ...candidates];
             const top = track === "test" ? 0.09 : 0.54;
-            group.forEach(({ id, label }, index) => {
+            group.forEach(({ id, label, part }, index) => {
                 const y = top + 0.39 * columnY(group.length, index);
                 node(id, "parallel", 0.6, y, label, false);
+                const placed = nodes.at(-1);
+                if (placed && part) placed.part = part;
             });
+            if (group.length) headings.push({ label: track.toUpperCase(), ids: group.map(({ id }) => id) });
         }
+        this.trackHeadings = headings;
         configs.verify.forEach((m, i) => node(`v_${m.toLowerCase()}`, "verify", 0.79, columnY(configs.verify.length, i), `${m} · verify`, configs.verify.length === 1));
         node("review", "review", 0.94, 0.5, "", false);
 
@@ -425,7 +432,8 @@ export class StageCanvas {
             return n.workflowStep.oneTime ? `${n.workflowStep.label} · once` : n.workflowStep.label;
         }
         if (n.lit && n.model) {
-            return n.stage === "design" && stage === "design" ? "3 options" : n.model;
+            if (n.stage === "design" && stage === "design") return "3 options";
+            return n.part ? `${n.model} · ${n.part}` : n.model;
         }
         return null;
     }
@@ -738,6 +746,17 @@ export class StageCanvas {
             ctx.fillText(st.title, st.x * this.cw, 24);
         });
 
+        // 1b. TEST over BUILD: captions above each worker group in Build & Test.
+        for (const heading of this.trackHeadings) {
+            const group = this.nodes.filter((n) => heading.ids.includes(n.id));
+            if (!group.length) continue;
+            const topY = Math.min(...group.map((n) => n.y)) * this.ch;
+            ctx.font = "500 10px ui-monospace, SFMono-Regular, monospace";
+            ctx.textAlign = "center";
+            ctx.fillStyle = rgb(pal.muted, 0.42);
+            ctx.fillText(heading.label, 0.6 * this.cw, Math.max(40, topY - 22));
+        }
+
         // 2. Unlit routes stay virtually invisible (subtle 2.5% guide) so only the chosen single line shines
         this.edges.forEach((e) => {
             if (e.progress > 0) return;
@@ -956,11 +975,6 @@ export class StageCanvas {
                 ctx.textAlign = "center";
                 ctx.fillStyle = rgb(pal.fg, n.lit ? 0.85 : 0.66);
                 ctx.fillText(label, p.x, p.y + r + 15, this.cw * 0.16);
-            } else if (n.id.startsWith("candidate:")) {
-                ctx.font = "400 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-                ctx.textAlign = "center";
-                ctx.fillStyle = rgb(pal.fg, 0.55);
-                ctx.fillText(n.model, p.x, p.y + r + 11, this.cw * 0.16);
             } else if (n.lit && label) {
                 ctx.font = "400 13px ui-monospace, SFMono-Regular, Menlo, monospace";
                 ctx.textAlign = "center";
