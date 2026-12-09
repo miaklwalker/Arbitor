@@ -1,5 +1,26 @@
 import { describe, expect, it } from "vitest";
-import { coalesceChunks } from "./run-hub.ts";
+import { coalesceChunks, RunHub } from "./run-hub.ts";
+
+describe("RunHub.refs", () => {
+    it("attributes each run to the node and feature it was started for, live and finished", () => {
+        const hub = new RunHub(() => {});
+        hub.start("r1", "code", "Build", { featureId: "f1", nodeId: "p_code_t1" });
+        hub.start("r2", "test", "Test", { featureId: "f2", nodeId: "p_test_t1" });
+        hub.end("r2");
+        expect(hub.refs()).toEqual([
+            { runId: "r1", threadId: "code", label: "Build", active: true, nodeId: "p_code_t1", featureId: "f1" },
+            { runId: "r2", threadId: "test", label: "Test", active: false, nodeId: "p_test_t1", featureId: "f2" },
+        ]);
+    });
+
+    it("takes the attribution of the newest run on a thread", () => {
+        const hub = new RunHub(() => {});
+        hub.start("r1", "design", "Design", { featureId: "f1", nodeId: "d_hydrogen" });
+        hub.end("r1");
+        hub.start("r2", "design", "Design", { featureId: "f2", nodeId: "d_carbon" });
+        expect(hub.refs()).toEqual([{ runId: "r2", threadId: "design", label: "Design", active: true, nodeId: "d_carbon", featureId: "f2" }]);
+    });
+});
 
 describe("coalesceChunks", () => {
     it("joins adjacent deltas of the same stream and keeps everything else in order", () => {

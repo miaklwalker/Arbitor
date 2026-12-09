@@ -214,7 +214,7 @@ function ReplayPlayer({ featureId }: { featureId: string }) {
         if (!ready || !canvas.current || !host.current) return;
         const instance = new StageCanvas(canvas.current, host.current, () => ({
             stage: latest.current?.stage ?? "idea", designModels: latest.current?.designModels ?? [],
-            editingStageKey: null, selectedNodeId: null, fixingNodeIds: [], verifyLabel: null,
+            editingStageKey: null, selectedNodeId: null, activeNodeIds: [], waitingNodeIds: [], verifyLabel: null,
         }), () => {}, () => {});
         stageCanvas.current = instance;
         return () => { instance.destroy(); stageCanvas.current = null; previous.current = -1; };
