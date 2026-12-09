@@ -1,4 +1,4 @@
-import type { StageConfigs } from "./models.ts";
+import type { Provider, StageConfigs } from "./models.ts";
 
 /** v16's six visible stages. */
 export type StageKey = "idea" | "design" | "spec" | "parallel" | "verify" | "review";
@@ -71,8 +71,48 @@ export interface SpecGapPrompt {
     question: string;
 }
 
+export type OnboardingStep = "connect" | "scan" | "propose" | "calibrate" | "ready";
+
+export interface AccountStatus {
+    provider: Provider;
+    label: "Claude Code" | "Antigravity";
+    state: "detecting" | "connected" | "missing";
+    /** Model keys. */
+    models: string[];
+    reason?: string;
+}
+
+export type ScanState =
+    | { kind: "idle" }
+    | { kind: "scanning"; path: string }
+    | { kind: "done"; path: string; name: string; chips: string[] }
+    | { kind: "error"; path: string; message: string };
+
+export interface CalibrationQuestion {
+    id: string;
+    prompt: string;
+    a: string;
+    b: string;
+}
+
+export interface OnboardingView {
+    kind: "onboarding";
+    step: OnboardingStep;
+    /** Always [Claude Code, Antigravity], in that order. */
+    accounts: AccountStatus[];
+    scan: ScanState;
+    /** The draft pools. */
+    stageConfigs: StageConfigs;
+    /** True when no Opus-class model is available. */
+    verifyBlocked: boolean;
+    calibration: { index: number; total: number; question: CalibrationQuestion | null; picks: Record<string, "a" | "b">; skipped: boolean };
+    /** Set when Finish couldn't commit. */
+    error?: string;
+}
+
 /** What the centered v16 modal is showing. `null` hides it (work is in flight). */
 export type ModalView =
+    | OnboardingView
     | { kind: "idea"; prompt: string; project: string | null }
     | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string }
     | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
@@ -155,6 +195,16 @@ export type Action =
     | { type: "stop" }
     | { type: "retry" }
     | { type: "setStageModels"; stage: keyof StageConfigs; models: string[] }
+    | { type: "onboarding.continue" }
+    | { type: "onboarding.retryDetect" }
+    | { type: "onboarding.chooseRepo" }
+    | { type: "onboarding.scan" }
+    | { type: "onboarding.skipScan" }
+    | { type: "onboarding.toggleModel"; stage: keyof StageConfigs; model: string }
+    | { type: "onboarding.pick"; questionId: string; choice: "a" | "b" }
+    | { type: "onboarding.skipCalibration" }
+    | { type: "onboarding.finish" }
+    | { type: "onboarding.restart" }
     | { type: "permission"; id: string; allow: boolean }
     | { type: "specGap"; id: string; answer: string };
 

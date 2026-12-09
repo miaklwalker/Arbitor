@@ -62,7 +62,22 @@ function createWindow(): void {
 
 function buildMenu(): void {
     const template: Electron.MenuItemConstructorOptions[] = [
-        { role: "appMenu" },
+        {
+            label: "Arbiter",
+            submenu: [
+                { role: "about" },
+                { type: "separator" },
+                { id: "run-onboarding", label: "Run Onboarding Again…", click: () => void orchestrator?.act({ type: "onboarding.restart" }) },
+                { type: "separator" },
+                { role: "services" },
+                { type: "separator" },
+                { role: "hide" },
+                { role: "hideOthers" },
+                { role: "unhide" },
+                { type: "separator" },
+                { role: "quit" },
+            ],
+        },
         {
             label: "File",
             submenu: [
@@ -94,6 +109,8 @@ let recorder: TopologyRecorder | null = null;
 
 function onState(state: ViewState): void {
     send(IPC.state, state);
+    const item = Menu.getApplicationMenu()?.getMenuItemById("run-onboarding");
+    if (item) item.enabled = orchestrator?.canRestartOnboarding() ?? true;
     recorder?.state(state);
     // Keep the Mac awake while agents work (PLAN §8).
     const busy = state.moving || state.agentRuns.some((r) => r.active);
@@ -142,6 +159,10 @@ app.whenReady().then(async () => {
             // Dev/testing: preselect a project without the native folder dialog.
             if (isDev && process.env.ARBITER_PROJECT) return process.env.ARBITER_PROJECT;
             const result = await dialog.showOpenDialog({ title: "Choose a project (a git repository)", properties: ["openDirectory"] });
+            return result.canceled ? null : (result.filePaths[0] ?? null);
+        },
+        pickRepo: async () => {
+            const result = await dialog.showOpenDialog({ title: "Choose a repository to scan", properties: ["openDirectory"] });
             return result.canceled ? null : (result.filePaths[0] ?? null);
         },
         scratchRoot: path.join(app.getPath("userData"), "scratch"),

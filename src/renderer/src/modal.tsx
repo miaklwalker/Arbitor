@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import type { Action, ModalView, PermissionPrompt, SpecGapPrompt } from "#shared/contract.ts";
+import type { Action, ModalView, OnboardingView, PermissionPrompt, SpecGapPrompt } from "#shared/contract.ts";
 import { splitPatch } from "./diff-view.ts";
+import { OnboardingCard } from "./onboarding.tsx";
 
 /**
  * v16's centered modal contents, as JSX. Markup and classes follow
@@ -27,6 +28,8 @@ export function ModalBody(props: {
     if (specGap) return <SpecGapCard prompt={specGap} act={act} />;
     if (!modal) return null;
     switch (modal.kind) {
+        case "onboarding":
+            return <OnboardingCard modal={modal satisfies OnboardingView} act={act} />;
         case "idea":
             return <IdeaCard modal={modal} act={act} />;
         case "design":

@@ -27,6 +27,18 @@ describe("addWorktree dependency sharing", () => {
         expect(await readFile(path.join(dir, ".git", "info", "exclude"), "utf8")).toContain("/node_modules\n");
     });
 
+    it("never commits the Claude Code runner's scratch files", async () => {
+        const dir = await repo();
+        const wt = await addWorktree(dir, "t1", "arbiter/x/t1", "main");
+        await writeFile(path.join(wt, "tanstack-claude-run-abc.mjs"), "x");
+        await writeFile(path.join(wt, "tanstack-claude-argv-abc.json"), "{}");
+        await writeFile(path.join(wt, ".tanstack-mcp-bridge-abc.json"), "{}");
+        await writeFile(path.join(wt, "b.txt"), "b\n");
+        await commitAll(wt, "change");
+        const files = await git(wt, ["show", "--name-only", "--format=", "HEAD"]);
+        expect(files.split("\n")).toEqual(["b.txt"]);
+    });
+
     it("does nothing when the project has no node_modules", async () => {
         const dir = await repo();
         const wt = await addWorktree(dir, "t1", "arbiter/x/t1", "main");
