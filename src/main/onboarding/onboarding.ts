@@ -20,12 +20,13 @@ export type OnboardingEvent =
     | { type: "scanned"; path: string; name: string; chips: string[] }
     | { type: "scanFailed"; path: string; message: string };
 
-const ACCOUNT_LABELS = { "claude-code": "Claude Code", antigravity: "Antigravity" } as const;
+const ACCOUNT_LABELS = { "claude-code": "Claude Code", antigravity: "Antigravity", openai: "OpenAI" } as const;
 
 export function detectingAccounts(): AccountStatus[] {
     return [
         { provider: "claude-code", label: ACCOUNT_LABELS["claude-code"], state: "detecting", models: [] },
         { provider: "antigravity", label: ACCOUNT_LABELS.antigravity, state: "detecting", models: [] },
+        { provider: "openai", label: ACCOUNT_LABELS.openai, state: "detecting", models: [] },
     ];
 }
 

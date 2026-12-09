@@ -4,7 +4,7 @@ import path from "node:path";
 import { and, desc, eq, inArray, isNull, like } from "drizzle-orm";
 import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type LoopBackTarget } from "#shared/contract.ts";
 import type { AccountStatus, Action, FlowEvent, ModalView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState } from "#shared/contract.ts";
-import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, MODELS, modelByKey, type StageConfigs } from "#shared/models.ts";
+import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, type StageConfigs } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
 import type { RunHub } from "../agents/run-hub.ts";
 import { type AgentRuntime, QuotaError } from "../agents/runtime.ts";
@@ -15,6 +15,7 @@ import { matches, schedulable } from "../workspace/reservations.ts";
 import { detectAccounts as defaultDetect, scanRepo as defaultScan } from "../onboarding/index.ts";
 import { CALIBRATION_QUESTIONS, initialOnboarding, type OnboardingEvent, type OnboardingState, reduceOnboarding, restoreOnboarding, serializeDraft } from "../onboarding/onboarding.ts";
 import * as P from "./prompts.ts";
+import { featureBranch, taskBranches } from "./branches.ts";
 
 const V16_CHIPS = ["Lighter spacing", "Simpler layout", "Show status badges", "More keyboard-driven"];
 const MAX_VERIFY_LOOPS = 3;
@@ -139,7 +140,7 @@ export class Orchestrator {
 
     async init(): Promise<void> {
         const saved = this.d.db.select().from(t.settings).where(eq(t.settings.key, "stageConfigs")).get();
-        if (saved) this.stageConfigs = saved.value as StageConfigs;
+        if (saved) this.stageConfigs = knownPools(saved.value as Partial<StageConfigs>);
         const limits = this.d.db.select().from(t.settings).where(eq(t.settings.key, "modelLimits")).get();
         for (const [key, until] of Object.entries((limits?.value ?? {}) as Record<string, number>)) {
             if (until > Date.now()) this.limited.set(key, until);
@@ -533,7 +534,7 @@ export class Orchestrator {
         if (!proto) return;
         f.pickedProtoId = protoId;
         this.decision(f, "design", "pick-prototype", { protoId, name: proto.name, modelKey: proto.modelKey, iteration: f.iteration, shown: f.prototypes.map((p) => ({ id: p.id, modelKey: p.modelKey, name: p.name })) });
-        f.specModel = this.stageConfigs.spec[0] ?? "Carbon";
+        f.specModel = this.stageConfigs.spec[0] ?? DEFAULT_STAGE_CONFIGS.spec[0] ?? "Hydrogen";
         f.stage = "spec";
         this.working("routing chosen prototype to behavior spec");
         this.light([{ from: nodeId.design(proto.modelKey), to: nodeId.spec(f.specModel) }]);
@@ -545,7 +546,7 @@ export class Orchestrator {
     private async runBehavior(): Promise<void> {
         const f = this.need();
         const proto = this.picked(f);
-        const specModel = f.specModel ?? "Carbon";
+        const specModel = f.specModel ?? "Hydrogen";
         const scratch = await this.scratch(f, "behavior");
         await this.guard(async () => {
             const { system, prompt } = P.behaviorPrompt({ idea: f.idea, repo: f.repo, protoName: proto.name, protoHtml: proto.html, feedback: f.revisionFeedback });
@@ -606,11 +607,10 @@ export class Orchestrator {
             f.testCommand = split.data.testCommand;
             f.tasks = split.data.tasks.map((task, i) => {
                 const tid = f.iteration === 1 ? `t${i + 1}` : `r${f.iteration}-t${i + 1}`;
-                const base = `arbiter/${f.id}/${tid}`;
                 return {
                     id: tid, title: task.title, description: task.description, files: task.files, testFiles: task.testFiles,
                     buildModel: DEFAULT_TRACKS.build, testModel: DEFAULT_TRACKS.test,
-                    buildBranch: `${base}-build`, testBranch: `${base}-test`, verifyBranch: base, status: "queued",
+                    ...taskBranches(f.id, tid), status: "queued",
                 };
             });
             this.d.db.insert(t.tasks).values(f.tasks.map((task) => ({
@@ -620,7 +620,7 @@ export class Orchestrator {
             this.artifact(f, "split", split.data);
 
             this.working("parallel clean-room · writing code & tests separately");
-            const specNode = nodeId.spec(f.specModel ?? "Carbon");
+            const specNode = nodeId.spec(f.specModel ?? "Hydrogen");
             this.light(this.parallelNodes(f).map((n) => ({ from: specNode, to: n.id })));
 
             await this.scheduleTasks(f);
@@ -871,7 +871,7 @@ export class Orchestrator {
         f.stage = "verify";
         const verifier = this.verifierModel();
         f.verifier = verifier;
-        const branch = `arbiter/${f.id}-feature-r${f.iteration}`;
+        const branch = featureBranch(f.id, f.iteration);
         f.featureBranch = branch;
         const name = `${f.id}-feature`;
         const dir = path.join(gitOps.worktreeRoot(f.repo), name);
@@ -1002,7 +1002,7 @@ export class Orchestrator {
 
         const source = f.stage;
         const verifierNode = nodeId.verify(f.verifier ?? this.verifierModel());
-        const specNode = nodeId.spec(f.specModel ?? "Carbon");
+        const specNode = nodeId.spec(f.specModel ?? DEFAULT_STAGE_CONFIGS.spec[0] ?? "Hydrogen");
         const designNodes = f.designModels.map(nodeId.design);
         const trackNodes = this.parallelNodes(f).map((n) => n.id);
         const destinations = { design: designNodes, spec: [specNode], parallel: trackNodes, verify: [verifierNode] };
@@ -1268,6 +1268,8 @@ export class Orchestrator {
         const order = [...new Set([key, ...fallbacks])];
         let last: QuotaError | undefined;
         for (const k of order) {
+            // A checkpoint from before a provider dropped a model (Carbon, Neon): use the fallbacks.
+            if (!MODELS.some((m) => m.key === k)) continue;
             const until = this.limited.get(k);
             if (until && until > Date.now()) {
                 last ??= new QuotaError(k, `${k} is out of usage until ${new Date(until).toLocaleTimeString()}`);
@@ -1319,7 +1321,7 @@ export class Orchestrator {
  * onto them is how a quota outage turns into an Opus bill. Out of options → pause.
  */
 export function fallbacksFor(key: string): string[] {
-    const provider = modelByKey(key)?.provider;
+    const provider = MODELS.find((m) => m.key === key)?.provider;
     const others = MODELS.filter((m) => m.key !== key && !m.opusClass);
     return [...others.filter((m) => m.provider !== provider), ...others.filter((m) => m.provider === provider)].map((m) => m.key);
 }

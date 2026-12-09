@@ -7,7 +7,7 @@ describe("nodeForRole", () => {
         expect(nodeForRole("behavior", "Sonnet")).toBe("s_sonnet");
         expect(nodeForRole("split", "Opus")).toBe("p_split");
         expect(nodeForRole("build:t2", "Sonnet")).toBe("p_code_t2");
-        expect(nodeForRole("test:t1", "Carbon")).toBe("p_test_t1");
+        expect(nodeForRole("test:t1", "Hydrogen")).toBe("p_test_t1");
         expect(nodeForRole("verify:t1", "Opus")).toBe("v_opus");
         expect(nodeForRole("verify:feature", "Opus")).toBe("v_opus");
     });

@@ -19,7 +19,7 @@ type OnboardingAction = Extract<Action, { type: `onboarding.${string}` }>;
 
 const BOTH_CONNECTED: AccountStatus[] = [
     { provider: "claude-code", label: "Claude Code", state: "connected", models: ["Opus", "Sonnet"] },
-    { provider: "antigravity", label: "Antigravity", state: "connected", models: ["Carbon", "Neon"] },
+    { provider: "antigravity", label: "Antigravity", state: "connected", models: ["Hydrogen"] },
 ];
 
 const CLAUDE_ONLY: AccountStatus[] = [
@@ -29,7 +29,7 @@ const CLAUDE_ONLY: AccountStatus[] = [
 
 const ANTIGRAVITY_ONLY: AccountStatus[] = [
     { provider: "claude-code", label: "Claude Code", state: "missing", models: [], reason: "not logged in" },
-    { provider: "antigravity", label: "Antigravity", state: "connected", models: ["Carbon", "Neon"] },
+    { provider: "antigravity", label: "Antigravity", state: "connected", models: ["Hydrogen"] },
 ];
 
 const BOTH_MISSING: AccountStatus[] = [
@@ -158,7 +158,7 @@ describe("CALIBRATION_QUESTIONS", () => {
 
 describe("defaultPools", () => {
     it("keeps DEFAULT_STAGE_CONFIGS when all models are available", () => {
-        expect(defaultPools(["Opus", "Carbon", "Sonnet", "Neon"])).toEqual({
+        expect(defaultPools(["Opus", "Hydrogen", "Sonnet"])).toEqual({
             configs: DEFAULT_STAGE_CONFIGS,
             verifyBlocked: false,
         });
@@ -176,10 +176,10 @@ describe("defaultPools", () => {
     });
 
     it("empties verify and sets verifyBlocked when only Antigravity is connected (§10.4)", () => {
-        expect(defaultPools(["Carbon", "Neon"])).toEqual({
+        expect(defaultPools(["Hydrogen"])).toEqual({
             configs: {
-                design: ["Carbon"],
-                spec: ["Carbon"],
+                design: ["Hydrogen"],
+                spec: ["Hydrogen"],
                 verify: [],
             },
             verifyBlocked: true,
@@ -187,10 +187,10 @@ describe("defaultPools", () => {
     });
 
     it("refills empty design and spec pools to the first available model", () => {
-        expect(defaultPools(["Neon"])).toEqual({
+        expect(defaultPools(["Sonnet"])).toEqual({
             configs: {
-                design: ["Neon"],
-                spec: ["Neon"],
+                design: ["Sonnet"],
+                spec: ["Sonnet"],
                 verify: [],
             },
             verifyBlocked: true,
@@ -210,49 +210,47 @@ describe("defaultPools", () => {
 });
 
 describe("toggleModel", () => {
-    const all = ["Opus", "Carbon", "Sonnet", "Neon"];
+    const all = ["Opus", "Hydrogen", "Sonnet"];
 
     it("ignores models that are not in available (§10.5)", () => {
         const start: StageConfigs = { design: ["Opus", "Sonnet"], spec: ["Opus"], verify: ["Opus"] };
-        const next = toggleModel(start, "design", "Carbon", ["Opus", "Sonnet"]);
+        const next = toggleModel(start, "design", "Hydrogen", ["Opus", "Sonnet"]);
         expect(next).toEqual(start);
     });
 
     it("appends an available model not in the pool while keeping MODELS order (§10.5)", () => {
-        const start: StageConfigs = { design: ["Sonnet"], spec: ["Carbon"], verify: ["Opus"] };
-        const withNeon = toggleModel(start, "design", "Neon", all);
-        expect(withNeon.design).toEqual(["Sonnet", "Neon"]);
-        const withOpus = toggleModel(withNeon, "design", "Opus", all);
-        expect(withOpus.design).toEqual(["Opus", "Sonnet", "Neon"]);
-        const withCarbon = toggleModel(withOpus, "design", "Carbon", all);
-        expect(withCarbon.design).toEqual(["Opus", "Carbon", "Sonnet", "Neon"]);
+        const start: StageConfigs = { design: ["Sonnet"], spec: ["Hydrogen"], verify: ["Opus"] };
+        const withHydrogen = toggleModel(start, "design", "Hydrogen", all);
+        expect(withHydrogen.design).toEqual(["Hydrogen", "Sonnet"]);
+        const withOpus = toggleModel(withHydrogen, "design", "Opus", all);
+        expect(withOpus.design).toEqual(["Opus", "Hydrogen", "Sonnet"]);
     });
 
     it("removes a model when other models remain, and never produces an empty pool (§10.5)", () => {
-        const start: StageConfigs = { design: ["Opus", "Sonnet"], spec: ["Carbon"], verify: ["Opus"] };
+        const start: StageConfigs = { design: ["Opus", "Sonnet"], spec: ["Hydrogen"], verify: ["Opus"] };
         const oneLeft = toggleModel(start, "design", "Opus", all);
         expect(oneLeft.design).toEqual(["Sonnet"]);
         const stillOne = toggleModel(oneLeft, "design", "Sonnet", all);
         expect(stillOne.design).toEqual(["Sonnet"]);
-        expect(toggleModel(start, "spec", "Carbon", all).spec).toEqual(["Carbon"]);
+        expect(toggleModel(start, "spec", "Hydrogen", all).spec).toEqual(["Hydrogen"]);
     });
 
     it("never removes the last opusClass model from verify even when non-Opus models remain (§10.5)", () => {
-        const start: StageConfigs = { design: ["Opus"], spec: ["Carbon"], verify: ["Opus", "Carbon"] };
+        const start: StageConfigs = { design: ["Opus"], spec: ["Hydrogen"], verify: ["Opus", "Hydrogen"] };
         const triedRemovingOpus = toggleModel(start, "verify", "Opus", all);
-        expect(triedRemovingOpus.verify).toEqual(["Opus", "Carbon"]);
+        expect(triedRemovingOpus.verify).toEqual(["Opus", "Hydrogen"]);
 
-        const removedCarbon = toggleModel(start, "verify", "Carbon", all);
-        expect(removedCarbon.verify).toEqual(["Opus"]);
+        const removedHydrogen = toggleModel(start, "verify", "Hydrogen", all);
+        expect(removedHydrogen.verify).toEqual(["Opus"]);
 
-        const triedRemovingSoleOpus = toggleModel(removedCarbon, "verify", "Opus", all);
+        const triedRemovingSoleOpus = toggleModel(removedHydrogen, "verify", "Opus", all);
         expect(triedRemovingSoleOpus.verify).toEqual(["Opus"]);
     });
 
     it("does not mutate the input configs object", () => {
-        const start: StageConfigs = { design: ["Opus", "Sonnet"], spec: ["Carbon"], verify: ["Opus"] };
+        const start: StageConfigs = { design: ["Opus", "Sonnet"], spec: ["Hydrogen"], verify: ["Opus"] };
         const snapshot = structuredClone(start);
-        toggleModel(start, "design", "Neon", all);
+        toggleModel(start, "design", "Hydrogen", all);
         expect(start).toEqual(snapshot);
     });
 });
@@ -400,6 +398,7 @@ describe("initialOnboarding & reduceOnboarding", () => {
         expect(v.accounts).toEqual([
             { provider: "claude-code", label: "Claude Code", state: "detecting", models: [] },
             { provider: "antigravity", label: "Antigravity", state: "detecting", models: [] },
+            { provider: "openai", label: "OpenAI", state: "detecting", models: [] },
         ]);
         expect(v.scan).toEqual({ kind: "idle" });
         expect(v.stageConfigs).toEqual(DEFAULT_STAGE_CONFIGS);
@@ -432,8 +431,8 @@ describe("initialOnboarding & reduceOnboarding", () => {
         const retried = reduceOnboarding(missing, { type: "onboarding.retryDetect" });
         const rv = viewOf(retried);
         expect(rv.step).toBe("connect");
-        expect(rv.accounts.map((a) => a.state)).toEqual(["detecting", "detecting"]);
-        expect(rv.accounts.map((a) => a.models)).toEqual([[], []]);
+        expect(rv.accounts.map((a) => a.state)).toEqual(["detecting", "detecting", "detecting"]);
+        expect(rv.accounts.map((a) => a.models)).toEqual([[], [], []]);
     });
 
     it("computes pools on detected and advances from connect to scan when >= 1 account is connected (§10.3, §10.4)", () => {
@@ -445,7 +444,7 @@ describe("initialOnboarding & reduceOnboarding", () => {
 
         const agyState = reduceOnboarding(initialOnboarding(), { type: "detected", accounts: ANTIGRAVITY_ONLY });
         const av = viewOf(agyState);
-        expect(av.stageConfigs).toEqual({ design: ["Carbon"], spec: ["Carbon"], verify: [] });
+        expect(av.stageConfigs).toEqual({ design: ["Hydrogen"], spec: ["Hydrogen"], verify: [] });
         expect(av.verifyBlocked).toBe(true);
         const agyScan = reduceOnboarding(agyState, { type: "onboarding.continue" });
         expect(viewOf(agyScan).step).toBe("scan");
@@ -536,9 +535,9 @@ describe("initialOnboarding & reduceOnboarding", () => {
         const onPropose = advanceToPropose(CLAUDE_ONLY);
         expect(viewOf(onPropose).stageConfigs.design).toEqual(["Opus", "Sonnet"]);
 
-        // Carbon is unavailable under CLAUDE_ONLY -> no-op
+        // Hydrogen is unavailable under CLAUDE_ONLY -> no-op
         expect(
-            reduceOnboarding(onPropose, { type: "onboarding.toggleModel", stage: "design", model: "Carbon" }),
+            reduceOnboarding(onPropose, { type: "onboarding.toggleModel", stage: "design", model: "Hydrogen" }),
         ).toEqual(onPropose);
 
         // Removing Opus from design leaves ["Sonnet"]
@@ -743,7 +742,7 @@ describe("persisted draft slice (§9, Resume option)", () => {
             chips: ["react", "typescript"],
         });
         state = reduceOnboarding(state, { type: "onboarding.continue" }); // -> propose
-        // Remove Opus & Sonnet from design so design = ["Carbon"], spec = ["Carbon"], verify = ["Opus"]
+        // Remove Opus & Sonnet from design so design = ["Hydrogen"], spec = ["Hydrogen"], verify = ["Opus"]
         state = reduceOnboarding(state, { type: "onboarding.toggleModel", stage: "design", model: "Opus" });
         state = reduceOnboarding(state, { type: "onboarding.toggleModel", stage: "design", model: "Sonnet" });
         state = reduceOnboarding(state, { type: "onboarding.continue" }); // -> calibrate
@@ -770,8 +769,8 @@ describe("persisted draft slice (§9, Resume option)", () => {
             chips: ["react", "typescript"],
         });
         expect(sameAccounts.stageConfigs).toEqual({
-            design: ["Carbon"],
-            spec: ["Carbon"],
+            design: ["Hydrogen"],
+            spec: ["Hydrogen"],
             verify: ["Opus"],
         });
         expect(sameAccounts.calibration.index).toBe(2);
@@ -780,7 +779,7 @@ describe("persisted draft slice (§9, Resume option)", () => {
             "empty-list": "a",
         });
 
-        // Antigravity disconnected on relaunch (only Claude Code left) -> Carbon removed and design/spec refilled to ["Opus"]
+        // Antigravity disconnected on relaunch (only Claude Code left) -> Hydrogen removed and design/spec refilled to ["Opus"]
         const claudeOnly = viewOf(hydrateWith(CLAUDE_ONLY));
         expect(claudeOnly.step).toBe("calibrate");
         expect(claudeOnly.stageConfigs).toEqual({
