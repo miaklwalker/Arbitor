@@ -1,18 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { FeatureRunSummary, HistoryOverview, HistoryWindow, ReplayEvent, ReplaySnapshot, RunReplay } from "#shared/history.ts";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { FeatureHistoryEntry, FeatureRunSummary, HistoryOverview, HistoryWindow, ReplaySnapshot, RunReplay } from "#shared/history.ts";
 import { StageCanvas } from "./canvas.ts";
+import { formatDuration } from "./run-duration.ts";
+import { buildReelFrames, reelProgress, reelStageLabels, reelTotalMs, runMeta, scrubIndex, stageSegments, type StageSegment } from "./run-reel.ts";
 
 const quietButton = "rounded-full quiet-box px-3 py-1 disabled:opacity-40";
 const muted = "text-[var(--muted-foreground)]";
 const number = new Intl.NumberFormat();
 const stageLabels: Record<string, string> = {
-    idea: "Idea", design: "Design", spec: "Behavior", split: "Split", parallel: "Build & Test",
-    build: "Build", test: "Test", verify: "Verify", review: "Review",
+    ...reelStageLabels, split: "Split", build: "Build", test: "Test",
 };
 
 export function HistoryPanel({ close }: { close: () => void }) {
     const dialog = useRef<HTMLDialogElement>(null);
-    const [tab, setTab] = useState<"summaries" | "stats" | "replay">("summaries");
+    const [tab, setTab] = useState<"runs" | "stats">("runs");
     const [overview, setOverview] = useState<HistoryOverview>();
     const [failed, setFailed] = useState(false);
     const [project, setProject] = useState("");
@@ -39,9 +40,8 @@ export function HistoryPanel({ close }: { close: () => void }) {
             </header>
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3 font-mono text-xs">
                 <div className="flex flex-wrap gap-2" aria-label="History view">
-                    <button type="button" aria-pressed={tab === "summaries"} className={`${quietButton} ${tab === "summaries" ? "selected-fill" : ""}`} onClick={() => setTab("summaries")}>Summaries</button>
+                    <button type="button" aria-pressed={tab === "runs"} className={`${quietButton} ${tab === "runs" ? "selected-fill" : ""}`} onClick={() => setTab("runs")}>Runs</button>
                     <button type="button" aria-pressed={tab === "stats"} className={`${quietButton} ${tab === "stats" ? "selected-fill" : ""}`} onClick={() => setTab("stats")}>Model stats</button>
-                    <button type="button" aria-pressed={tab === "replay"} className={`${quietButton} ${tab === "replay" ? "selected-fill" : ""}`} onClick={() => setTab("replay")}>Replay</button>
                 </div>
                 {tab === "stats" && <label className="flex gap-2">Period
                     <select value={days ?? ""} onChange={(event) => {
@@ -61,71 +61,10 @@ export function HistoryPanel({ close }: { close: () => void }) {
                     </select>
                 </label>}
             </div>
-            {overview && tab === "summaries" && <SummaryPicker overview={overview} project={project} />}
+            {overview && tab === "runs" && <RunList overview={overview} project={project} />}
             {overview && tab === "stats" && <ModelStats overview={overview} project={project} />}
-            {overview && tab === "replay" && <ReplayPicker overview={overview} project={project} />}
             {!overview && <p className={`text-sm ${muted}`} role={failed ? "alert" : "status"}>{failed ? "Couldn’t load history." : "Loading history…"}</p>}
         </dialog>
-    );
-}
-
-function SummaryPicker({ overview, project }: { overview: HistoryOverview; project: string }) {
-    const [selected, setSelected] = useState("");
-    const runs = overview.summaries.filter((run) => !project || run.projectId === project);
-    const selectedId = runs.some(({ id }) => id === selected) ? selected
-        : (runs.find(({ status }) => status === "merged") ?? runs[0])?.id;
-    if (!selectedId) return <p className={muted}>No runs recorded for this project selection.</p>;
-
-    return (
-        <div className="space-y-4">
-            <label className="flex flex-wrap items-center gap-2 text-xs font-mono">Feature run
-                <select value={selectedId} onChange={(event) => setSelected(event.currentTarget.value)} className="min-w-0 flex-1 rounded px-2 py-1 quiet-box">
-                    {runs.map(({ id, label, startedAt, status, projectId }) => <option key={id} value={id}>
-                        {label} · {overview.projects.find((p) => p.id === projectId)?.name ?? "Project"} · {new Date(startedAt).toLocaleDateString()} · {status}
-                    </option>)}
-                </select>
-            </label>
-            <SummaryDetail key={selectedId} featureId={selectedId} />
-        </div>
-    );
-}
-
-function SummaryDetail({ featureId }: { featureId: string }) {
-    const [summary, setSummary] = useState<FeatureRunSummary | null>();
-    const [failed, setFailed] = useState(false);
-    useEffect(() => {
-        let alive = true;
-        void window.arbiter.featureSummary(featureId).then(
-            (data) => { if (alive) setSummary(data); },
-            () => { if (alive) setFailed(true); },
-        );
-        return () => { alive = false; };
-    }, [featureId]);
-
-    if (!summary) return (
-        <p role={failed ? "alert" : "status"} className={muted}>
-            {failed ? "Couldn’t load the summary." : summary === null ? "This run is no longer available." : "Loading summary…"}
-        </p>
-    );
-    return (
-        <article className="space-y-4 text-sm">
-            <p className={`font-mono text-xs capitalize ${muted}`}>{summary.status} · {stageLabels[summary.stage] ?? summary.stage}</p>
-            {summary.branch && <p className={`break-all font-mono text-xs ${muted}`}>{summary.branch}</p>}
-            <section className="space-y-1">
-                <h3 className="font-medium">Original request</h3>
-                <p className="whitespace-pre-wrap break-words">{summary.request}</p>
-            </section>
-            <section className="space-y-1">
-                <h3 className="font-medium">Run summary</h3>
-                <p className={`whitespace-pre-wrap break-words ${muted}`}>{summary.summary || "This run has no saved summary."}</p>
-            </section>
-            {summary.advisories.map(({ title, summary: report }, index) => (
-                <details key={`${index}:${title}`} className="rounded-xl quiet-box px-3 py-2">
-                    <summary className="cursor-pointer font-medium">{title}</summary>
-                    <p className={`pt-2 whitespace-pre-wrap break-words ${muted}`}>{report}</p>
-                </details>
-            ))}
-        </article>
     );
 }
 
@@ -219,69 +158,77 @@ function HistoryTable({ headings, rows }: { headings: string[]; rows: string[][]
     </div>;
 }
 
-function ReplayPicker({ overview, project }: { overview: HistoryOverview; project: string }) {
-    const [selected, setSelected] = useState("");
-    const replays = overview.replays.filter((run) => !project || run.projectId === project);
-    const selectedId = replays.some(({ id }) => id === selected) ? selected : replays[0]?.id ?? "";
-    return <div className="space-y-3 text-xs">
-        {selectedId ? <>
-            <label className="flex flex-wrap items-center gap-2 font-mono">Recorded feature
-                <select value={selectedId} onChange={(event) => setSelected(event.currentTarget.value)} className="min-w-0 flex-1 rounded px-2 py-1 quiet-box">
-                    {replays.map(({ id, label, startedAt, status, projectId }) => <option key={id} value={id}>
-                        {label} · {overview.projects.find((p) => p.id === projectId)?.name ?? "Project"} · {new Date(startedAt).toLocaleDateString()} · {status}
-                    </option>)}
-                </select>
-            </label>
-            <ReplayPlayer key={selectedId} featureId={selectedId} />
-        </> : <p className={muted}>No recorded runs for this project selection.</p>}
+function RunList({ overview, project }: { overview: HistoryOverview; project: string }) {
+    const runs = overview.replays.filter((run) => !project || run.projectId === project);
+    if (!runs.length) return <p className={`text-sm ${muted}`}>No recorded runs for this project selection.</p>;
+
+    return <div className="space-y-5">
+        {runs.map((run) => <RunReelCard key={run.id} run={run} />)}
     </div>;
 }
 
-interface ReplayFrame { event: ReplayEvent; snapshot: ReplaySnapshot }
+interface ReelPosition {
+    index: number;
+    elapsed: number;
+    completed: boolean;
+}
 
-function ReplayPlayer({ featureId }: { featureId: string }) {
+const startPosition: ReelPosition = { index: 0, elapsed: 0, completed: false };
+
+function RunReelCard({ run }: { run: FeatureHistoryEntry }) {
     const [replay, setReplay] = useState<RunReplay>();
+    const [summary, setSummary] = useState<FeatureRunSummary | null>();
     const [failed, setFailed] = useState(false);
-    const [index, setIndex] = useState(0);
+    const [position, setPosition] = useState(startPosition);
+    const [seekRevision, setSeekRevision] = useState(0);
     const [playing, setPlaying] = useState(false);
+    const [frozen, setFrozen] = useState(false);
     const [speed, setSpeed] = useState(1);
     const canvas = useRef<HTMLCanvasElement>(null);
+    const still = useRef<HTMLCanvasElement>(null);
     const host = useRef<HTMLDivElement>(null);
     const stageCanvas = useRef<StageCanvas>(null);
-    const latest = useRef<ReplaySnapshot>(null);
+    const latest = useRef<{ snapshot: ReplaySnapshot | undefined; playing: boolean; speed: number }>(null);
     const previous = useRef(-1);
+    const cursor = useRef(startPosition);
+    const spent = useRef(0);
 
     useEffect(() => {
         let alive = true;
-        void window.arbiter.runReplay(featureId).then(
+        void window.arbiter.runReplay(run.id).then(
             (data) => { if (alive) setReplay(data); },
             () => { if (alive) setFailed(true); },
         );
+        void window.arbiter.featureSummary(run.id).then(
+            (data) => { if (alive) setSummary(data); },
+            () => { if (alive) setSummary(null); },
+        );
         return () => { alive = false; };
-    }, [featureId]);
+    }, [run.id]);
 
-    const frames = useMemo(() => {
-        let snapshot: ReplaySnapshot | undefined;
-        const list: ReplayFrame[] = [];
-        for (const event of replay?.events ?? []) {
-            if (event.kind === "snapshot") snapshot = event.data;
-            if (snapshot) list.push({ event, snapshot });
-        }
-        return list;
-    }, [replay]);
+    const frames = useMemo(() => buildReelFrames(replay?.events ?? []), [replay]);
+    const segments = useMemo(() => stageSegments(frames), [frames]);
+    const total = reelTotalMs(frames);
+    const { index, elapsed, completed } = position;
     const frame = frames[index];
-    const ready = frames.length > 0;
-    latest.current = frame?.snapshot ?? null;
+    const showCanvas = frames.length > 0 && !completed;
+    latest.current = { snapshot: frame?.snapshot, playing, speed };
 
     useEffect(() => {
-        if (!ready || !canvas.current || !host.current) return;
-        const instance = new StageCanvas(canvas.current, host.current, () => ({
-            stage: latest.current?.stage ?? "idea", designModels: latest.current?.designModels ?? [],
-            editingStageKey: null, selectedNodeId: null, activeNodeIds: [], waitingNodeIds: [], verifyLabel: null,
-        }), () => {}, () => {});
+        if (!showCanvas || !canvas.current || !host.current) return;
+        const instance = new StageCanvas(canvas.current, host.current, () => {
+            const snapshot = latest.current?.snapshot;
+            const held = snapshot && /\b(awaiting|waiting|paused|clarification|permission)\b/i.test(snapshot.status);
+            const workflowIds = snapshot?.workflowSteps?.filter((step) => step.status === "active").map((step) => step.id) ?? [];
+            return {
+                stage: snapshot?.stage ?? "idea", designModels: snapshot?.designModels ?? [],
+                editingStageKey: null, selectedNodeId: null, activeNodeIds: [], verifyLabel: null,
+                waitingNodeIds: held ? [...snapshot.lit, ...workflowIds] : latest.current?.playing ? [] : workflowIds,
+            };
+        }, () => {}, () => {});
         stageCanvas.current = instance;
         return () => { instance.destroy(); stageCanvas.current = null; previous.current = -1; };
-    }, [ready]);
+    }, [showCanvas]);
 
     useEffect(() => {
         const instance = stageCanvas.current;
@@ -295,54 +242,125 @@ function ReplayPlayer({ featureId }: { featureId: string }) {
         }
         if (!adjacent || event.kind !== "flow") return;
         const movement = event.data;
-        if (movement.kind === "light") instance.sendLight(movement.pairs, null, Math.max(90, (movement.duration ?? 880) / speed));
+        if (movement.kind === "light") instance.sendLight(movement.pairs, null, Math.max(90, (movement.duration ?? 880) / (latest.current?.speed ?? 1)));
         if (movement.kind === "return") instance.returnToDesign(snapshot.designModels, () => {});
         if (movement.kind === "sendBack") instance.sendBack(movement.from, movement.to, movement.rewindTo);
-    }, [frame, index, speed]);
+    }, [frame, index, seekRevision, showCanvas]);
 
     useEffect(() => {
-        if (!playing || !frame) return;
-        const next = frames[index + 1];
-        if (!next) { setPlaying(false); return; }
-        const movement = frame.event.kind === "flow" ? frame.event.data : undefined;
-        const minimum = movement?.kind === "light" ? (movement.duration ?? 880) : 280;
-        const wait = Math.max(80, Math.min(1200, Math.max(minimum, next.event.at - frame.event.at) / speed));
-        const timer = setTimeout(() => setIndex((current) => current + 1), wait);
-        return () => clearTimeout(timer);
-    }, [playing, frame, frames, index, speed]);
+        const first = frames[0];
+        if (!playing || !first) return;
 
-    if (!replay) return <p className={muted} role={failed ? "alert" : "status"}>{failed ? "Couldn’t load this replay." : "Loading replay…"}</p>;
-    if (!frame) return <p className={muted}>No usable snapshots were recorded for this run.</p>;
+        let animation = 0;
+        let lastTick = performance.now();
+        const tick = (now: number) => {
+            const current = cursor.current;
+            const source = frames[current.index];
+            if (!source) return;
+            const next = frames[current.index + 1];
+            const movement = source.event.kind === "flow" ? source.event.data : undefined;
+            const minimum = movement?.kind === "light" ? movement.duration ?? 880 : 280;
+            const gap = next ? next.event.at - source.event.at : 0;
+            // Compress long gaps for viewing while retaining their recorded timeline offsets.
+            const hold = Math.min(1200, Math.max(minimum, gap));
+            const advance = Math.max(0, now - lastTick) * speed;
+            const fraction = Math.min(1, advance / Math.max(1, hold - spent.current));
+            const target = Math.max(current.elapsed, next ? next.event.at - first.event.at : total);
+            lastTick = now;
 
-    const showPlaying = () => {
-        if (playing) setPlaying(false);
-        else {
-            if (index === frames.length - 1) setIndex(0);
-            setPlaying(true);
-        }
+            const updated = fraction === 1
+                ? { index: next ? current.index + 1 : current.index, elapsed: target, completed: !next }
+                : { ...current, elapsed: current.elapsed + (target - current.elapsed) * fraction };
+            spent.current = fraction === 1 ? 0 : spent.current + advance;
+            cursor.current = updated;
+            setPosition(updated);
+            if (updated.completed) setPlaying(false);
+            else animation = requestAnimationFrame(tick);
+        };
+        animation = requestAnimationFrame(tick);
+        return () => cancelAnimationFrame(animation);
+    }, [frames, playing, speed, total]);
+
+    useLayoutEffect(() => {
+        if (!frozen || !canvas.current || !still.current) return;
+        still.current.width = canvas.current.width;
+        still.current.height = canvas.current.height;
+        still.current.getContext("2d")?.drawImage(canvas.current, 0, 0);
+    }, [frozen]);
+
+    const seek = (next: ReelPosition) => {
+        previous.current = -1;
+        spent.current = 0;
+        cursor.current = next;
+        setPosition(next);
+        setSeekRevision((current) => current + 1);
     };
-    return <div className="space-y-3">
-        <div ref={host} className="h-64 w-full overflow-hidden rounded-xl quiet-box">
-            <canvas ref={canvas} className="block h-full w-full pointer-events-none" aria-label="Recorded stage canvas" />
+    const toggle = () => {
+        if (!frame) return;
+        if (completed) seek(startPosition);
+        setFrozen(playing);
+        setPlaying(!playing);
+    };
+    const scrub = (segment: StageSegment) => {
+        setFrozen(false);
+        setPlaying(false);
+        seek({ index: scrubIndex(frames, segment), elapsed: (segment.startMs + segment.endMs) / 2, completed: false });
+    };
+
+    const { fills, active } = reelProgress(segments, elapsed);
+    const headline = summary?.summary.trim() || run.label;
+    const stage = summary?.stage ?? segments.at(-1)?.stage;
+    const status = !stage && (run.status === "failed" || run.status === "abandoned") ? "stopped" : run.status;
+    const metadata = runMeta(status, stage ?? "", run.startedAt, Date.now());
+    const control = completed ? "↻ Replay" : playing ? "❚❚ Pause" : "▶ Play";
+
+    return <article className="min-w-0 space-y-4 rounded-2xl quiet-box p-4 sm:p-5">
+        <div ref={host} className="relative grid h-56 w-full min-w-0 place-items-center overflow-hidden rounded-xl quiet-box sm:h-64">
+            {showCanvas && <canvas ref={canvas} className={`absolute inset-0 block h-full w-full pointer-events-none ${frozen ? "invisible" : ""}`} role="img" aria-label="Recorded stage canvas" />}
+            {frozen && <canvas ref={still} className="absolute inset-0 block h-full w-full pointer-events-none" role="img" aria-label="Paused recorded stage canvas" />}
+            {frame && <button type="button" onClick={toggle} aria-label={completed ? "Replay run" : playing ? "Pause replay" : "Play replay"} className="absolute inset-0 z-10 rounded-xl focus-visible:outline-2 focus-visible:-outline-offset-4" />}
+            {completed ? <div className="w-full max-w-lg space-y-2 px-5 text-center">
+                <p className={`font-mono text-xs ${muted}`}>You got</p>
+                <p className="line-clamp-3 wrap-anywhere text-sm font-medium">{summary?.summary.trim() || "No saved outcome summary."}</p>
+                <span className="inline-block rounded-full subtle-fill px-3 py-1 text-xs">{run.status === "merged" ? "Merged" : "Not merged"}</span>
+            </div> : frame ? (
+                !playing && position === startPosition
+                    ? <span className="pointer-events-none z-10 rounded-full selected-fill px-4 py-2 text-sm font-semibold">▶ Play</span>
+                    : <span className="pointer-events-none absolute bottom-3 left-3 rounded-full bg-[var(--card)] px-3 py-1 font-mono text-xs">{reelStageLabels[frame.snapshot.stage]}</span>
+            ) : <p className={`px-3 text-center text-sm ${muted}`} role={failed ? "alert" : "status"}>
+                {failed ? "Couldn’t load this replay." : replay ? "No usable snapshots were recorded for this run." : "Loading replay…"}
+            </p>}
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
-            <div className="flex gap-2">
-                <button type="button" onClick={showPlaying} disabled={frames.length < 2} className={quietButton}>{playing ? "Pause" : "Play"}</button>
-                <button type="button" onClick={() => setSpeed((current) => current === 1 ? 4 : 1)} aria-pressed={speed > 1} className={quietButton}>
-                    {speed > 1 ? "Fast-forward on · 4×" : "Fast-forward · 4×"}
-                </button>
+        <header className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+            <div className="min-w-0 flex-[1_1_14rem] space-y-1">
+                <p className={`truncate font-mono text-xs ${muted}`}>{metadata}</p>
+                <h3 className="truncate text-base font-semibold" title={headline}>{headline}</h3>
+                <p className={`truncate text-sm ${muted}`} title={summary?.request || run.label}>{run.label}</p>
             </div>
-            <span className={muted}>Round {frame.snapshot.iteration} · {stageLabels[frame.snapshot.stage]} · {index + 1}/{frames.length}</span>
+            <div className="sm:text-right">
+                <p className="font-mono text-sm font-semibold tabular-nums">{frame ? formatDuration(total) : "—"}</p>
+                <p className={`text-xs ${muted}`}>start to finish</p>
+            </div>
+        </header>
+        {segments.length > 0 && <div className="flex flex-wrap gap-2" aria-label="Replay stages">
+            {segments.map((segment, segmentIndex) => (
+                <button key={segment.startIndex} type="button" onClick={() => scrub(segment)}
+                    aria-current={active === segmentIndex ? "step" : undefined}
+                    className={`relative flex max-w-full flex-wrap items-baseline gap-x-2 overflow-hidden rounded-full px-3 pt-1.5 pb-2 text-xs quiet-box ${active === segmentIndex ? "selected-fill" : ""}`}>
+                    <span className="font-medium">{segment.label}</span>
+                    <span className="font-mono tabular-nums opacity-75">{formatDuration(segment.endMs - segment.startMs)}</span>
+                    <span aria-hidden="true" className="pointer-events-none absolute bottom-0 left-0 h-0.5 bg-current opacity-60"
+                        style={{ width: `${(completed ? 1 : fills[segmentIndex] ?? 0) * 100}%` }} />
+                </button>
+            ))}
+        </div>}
+        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
+            <div className="flex gap-2">
+                <button type="button" onClick={toggle} disabled={!frame} className={`${quietButton} selected-fill font-semibold`}>{control}</button>
+                <button type="button" onClick={() => setSpeed((current) => current === 1 ? 4 : 1)} aria-pressed={speed === 4} className={quietButton}>{speed}×</button>
+            </div>
+            {elapsed > 0 && <span className={`tabular-nums ${muted}`}>at {formatDuration(elapsed)}</span>}
         </div>
-        <label className="flex items-center gap-2 font-mono">
-            Timeline <input type="range" min={0} max={frames.length - 1} value={index} onChange={(event) => {
-                setPlaying(false);
-                previous.current = -1;
-                setIndex(event.currentTarget.valueAsNumber);
-            }} className="flex-1" />
-        </label>
-        <p className={muted}>{frame.snapshot.status}</p>
-        {frame.snapshot.runs.length > 0 && <p className={muted}>{frame.snapshot.runs.join(" · ")}</p>}
-        {replay.truncated && <p className={muted}>This recording is longer than the replay limit. Showing the first 4,000 events.</p>}
-    </div>;
+        {replay?.truncated && <p className={`text-xs ${muted}`}>Showing the first 4,000 recorded events.</p>}
+    </article>;
 }
