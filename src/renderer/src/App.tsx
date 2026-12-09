@@ -13,7 +13,7 @@ import { activeBackgroundJobs } from "./background-runs.ts";
 import { isWide, ModalBody } from "./modal.tsx";
 import { CaptureIdea } from "./saved-ideas.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
-import { BRAND_CLASS, CONTROLS_CLASS, HEADER_CLASS, STATUS_CLASS } from "./header-layout.ts";
+import { BRAND_CLASS, CLUSTER_CLASS, CONTROLS_CLASS, HEADER_CLASS, RULE_CLASS, STATUS_CLASS, STOP_CLASS, TOOL_CLASS } from "./header-layout.ts";
 
 import { STAGE_DESCRIPTIONS, ModelGroups } from "./stage-details.tsx";
 
@@ -255,56 +255,69 @@ export function App() {
                     <span className="font-semibold tracking-[0.14em] uppercase">Arbiter</span>
                 </div>
                 <div className={STATUS_CLASS}>
-                    <span className="text-[var(--muted-foreground)] opacity-35">/</span>
-                    <span className="font-mono text-[var(--muted-foreground)]">{view.status}</span>
+                    <strong className="font-medium text-[var(--foreground)]">{view.status}</strong>
+                    {view.iteration > 1 ? <span>· round {view.iteration}</span> : null}
                 </div>
 
                 <div className={CONTROLS_CLASS}>
                     {!onboarding ? (
-                        <details className="relative">
-                            <summary className="cursor-pointer hover:text-[var(--foreground)]">
-                                Providers{view.disabledProviders.length > 0 ? ` (${view.disabledProviders.length} off)` : ""}
-                            </summary>
-                            <fieldset className="modal-card absolute right-0 mt-2 w-48 rounded-lg px-3 pb-3">
-                                <legend className="px-1">Enabled this session</legend>
-                                {Object.entries(PROVIDER_LABELS).map(([key, label]) => {
-                                    const provider = key as Provider;
-                                    return (
-                                        <label key={provider} className="mt-2 flex cursor-pointer items-center gap-2">
-                                            <input
-                                                type="checkbox"
-                                                checked={!view.disabledProviders.includes(provider)}
-                                                onChange={(event) => act({ type: "setProviderEnabled", provider, enabled: event.currentTarget.checked })}
-                                            />
-                                            {label}
-                                        </label>
-                                    );
-                                })}
-                            </fieldset>
-                        </details>
+                        <div className={CLUSTER_CLASS}>
+                            <details className="relative">
+                                <summary className={`${TOOL_CLASS} list-none [&::-webkit-details-marker]:hidden`}>
+                                    Providers
+                                    <span className="inline-flex gap-[3px]" aria-hidden="true">
+                                        {(Object.keys(PROVIDER_LABELS) as Provider[]).map((provider) => (
+                                            <span key={provider} className={`size-[5px] rounded-full ${view.disabledProviders.includes(provider) ? "bg-[#888]/35" : "bg-emerald-400"}`} />
+                                        ))}
+                                    </span>
+                                    {view.disabledProviders.length > 0 ? <span className="sr-only">({view.disabledProviders.length} off)</span> : null}
+                                </summary>
+                                <fieldset className="modal-card absolute right-0 mt-2 w-52 rounded-xl px-3 pb-3">
+                                    <legend className="px-1 text-[10px] uppercase tracking-[0.08em]">Enabled this session</legend>
+                                    {Object.entries(PROVIDER_LABELS).map(([key, label]) => {
+                                        const provider = key as Provider;
+                                        return (
+                                            <label key={provider} className="mt-2 flex cursor-pointer items-center justify-between gap-2 text-xs text-[var(--foreground)]">
+                                                {label}
+                                                <input
+                                                    type="checkbox"
+                                                    checked={!view.disabledProviders.includes(provider)}
+                                                    onChange={(event) => act({ type: "setProviderEnabled", provider, enabled: event.currentTarget.checked })}
+                                                />
+                                            </label>
+                                        );
+                                    })}
+                                </fieldset>
+                            </details>
+                            {!interrupt ? <button type="button" onClick={() => setModelsOpen((open) => !open)} className={TOOL_CLASS}>Models</button> : null}
+                        </div>
                     ) : null}
-                    {!onboarding && !interrupt && (
+                    {!onboarding && !interrupt ? (
                         <>
-                            <button type="button" onClick={() => setModelsOpen((open) => !open)} className="hover:text-[var(--foreground)] transition">Background models</button>
-                            <button type="button" onClick={() => setCapturing(true)} className="hover:text-[var(--foreground)] transition">Save an idea</button>
-                            <button type="button" onClick={() => setHistoryOpen(true)} className="hover:text-[var(--foreground)] transition">Run history</button>
+                            <span className={RULE_CLASS} aria-hidden="true" />
+                            <div className={CLUSTER_CLASS}>
+                                <button type="button" onClick={() => setCapturing(true)} className={TOOL_CLASS}>Save idea</button>
+                                <button type="button" onClick={() => setHistoryOpen(true)} className={TOOL_CLASS}>History</button>
+                            </div>
                         </>
-                    )}
-                    {view.iteration > 1 ? <span className="text-[var(--foreground)]">round {view.iteration}</span> : null}
-                    {hasModal && !onboarding ? (
-                        <button type="button" onClick={togglePeek} className="hover:text-[var(--foreground)] transition">
-                            {peeking ? "show modal" : "peek canvas"}
-                        </button>
                     ) : null}
-                    {view.featureId && view.moving ? (
-                        <button type="button" onClick={() => act({ type: "stop" })} className="hover:text-[var(--foreground)] transition">
-                            ■ stop
-                        </button>
-                    ) : null}
-                    {view.featureId ? (
-                        <button type="button" onClick={() => act({ type: "reset" })} className="hover:text-[var(--foreground)] transition">
-                            Reset workflow
-                        </button>
+                    {(hasModal && !onboarding) || view.featureId ? (
+                        <>
+                            {!onboarding ? <span className={RULE_CLASS} aria-hidden="true" /> : null}
+                            <div className={CLUSTER_CLASS}>
+                                {hasModal && !onboarding ? (
+                                    <button type="button" onClick={togglePeek} className={TOOL_CLASS}>
+                                        {peeking ? "Show modal" : "Peek canvas"}
+                                    </button>
+                                ) : null}
+                                {view.featureId && view.moving ? (
+                                    <button type="button" onClick={() => act({ type: "stop" })} className={STOP_CLASS}>■ Stop</button>
+                                ) : null}
+                                {view.featureId ? (
+                                    <button type="button" onClick={() => act({ type: "reset" })} className={TOOL_CLASS}>Reset</button>
+                                ) : null}
+                            </div>
+                        </>
                     ) : null}
                 </div>
             </header>
