@@ -4,7 +4,7 @@ import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { and, asc, count, desc, eq, inArray, isNull, like } from "drizzle-orm";
 import { AUTO_META_MODEL, DEFAULT_META_MODELS, LOOP_BACK_LABELS, LOOP_BACK_TARGETS, META_ROLES, type LoopBackTarget, type MetaModelConfigs, type MetaRoleKey } from "#shared/contract.ts";
-import type { AccountStatus, Action, FlowEvent, ModalView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState, WorkflowStepView } from "#shared/contract.ts";
+import type { AccountStatus, Action, FlowEvent, ModalView, PreviewView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState, WorkflowStepView } from "#shared/contract.ts";
 import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, PROVIDER_LABELS, resolveModelKey, type Provider, type StageConfigs, type WorkerTrack } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
 import { SPLIT_NODE, workflowNodeId } from "../agents/nodes.ts";
@@ -16,6 +16,10 @@ import type { Db } from "../db/client.ts";
 import * as t from "../db/schema.ts";
 import { createSavedIdeasStore, type SavedIdeaRecord, type SavedIdeasStore } from "../saved-ideas/index.ts";
 import * as gitOps from "../workspace/git.ts";
+import { readFile } from "node:fs/promises";
+import { detectPreview, fillPreview, type PreviewConfig, savedPreview } from "../preview/detect.ts";
+import { freePort, type PreviewRunner } from "../preview/runner.ts";
+import { seedArbiterData } from "../preview/seed.ts";
 import { matches, schedulable } from "../workspace/reservations.ts";
 import { detectAccounts as defaultDetect, scanRepo as defaultScan } from "../onboarding/index.ts";
 import { CALIBRATION_QUESTIONS, initialOnboarding, type OnboardingEvent, type OnboardingState, reduceOnboarding, restoreOnboarding, serializeDraft } from "../onboarding/onboarding.ts";
@@ -182,6 +186,8 @@ interface Checkpoint {
      * from before this run every task at once and leave it unset.
      */
     sequential?: boolean;
+    /** Verify's latest notes on visible differences from the picked prototype, by task id or "feature". */
+    designNotes?: Record<string, string[]>;
     /** Parts that passed Verify before a mid-sequence send-back; the next split plans on top of them. */
     keptParts?: TaskState[];
     testCommand?: string;
@@ -226,6 +232,8 @@ export interface OrchestratorDeps {
     log: (msg: string) => void;
     /** Time source for quota wake-ups; tests inject one. */
     clock?: Clock;
+    /** Runs the feature branch at Review so you can see the real result. Off when absent. */
+    preview?: PreviewRunner;
 }
 
 export const nodeId = {
@@ -239,6 +247,11 @@ export class Orchestrator {
     private stageConfigs: StageConfigs = structuredClone(DEFAULT_STAGE_CONFIGS);
     private workerModels: Partial<Record<WorkerTrack, string[]>> = {};
     private metaModels: MetaModelConfigs = { ...DEFAULT_META_MODELS };
+    /** The feature whose branch the preview shows, and the command it uses. */
+    private previewFeature: string | null = null;
+    private previewSettings: { config: PreviewConfig; detected: boolean } | null = null;
+    private previewError: string | undefined;
+    private previewUnconfigured = false;
     private readonly disabledProviders = new Set<Provider>();
     private status = "awaiting intent";
     private moving = false;
@@ -354,7 +367,7 @@ export class Orchestrator {
             status: this.status,
             iteration: f?.iteration ?? 1,
             moving: this.moving,
-            modal: this.modal,
+            modal: this.modal?.kind === "review" ? { ...this.modal, ...this.previewView() } : this.modal,
             stageConfigs,
             workerModels: {
                 build: this.workerModels.build ?? [DEFAULT_TRACKS.build, ...fallbacksFor(DEFAULT_TRACKS.build)],
@@ -463,6 +476,16 @@ export class Orchestrator {
                 return;
             case "setStageModels":
                 return this.setStageModels(action.stage, action.models);
+            case "preview.configure":
+                return this.configurePreview(action.command, action.url);
+            case "preview.restart":
+                if (this.feature?.stage === "review" && !this.feature.passed) {
+                    await this.stopPreview();
+                    await this.startPreview(this.feature);
+                }
+                return;
+            case "preview.stop":
+                return this.stopPreview();
             case "setMetaModels":
                 return this.setMetaModels(action.configs);
             case "permission":
@@ -785,6 +808,7 @@ export class Orchestrator {
             return this.showIdea();
         }
         this.lastPrompt = prompt;
+        await this.stopPreview();
         const current = await gitOps.currentBranch(project.path);
         const clean = await gitOps.isClean(project.path);
         if (current !== project.baseBranch || !clean) {
@@ -1111,6 +1135,7 @@ export class Orchestrator {
                 idea: f.idea, spec: f.spec ?? "", repo: planningDir, targets,
                 ...(f.buildFeedback ? { feedback: f.buildFeedback } : {}),
                 ...(kept.length ? { done: kept.map(({ title, description, files, testFiles }) => ({ title, description, files, testFiles })) } : {}),
+                ...this.designRef(f),
             });
             const splitCall = { ...splitPrompt, system: withTasteGuidance(splitPrompt.system, this.tasteNotes(f)) };
             try {
@@ -1444,7 +1469,7 @@ export class Orchestrator {
     }
 
     private async runBuild(f: Checkpoint, task: TaskState, dir: string, feedback?: string, signal: AbortSignal = this.abort.signal): Promise<void> {
-        const { system, prompt } = P.buildPrompt({ spec: f.spec ?? "", task, ...this.planFor(f, task), ...(feedback ? { feedback } : {}) });
+        const { system, prompt } = P.buildPrompt({ spec: f.spec ?? "", task, ...this.planFor(f, task), ...this.designRef(f), ...(feedback ? { feedback } : {}) });
         const [preferred, ...fallbacks] = this.workerRoutes(f, "build", task.buildModel, Boolean(task.buildSession));
         const result = await this.routed(preferred, fallbacks, (key) => {
             if (key !== task.buildModel) {
@@ -1483,6 +1508,27 @@ export class Orchestrator {
         task.testSession = result.sessionId;
         await gitOps.commitAll(dir, `${task.title} (tests${feedback ? ", fix" : ""})`);
         this.checkpoint();
+    }
+
+    /** The prototype you picked, as the visual reference for Split, Build and Verify (Test stays clean-room). */
+    private designRef(f: Checkpoint): { design?: P.DesignRef } {
+        const proto = f.prototypes.find((p) => p.id === f.pickedProtoId);
+        return proto?.html ? { design: { name: proto.name, html: proto.html } } : {};
+    }
+
+    /** Keeps the verifier's latest design-match notes per task (or the whole feature) for Review. */
+    private noteDesign(f: Checkpoint, scope: string, notes: readonly string[] | undefined): void {
+        const kept = { ...f.designNotes };
+        if (notes?.length) kept[scope] = notes.map((note) => note.trim()).filter(Boolean).slice(0, 12);
+        else delete kept[scope];
+        f.designNotes = kept;
+    }
+
+    /** Verify's notes on how the build differs from the prototype, shown on the Review card. */
+    private designAdvisory(f: Checkpoint): AdvisoryResult[] {
+        const notes = [...new Set(Object.values(f.designNotes ?? {}).flat())];
+        if (!notes.length) return [];
+        return [{ stepId: "design-match", title: "Differences from the design", summary: notes.map((note) => `• ${note}`).join("\n").slice(0, 3000) }];
     }
 
     /** Every part of a sequential plan, so each worker sees the whole plan for its role. */
@@ -1544,7 +1590,7 @@ export class Orchestrator {
             ? `Task "${task.title}": ${task.description}\n\nThis is the last of ${f.tasks.length} parts, stacked on the verified earlier parts. Run the full test suite: every part must still pass.`
             : `Task "${task.title}": ${task.description}`;
         const changedFiles = lastOfMany ? f.tasks.flatMap((x) => [...x.files, ...x.testFiles]) : [...task.files, ...task.testFiles];
-        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope, targets, changedFiles });
+        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope, targets, changedFiles, ...this.designRef(f) });
         this.requireEnabled(verifier);
         this.spendVerify(f);
         const result = await this.runWithClarifications(f, { featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal });
@@ -1552,6 +1598,7 @@ export class Orchestrator {
         await gitOps.git(dir, ["reset", "-q", "--hard"]);
         await gitOps.git(dir, ["clean", "-q", "-fd"]);
         this.artifact(f, "verdict", { task: task.id, ...result.data });
+        this.noteDesign(f, task.id, result.data.designNotes);
         return result.data;
     }
 
@@ -1626,7 +1673,7 @@ export class Orchestrator {
         if (needsVerification) {
             this.working("verifying the merged feature · full suite");
             const targets = upstreamTargets(f, "verify");
-            const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets, ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}) });
+            const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets, ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}), ...this.designRef(f) });
             this.requireEnabled(verifier);
             this.spendVerify(f);
             const result = await this.runWithClarifications(f, { featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
@@ -1634,6 +1681,7 @@ export class Orchestrator {
             const roundNum = (f.featureRounds?.length ?? 0) + 1;
             f.featureRounds = [...(f.featureRounds ?? []), this.round("feature", "Whole feature", roundNum, result.data)];
             this.artifact(f, "verdict", { task: "feature", ...result.data });
+            this.noteDesign(f, "feature", result.data.designNotes);
             if (result.data.verdict === "fail") {
                 for (const finding of result.data.findings) {
                     this.d.db.insert(t.verifyFindings).values({ id: randomUUID(), featureId: f.id, taskId: "feature", loop: roundNum, fault: finding.fault, note: finding.note }).run();
@@ -2064,6 +2112,8 @@ export class Orchestrator {
 
     private showReview(): void {
         const f = this.need();
+        // The real result runs beside the concept from the moment Review opens.
+        if (!f.passed && this.previewFeature !== f.id) void this.startPreview(f);
         const proto = this.picked(f);
         this.modal = {
             kind: "review",
@@ -2076,7 +2126,7 @@ export class Orchestrator {
             summary: [f.summary, f.diffStat].filter(Boolean).join("\n\n"),
             branch: f.featureBranch ?? "",
             suggestions: this.reflectionSuggestions(f),
-            advisories: [...(f.tasteReview ? [f.tasteReview] : []), ...(f.workflowAdvisories ?? [])],
+            advisories: [...(f.tasteReview ? [f.tasteReview] : []), ...this.designAdvisory(f), ...(f.workflowAdvisories ?? [])],
             chips: f.reviewChoices?.chips ?? V16_CHIPS,
             passed: Boolean(f.passed),
             merged: f.merged ?? "",
@@ -2110,6 +2160,7 @@ export class Orchestrator {
         const f = this.need();
         if (this.moving || f.stage !== "review" || f.passed || !f.featureBranch) return;
         this.moving = true;
+        await this.stopPreview();
         const current = await gitOps.currentBranch(f.repo);
         if (current !== f.baseBranch || !(await gitOps.isClean(f.repo))) {
             this.fail(`To merge, ${f.repo} needs ${f.baseBranch} checked out with no uncommitted changes (it has ${current}${(await gitOps.isClean(f.repo)) ? "" : " with changes"}). The feature is ready on branch ${f.featureBranch}.`);
@@ -2213,6 +2264,7 @@ export class Orchestrator {
         const allowed = f?.returnRequest?.targets ?? (f ? LOOP_BACK_TARGETS[f.stage] : []);
         if (!f || this.moving || f.passed || !allowed.includes(target)) return;
         if (f.stage === "verify" && !f.verificationFailure) return;
+        await this.stopPreview();
 
         const source = f.stage;
         const verifierNode = nodeId.verify(f.verifier ?? this.verifierModel());
@@ -2272,6 +2324,7 @@ export class Orchestrator {
         delete f.fixingNodes;
         if (target !== "verify") {
             f.tasks = [];
+            delete f.designNotes;
             delete f.summary;
             delete f.testCommand;
             delete f.featureRounds;
@@ -2357,6 +2410,7 @@ export class Orchestrator {
     private async reset(): Promise<void> {
         const f = this.feature;
         this.abort.abort();
+        await this.stopPreview();
         if (f) {
             this.d.broker.cancelFeature(f.id);
             this.d.db.update(t.features).set({ status: f.passed ? "merged" : "abandoned", updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
@@ -2368,6 +2422,109 @@ export class Orchestrator {
         this.d.emitFlow({ kind: "reset" });
         if (f?.passed) this.lastPrompt = "";
         this.showIdea(undefined, f?.passed ? f : undefined);
+    }
+
+    // ── preview at Review ────────────────────────────────────────────────────
+
+    /** Your saved preview command for the project, or a guess from its package.json. */
+    private async resolvePreview(f: Checkpoint): Promise<{ config: PreviewConfig; detected: boolean; pkg: unknown } | null> {
+        const pkg = await readFile(path.join(f.repo, "package.json"), "utf8").then(JSON.parse).catch(() => undefined);
+        const project = this.d.db.select().from(t.projects).where(eq(t.projects.id, f.projectId)).get();
+        const saved = savedPreview(project?.overrides);
+        if (saved) return { config: saved, detected: false, pkg };
+        const guess = detectPreview(pkg);
+        return guess ? { config: guess, detected: true, pkg } : null;
+    }
+
+    /**
+     * Runs the feature branch from its own worktree. A web app shows inside Review;
+     * a desktop app opens its own window with a throwaway data folder (for Arbiter
+     * itself, a copy of your data with every run closed).
+     */
+    private async startPreview(f: Checkpoint): Promise<void> {
+        const runner = this.d.preview;
+        if (!runner || !f.featureBranch) return;
+        this.previewFeature = f.id;
+        this.previewSettings = null;
+        this.previewError = undefined;
+        this.previewUnconfigured = false;
+        try {
+            const resolved = await this.resolvePreview(f);
+            if (this.previewFeature !== f.id) return;
+            if (!resolved) {
+                this.previewUnconfigured = true;
+                return this.push();
+            }
+            this.previewSettings = { config: resolved.config, detected: resolved.detected };
+            this.push();
+            const name = `${f.id}-preview`;
+            const dir = await gitOps.addPlanningWorktree(f.repo, name, f.featureBranch);
+            await gitOps.shareDependencies(f.repo, dir);
+            const dataDir = await this.scratch(f, "preview-data");
+            const isArbiter = (resolved.pkg as { name?: string } | undefined)?.name === "arbiter";
+            if (isArbiter && resolved.config.command.includes("{dataDir}")) {
+                await seedArbiterData(this.d.db.$client, path.join(dataDir, "arbiter.db"));
+            }
+            if (this.previewFeature !== f.id) return;
+            const port = await freePort();
+            const vars = { port, dataDir };
+            runner.start({
+                cwd: dir,
+                command: fillPreview(resolved.config.command, vars),
+                ...(resolved.config.url ? { url: fillPreview(resolved.config.url, vars, false) } : {}),
+                env: { PORT: String(port), PREVIEW_PORT: String(port), PREVIEW_DATA_DIR: dataDir },
+            });
+        } catch (error) {
+            this.previewError = error instanceof Error ? error.message : String(error);
+            this.d.log(`[orchestrator] Preview unavailable: ${this.previewError}`);
+            this.push();
+        }
+    }
+
+    private async stopPreview(): Promise<void> {
+        const id = this.previewFeature;
+        if (!id) return;
+        this.previewFeature = null;
+        this.previewSettings = null;
+        this.previewError = undefined;
+        await this.d.preview?.stop().catch(() => undefined);
+        const f = this.feature;
+        if (f?.id === id) await gitOps.removeWorktree(f.repo, path.join(gitOps.worktreeRoot(f.repo), `${id}-preview`)).catch(() => undefined);
+    }
+
+    private async configurePreview(command: string, url?: string): Promise<void> {
+        const f = this.feature;
+        const trimmed = command.trim();
+        if (!f || !trimmed) return;
+        const project = this.d.db.select().from(t.projects).where(eq(t.projects.id, f.projectId)).get();
+        if (!project) return;
+        const preview = { command: trimmed, ...(url?.trim() ? { url: url.trim() } : {}) };
+        this.d.db.update(t.projects).set({ overrides: { ...(project.overrides ?? {}), preview } }).where(eq(t.projects.id, project.id)).run();
+        if (f.stage === "review" && !f.passed) {
+            await this.stopPreview();
+            await this.startPreview(f);
+        }
+    }
+
+    private previewView(): { preview?: PreviewView } {
+        const f = this.feature;
+        if (!this.d.preview || !f || this.previewFeature !== f.id) return {};
+        const settings = this.previewSettings;
+        if (!settings) {
+            const status = this.previewError ? "failed" : this.previewUnconfigured ? "unconfigured" : "starting";
+            return { preview: { status, command: "", detected: false, ...(this.previewError ? { error: this.previewError } : {}) } };
+        }
+        const state = this.d.preview.state();
+        const status = this.previewError ? "failed" : state?.status ?? "starting";
+        return {
+            preview: {
+                status, command: settings.config.command, detected: settings.detected,
+                ...(settings.config.url ? { url: settings.config.url } : {}),
+                ...(state?.url && status === "running" ? { liveUrl: state.url } : {}),
+                ...(state?.log ? { log: state.log } : {}),
+                ...(this.previewError ?? state?.error ? { error: this.previewError ?? state?.error } : {}),
+            },
+        };
     }
 
     private setMetaModels(configs: Partial<MetaModelConfigs>): void {

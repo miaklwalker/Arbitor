@@ -18,6 +18,10 @@ import { createTasteStore } from "./taste/store.ts";
 import { workflowAdvisorySteps } from "./orchestrator/workflow-execution.ts";
 import { loadFeatureSummary, loadHistoryOverview, loadRunReplay } from "./history.ts";
 import { TopologyRecorder } from "./topology.ts";
+import { createPreviewRunner } from "./preview/runner.ts";
+
+// A preview of a feature branch runs with its own data folder, never your real one.
+if (process.env.ARBITER_USER_DATA_DIR) app.setPath("userData", process.env.ARBITER_USER_DATA_DIR);
 
 const isDev = !app.isPackaged;
 let window: BrowserWindow | null = null;
@@ -172,7 +176,9 @@ app.whenReady().then(async () => {
             .run();
     }, (request) => hasApprovedCommand(db, request));
     const runtime = new AgentRuntime(hub, broker);
+    const preview = createPreviewRunner(push);
     app.on("before-quit", () => {
+        void preview.stop();
         orchestrator?.dispose();
         hub.clear();
     });
@@ -202,6 +208,7 @@ app.whenReady().then(async () => {
             return result.canceled ? null : (result.filePaths[0] ?? null);
         },
         scratchRoot: path.join(app.getPath("userData"), "scratch"),
+        preview,
         log: (m) => console.log(m),
     });
 

@@ -46,6 +46,19 @@ export const META_ROLE_LABELS: Record<MetaRoleKey, string> = {
     advisory: "Advisory steps",
 };
 
+/** The feature branch running so you can see the real result at Review. */
+export interface PreviewView {
+    status: "starting" | "running" | "failed" | "stopped" | "unconfigured";
+    /** The saved or detected command (placeholders unfilled), and whether it was a guess. */
+    command: string;
+    url?: string;
+    detected: boolean;
+    /** Filled-in URL to show inside Review; absent for apps that open their own window. */
+    liveUrl?: string;
+    log?: string;
+    error?: string;
+}
+
 /** One Design Arena option: a real, rendered HTML mockup from one model. */
 export interface Prototype {
     id: string;
@@ -211,6 +224,8 @@ export type ModalView =
           passed: boolean;
           merged: string;
           reflection: "saved" | "none" | null;
+          /** The feature branch running live, to compare with the concept. */
+          preview?: PreviewView;
       }
     /**
      * Findings that need you to pick where work goes: a failed verification, or
@@ -300,6 +315,10 @@ export type FlowEvent =
 /** Everything the renderer can ask the orchestrator to do. */
 export type Action =
     | { type: "start"; prompt: string }
+    /** Save the project's preview command (and URL for web apps), then restart the preview. */
+    | { type: "preview.configure"; command: string; url?: string }
+    | { type: "preview.restart" }
+    | { type: "preview.stop" }
     /** Choose the model for one or more background jobs (saved across restarts). */
     | { type: "setMetaModels"; configs: Partial<MetaModelConfigs> }
     | { type: "savedIdeas.save"; prompt: string }

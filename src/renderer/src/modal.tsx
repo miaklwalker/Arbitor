@@ -1,3 +1,4 @@
+import { ResultView } from "./review-preview.tsx";
 import { useEffect, useRef, useState } from "react";
 import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type SpecGapPrompt, type WorkflowStepView } from "#shared/contract.ts";
 import { splitPatch } from "./diff-view.ts";
@@ -273,7 +274,7 @@ function ReviewCard({ modal, act }: { modal: Extract<ModalView, { kind: "review"
                 </span>
                 <span>v{modal.iteration}</span>
             </div>
-            <ReviewBody modal={modal} />
+            <ReviewBody modal={modal} act={act} />
             {modal.evolution && <EvolutionProposal proposal={modal.evolution} act={act} />}
             <ReviewControls modal={modal} act={act} />
         </div>
@@ -284,9 +285,9 @@ function ReviewCard({ modal, act }: { modal: Extract<ModalView, { kind: "review"
  * What Pass would merge: the real changes on the feature branch first, with the
  * Stage-2 sketch one click away as the concept it was built from.
  */
-function ReviewBody({ modal }: { modal: Extract<ModalView, { kind: "review" }> }) {
+function ReviewBody({ modal, act }: { modal: Extract<ModalView, { kind: "review" }>; act: Act }) {
     const files = modal.diff?.files ?? [];
-    const [view, setView] = useState<"changes" | "concept">(files.length ? "changes" : "concept");
+    const [view, setView] = useState<"result" | "changes" | "concept">(modal.preview ? "result" : files.length ? "changes" : "concept");
     const [openFile, setOpenFile] = useState<string | null>(null);
     const sections = splitPatch(modal.diff?.patch ?? "");
     const added = files.reduce((n, f) => n + f.additions, 0);
@@ -295,7 +296,7 @@ function ReviewBody({ modal }: { modal: Extract<ModalView, { kind: "review" }> }
         <div className="rounded-xl p-5 quiet-box space-y-3">
             <div className="flex items-center justify-between text-xs font-mono">
                 <div className="flex gap-1.5">
-                    {(["changes", "concept"] as const).map((v) => (
+                    {((modal.preview ? ["result", "changes", "concept"] : ["changes", "concept"]) as ("result" | "changes" | "concept")[]).map((v) => (
                         <button key={v} type="button" onClick={() => setView(v)} className={`px-3 py-0.5 rounded-full quiet-box ${view === v ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}>
                             {v}
                         </button>
@@ -305,7 +306,9 @@ function ReviewBody({ modal }: { modal: Extract<ModalView, { kind: "review" }> }
                     {files.length} file{files.length === 1 ? "" : "s"} · +{added} −{removed}
                 </span>
             </div>
-            {view === "concept" ? (
+            {view === "result" ? (
+                <ResultView preview={modal.preview} protoHtml={modal.protoHtml} protoName={modal.protoName} act={act} />
+            ) : view === "concept" ? (
                 <Mockup html={modal.protoHtml} title={modal.protoName} className="h-[clamp(18rem,42vh,32rem)] group-data-[expanded=true]:h-[62dvh]" />
             ) : files.length === 0 ? (
                 <p className="text-xs font-mono text-[var(--muted-foreground)]">No recorded changes. Check branch {modal.branch} before passing.</p>
