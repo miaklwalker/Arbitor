@@ -4,7 +4,7 @@
  * What changed is only where its inputs come from: the graph is built from the
  * orchestrator's stage configs and tasks, and lights are sent when real work moves.
  */
-import type { StageKey, TrackNode } from "#shared/contract.ts";
+import type { StageKey, TrackNode, WorkflowStepView } from "#shared/contract.ts";
 import type { StageConfigs } from "#shared/models.ts";
 import { nodePhase, rippleTelemetry } from "./active-nodes.ts";
 
@@ -33,7 +33,7 @@ function columnY(count: number, i: number): number {
 
 interface Mote { u: number; offset: number; phase: number; speed: number; r: number }
 interface WispMeta { phaseA: number; phaseB: number; motes: Mote[] }
-interface GraphNode { id: string; stage: StageKey; x: number; y: number; model: string; lit: boolean; current: boolean; pinned: boolean; revealAlpha: number }
+interface GraphNode { id: string; stage: StageKey; x: number; y: number; model: string; lit: boolean; current: boolean; pinned: boolean; revealAlpha: number; workflowStep?: WorkflowStepView }
 interface Edge { from: string; to: string; progress: number; meta: WispMeta }
 interface Light { edge: Edge; startTime: number; duration: number; pos: { x: number; y: number } | null; wake: Array<{ x: number; y: number; vx: number; vy: number; r: number; a: number }>; onDone: (() => void) | null }
 type Palette = { fg: number[]; muted: number[]; isDark: boolean; silk: number[]; orb: number[]; core: number[] };
@@ -147,7 +147,7 @@ export class StageCanvas {
     // ── graph ────────────────────────────────────────────────────────────────
 
     /** v16 `buildGraph`, with the Build & Test column built from the real tasks. */
-    buildGraph(configs: StageConfigs, parallel: TrackNode[], lit: string[]): void {
+    buildGraph(configs: StageConfigs, parallel: TrackNode[], lit: string[], workflowSteps: readonly WorkflowStepView[] = []): void {
         const keep = new Map(this.nodes.map((n) => [n.id, n]));
         const inFlightEdges = new Set(this.activeLights.map((l) => `${l.edge.from}>${l.edge.to}`));
         const inFlightTargets = new Set([
@@ -173,9 +173,26 @@ export class StageCanvas {
         configs.verify.forEach((m, i) => node(`v_${m.toLowerCase()}`, "verify", 0.79, columnY(configs.verify.length, i), `${m} · verify`, configs.verify.length === 1));
         node("review", "review", 0.94, 0.5, "", false);
 
+        for (const { key, x } of STAGES) {
+            const attached = workflowSteps.filter((step) => step.stage === key);
+            if (!attached.length) continue;
+            for (const core of nodes) {
+                if (core.stage === key) core.y = 0.15 + core.y * 0.61;
+            }
+            attached.forEach((step, index) => {
+                const y = attached.length === 1 ? 0.79 : 0.72 + 0.17 * index / (attached.length - 1);
+                const nodeX = Math.min(x + (step.placement === "before" ? -0.025 : 0.025), 0.92);
+                const stepLit = step.status !== "planned";
+                nodes.push({
+                    id: step.id, stage: key, x: nodeX, y, model: step.label, lit: stepLit,
+                    current: false, pinned: true, revealAlpha: 1, workflowStep: step,
+                });
+            });
+        }
+
         const oldEdges = new Map(this.edges.map((e) => [`${e.from}>${e.to}`, e]));
         const edges: Edge[] = [];
-        const inStage = (k: StageKey) => nodes.filter((n) => n.stage === k);
+        const inStage = (k: StageKey) => nodes.filter((n) => n.stage === k && !n.workflowStep);
         let idxCounter = 0;
         for (let i = 0; i < STAGES.length - 1; i++) {
             const a = STAGES[i];
@@ -610,13 +627,30 @@ export class StageCanvas {
         // 5. Draw Active Travelling Light Head
         this.activeLights.forEach((L) => { if (L.pos) this.drawTravellingWispHead(L.pos, L.wake, pal); });
 
+        for (const node of this.nodes) {
+            if (!node.workflowStep) continue;
+            const anchors = this.nodes.filter((candidate) => candidate.stage === node.stage && !candidate.workflowStep);
+            const anchor = anchors.find((candidate) => candidate.lit) ?? anchors.at(-1);
+            if (!anchor) continue;
+            const a = this.ptOf(anchor);
+            const b = this.ptOf(node);
+            ctx.save();
+            ctx.strokeStyle = rgb(pal.fg, node.lit ? 0.32 : 0.18);
+            ctx.setLineDash([2, 4]);
+            ctx.beginPath();
+            ctx.moveTo(a.x, a.y + 9);
+            ctx.lineTo(b.x, b.y - 6);
+            ctx.stroke();
+            ctx.restore();
+        }
+
         // 6. Translucent Frosted Nodes + Centered Monospace Model Labels Underneath
         this.nodes.forEach((n) => {
             const p = this.ptOf(n);
             const r = n.lit ? 9.0 : n.pinned ? 6.0 : 4.8;
             if (n.lit && n.revealAlpha < 1) n.revealAlpha = Math.min(1, n.revealAlpha + 0.06);
-            const active = n.lit && activeNodeIds.includes(n.id);
-            const waiting = n.lit && !active && waitingNodeIds?.includes(n.id);
+            const waiting = n.lit && waitingNodeIds?.includes(n.id);
+            const active = n.lit && !waiting && (activeNodeIds.includes(n.id) || n.workflowStep?.status === "active");
             const telemetry = active
                 ? rippleTelemetry(this.frameTick * 0.016, r, nodePhase(n.id), 1, this.prefersReducedMotion)
                 : null;
@@ -667,13 +701,19 @@ export class StageCanvas {
                 ctx.lineWidth = 1;
                 ctx.stroke();
             }
-            if (n.lit && n.stage === "verify" && verifyLabel) {
+            if (n.lit && n.stage === "verify" && verifyLabel && !n.workflowStep) {
                 ctx.font = "400 11px ui-monospace, SFMono-Regular, Menlo, monospace";
                 ctx.textAlign = "center";
                 ctx.fillStyle = rgb(pal.fg, 0.48 * n.revealAlpha);
                 ctx.fillText(verifyLabel, p.x, p.y + r + 37);
             }
-            if (n.lit && n.model) {
+            if (n.workflowStep) {
+                ctx.font = "400 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+                ctx.textAlign = "center";
+                ctx.fillStyle = rgb(pal.fg, n.lit ? 0.85 : 0.66);
+                const label = n.workflowStep.oneTime ? `${n.workflowStep.label} · once` : n.workflowStep.label;
+                ctx.fillText(label, p.x, p.y + r + 15, this.cw * 0.16);
+            } else if (n.lit && n.model) {
                 let text = n.model;
                 if (n.stage === "design" && stage === "design") text = "3 options";
                 ctx.font = "400 13px ui-monospace, SFMono-Regular, Menlo, monospace";
@@ -707,7 +747,7 @@ export class StageCanvas {
         if (!hit) {
             let best = 18 * 18;
             for (const n of this.nodes) {
-                if (!n.lit || !n.model || n.stage === "idea" || n.stage === "review") continue;
+                if (!n.lit || !n.model || (!n.workflowStep && (n.stage === "idea" || n.stage === "review"))) continue;
                 const p = this.ptOf(n);
                 const d = (p.x - mx) ** 2 + (p.y - my) ** 2;
                 if (d < best) {

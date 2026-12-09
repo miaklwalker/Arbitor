@@ -19,9 +19,15 @@ export function nodeForRole(role: string, modelKey: string): string {
             return `p_test_${arg}`;
         case "verify":
             return `v_${model}`;
+        case "workflow-advisory":
+            return arg ? workflowNodeId(role.slice(kind.length + 1)) : kind;
         default:
             return kind ?? role;
     }
+}
+
+export function workflowNodeId(stepId: string): string {
+    return `workflow:${stepId}`;
 }
 
 export const SPLIT_NODE = "p_split";

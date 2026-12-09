@@ -4,10 +4,10 @@ import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { and, asc, count, desc, eq, inArray, isNull, like } from "drizzle-orm";
 import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type LoopBackTarget } from "#shared/contract.ts";
-import type { AccountStatus, Action, FlowEvent, ModalView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState } from "#shared/contract.ts";
+import type { AccountStatus, Action, FlowEvent, ModalView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState, WorkflowStepView } from "#shared/contract.ts";
 import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, PROVIDER_LABELS, resolveModelKey, type Provider, type StageConfigs, type WorkerTrack } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
-import { SPLIT_NODE } from "../agents/nodes.ts";
+import { SPLIT_NODE, workflowNodeId } from "../agents/nodes.ts";
 import type { RunHub } from "../agents/run-hub.ts";
 import { type AgentCall, type AgentResult, type AgentRuntime, QuotaError } from "../agents/runtime.ts";
 import { ClarificationQueue } from "./clarification-queue.ts";
@@ -22,8 +22,8 @@ import { CALIBRATION_QUESTIONS, initialOnboarding, type OnboardingEvent, type On
 import type { LearningStage, ModelRouter } from "./learning.ts";
 import { withTasteGuidance, type ReviewTasteInput, type TasteStore } from "./taste.ts";
 import { distillTastePrompt, distillTasteSchema, reviewChipsPrompt, reviewChipsSchema, tasteReviewPrompt, tasteReviewSchema } from "../taste/prompts.ts";
-import { pinWorkflow, type AdvisoryResult, type AdvisoryStep, type WorkflowRouting } from "./workflow-execution.ts";
-import { describeProposal, lastPendingReview, readWorkflow, resolveEvolution, suggestionContext, supportsProposal, taxonomy } from "./evolution.ts";
+import { pinWorkflow, previewWorkflow, type AdvisoryResult, type AdvisoryStep, type WorkflowRouting } from "./workflow-execution.ts";
+import { describeProposal, lastPendingReview, persistentWorkflowId, readWorkflow, resolveEvolution, suggestionContext, supportsProposal, taxonomy } from "./evolution.ts";
 import { hasMinimumSuggestionEvidence, resolveSuggestionCandidate, suggestionProposalPrompt, suggestionProposalSchema, type SuggestionCandidate } from "../suggestions/index.ts";
 import { WORK_TYPES } from "../routing/work-types.ts";
 import { createChallengerPromptCandidate, gardenerPrompt, gardenerProposalSchema, type ComparableRunOutcome, type GardenerEvidenceRecord, type PromptCandidate } from "../prompt-gardener/index.ts";
@@ -202,6 +202,7 @@ export class Orchestrator {
     private modal: ModalView | null = null;
     private readonly clarifications = new ClarificationQueue(() => this.push());
     private readonly quotaWake: QuotaWake;
+    private activeAdvisory?: { featureId: string; stepId: string };
     private readonly savedIdeas: SavedIdeasStore;
     private startingFeature = false;
     private abort = new AbortController();
@@ -293,6 +294,8 @@ export class Orchestrator {
 
     view(): ViewState {
         const f = this.feature?.passed && (this.modal?.kind === "idea" || this.modal?.kind === "savedIdeas") ? null : this.feature;
+        const projectId = this.currentProject()?.id;
+        const stageConfigs = this.configuredStagePools(projectId);
         return {
             featureId: f?.id ?? null,
             stage: f?.stage ?? "idea",
@@ -300,7 +303,7 @@ export class Orchestrator {
             iteration: f?.iteration ?? 1,
             moving: this.moving,
             modal: this.modal,
-            stageConfigs: this.configuredStagePools(this.currentProject()?.id),
+            stageConfigs,
             workerModels: {
                 build: this.workerModels.build ?? [DEFAULT_TRACKS.build, ...fallbacksFor(DEFAULT_TRACKS.build)],
                 test: this.workerModels.test ?? [DEFAULT_TRACKS.test, ...fallbacksFor(DEFAULT_TRACKS.test)],
@@ -309,6 +312,7 @@ export class Orchestrator {
             models: MODELS.map(({ key, provider }) => ({ key, provider })),
             designModels: f?.designModels.map(nodeId.design) ?? [],
             parallelNodes: f ? this.parallelNodes(f) : [],
+            workflowSteps: this.canvasWorkflowSteps(f, projectId, stageConfigs),
             verify: f ? this.verifyState(f) : { tasks: [], rounds: [] },
             lit: f?.lit ?? ["idea"],
             ...(f?.fixingNodes?.length ? { fixingNodes: f.fixingNodes } : {}),
@@ -843,8 +847,6 @@ export class Orchestrator {
             f.designTargets = undefined;
             f.fixingNodes = undefined;
             this.artifact(f, "prototype", f.prototypes);
-            await this.runWorkflowAdvisories(f, f.prototypes.map(({ name, pitch }) => `${name}: ${pitch}`).join("\n"), "design");
-            if (this.abort.signal.aborted) return;
             f.stage = "design";
             this.waiting(f.iteration > 1 ? "design arena · revised prototypes" : "design arena · choose prototype");
             this.showDesign();
@@ -883,6 +885,9 @@ export class Orchestrator {
         const specModel = f.specModel ?? "Hydrogen";
         const scratch = await this.scratch(f, "behavior");
         await this.guard(async () => {
+            const signal = this.abort.signal;
+            await this.runWorkflowAdvisories(f, `Selected prototype: ${proto.name}\n${proto.pitch}`, "design");
+            if (signal.aborted) return;
             const targets = upstreamTargets(f, "spec");
             const { system, prompt } = P.behaviorPrompt({ idea: f.idea, repo: f.repo, protoName: proto.name, protoHtml: proto.html, feedback: f.revisionFeedback, targets });
             const result = await this.routed(specModel, this.rankModels(f, "spec", [...this.runStageConfigs(f).spec, ...fallbacksFor(specModel)]), (key) => {
@@ -905,8 +910,6 @@ export class Orchestrator {
                 options: result.data.decision.options.map((o, i) => ({ id: `opt${i}`, ...o })),
             } : undefined;
             this.artifact(f, "behavior", { spec: f.spec, decision: f.decision });
-            await this.runWorkflowAdvisories(f, "", "spec");
-            if (this.abort.signal.aborted) return;
             f.stage = "spec";
             if (!f.decision) {
                 delete f.behaviorChoice;
@@ -949,6 +952,8 @@ export class Orchestrator {
         this.working("parallel clean-room · splitting into tasks");
         await this.guard(async () => {
             const signal = this.abort.signal;
+            await this.runWorkflowAdvisories(f, "", "spec");
+            if (signal.aborted) return;
             const base = f.baseCommit ?? f.baseBranch;
             const planningDir = await gitOps.addPlanningWorktree(f.repo, `${f.id}-split`, base);
             const targets = upstreamTargets(f, "split");
@@ -1478,6 +1483,33 @@ export class Orchestrator {
         this.showReview();
     }
 
+    private canvasWorkflowSteps(f: Checkpoint | null, projectId: string | undefined, stageConfigs: StageConfigs): WorkflowStepView[] {
+        const decode = this.d.workflowAdvisorySteps;
+        if (!decode) return [];
+        try {
+            if (f) {
+                if (!f.workflowVersionId) return [];
+                const graph = this.d.db.select({ graph: t.workflowVersions.graph }).from(t.workflowVersions)
+                    .where(eq(t.workflowVersions.id, f.workflowVersionId)).get()?.graph;
+                return decode(graph).map((step) => ({
+                    id: workflowNodeId(step.id), label: step.title, stage: step.stage, placement: step.placement,
+                    status: this.moving && this.activeAdvisory?.featureId === f.id && this.activeAdvisory.stepId === step.id ? "active"
+                        : f.workflowAdvisories?.some(({ stepId }) => stepId === step.id) ? "done" : "planned",
+                }));
+            }
+            if (!projectId) return [];
+            const { steps, oneTimeId } = previewWorkflow(this.d.db, this.getSetting(`activeWorkflow:${projectId}`),
+                { stageConfigs, workerModels: this.workerModels }, `nextWorkflow:${projectId}`);
+            return steps.map((step) => ({
+                id: workflowNodeId(step.id), label: step.title, stage: step.stage, placement: step.placement, status: "planned",
+                ...(step.id === oneTimeId ? { oneTime: true } : {}),
+            }));
+        } catch {
+            // An unavailable legacy graph must not prevent the rest of the canvas from rendering.
+            return [];
+        }
+    }
+
     private async runWorkflowAdvisories(f: Checkpoint, patch: string, phase: "design" | "spec" | "delivery" = "delivery"): Promise<void> {
         if (!f.workflowVersionId || !this.d.workflowAdvisorySteps) return;
         const graph = this.d.db.select({ graph: t.workflowVersions.graph }).from(t.workflowVersions)
@@ -1499,9 +1531,10 @@ export class Orchestrator {
                 const candidates = step.modelPool ?? ["Opus"];
                 const modelKey = candidates.find((key) => !this.disabledProviders.has(modelByKey(key).provider) && (this.limited.get(key) ?? 0) <= this.now());
                 if (!modelKey) continue;
-                this.working(`${phase === "delivery" ? "review" : STAGE_NAMES[phase]} · ${step.title}`);
+                this.activeAdvisory = { featureId: f.id, stepId: step.id };
+                this.working(`${STAGE_NAMES[step.stage]} · ${step.title}`);
                 const result = await this.d.runtime.run({
-                    featureId: f.id, role: "workflow-advisory", label: `${modelKey} · ${step.title}`, modelKey, cwd,
+                    featureId: f.id, role: `workflow-advisory:${step.id}`, label: `${modelKey} · ${step.title}`, modelKey, cwd,
                     system: "Perform an advisory review of the supplied patch and spec. Do not use tools or modify files. Report observations only. The review cannot change the correctness verdict.",
                     prompt: `Review focus: ${step.instructions}\n\nSpec:\n${f.spec ?? ""}\n\nPatch:\n${patch.slice(0, 30_000)}`,
                     writeScope: { patterns: [], outside: "deny" }, signal,
@@ -1514,6 +1547,11 @@ export class Orchestrator {
             } catch (error) {
                 if (signal.aborted) return;
                 this.d.log(`[orchestrator] Advisory step unavailable: ${String(error)}`);
+            } finally {
+                if (this.activeAdvisory?.featureId === f.id && this.activeAdvisory.stepId === step.id) {
+                    this.activeAdvisory = undefined;
+                    this.push();
+                }
             }
         }
     }
@@ -1855,11 +1893,16 @@ export class Orchestrator {
     private async proposeEvolution(f: Checkpoint): Promise<void> {
         if (!this.d.enableEvolution || !f.evolutionPending || this.feature !== f) return;
         try {
-            const graph = readWorkflow(this.d.db, f.workflowVersionId);
+            if (!f.workflowVersionId) return;
+            const versionId = persistentWorkflowId(this.d.db, f.projectId, f.workflowVersionId);
+            const graph = readWorkflow(this.d.db, versionId);
             if (!graph) return;
             const context = suggestionContext(this.d.db, f.projectId, graph);
             if (!hasMinimumSuggestionEvidence(context.evidence)) return;
-            const result = await this.runMeta(f, "workflow-suggestion", suggestionProposalPrompt(context), suggestionProposalSchema);
+            const prompt = suggestionProposalPrompt(context);
+            const result = await this.runMeta(f, "workflow-suggestion", {
+                ...prompt, system: withTasteGuidance(prompt.system, this.tasteNotes(f)),
+            }, suggestionProposalSchema);
             if (!result || this.feature !== f) return;
             const candidate = resolveSuggestionCandidate(result, context);
             if (!candidate || !supportsProposal(candidate, context)) return;

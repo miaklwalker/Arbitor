@@ -6,7 +6,7 @@ import { decisions, features, projects, workflowVersions } from "../db/schema.ts
 import type { SuggestionCandidate } from "../suggestions/index.ts";
 import { defaultWorkflowGraph } from "../workflow/index.ts";
 import { hasApprovedCommand, readWorkflow, resolveEvolution, setting } from "./evolution.ts";
-import { pinWorkflow } from "./workflow-execution.ts";
+import { pinWorkflow, previewWorkflow } from "./workflow-execution.ts";
 
 it("applies a trial once, leaves another project untouched, and persists Add and Decline", () => {
     const db = openDb(":memory:", path.resolve("drizzle"));
@@ -30,6 +30,10 @@ it("applies a trial once, leaves another project untouched, and persists Add and
             },
         };
         db.transaction((tx) => resolveEvolution(tx, projectId, "base", candidate, "try-once"));
+        expect(previewWorkflow(db, "base", routing, trialKey)).toMatchObject({
+            oneTimeId: "naming", steps: [{ id: "naming", stage: "verify", placement: "after" }],
+        });
+        expect(setting(db, trialKey)).toBeDefined();
         const other = db.transaction((tx) => pinWorkflow(tx, "base", routing, "nextWorkflow:other"));
         expect(readWorkflow(db, other)?.steps).toEqual([]);
         const trial = db.transaction((tx) => pinWorkflow(tx, "base", routing, trialKey));
@@ -39,8 +43,22 @@ it("applies a trial once, leaves another project untouched, and persists Add and
         expect(readWorkflow(db, following)?.steps).toEqual([]);
         expect(readWorkflow(db, "base")).toEqual(base);
 
-        db.transaction((tx) => resolveEvolution(tx, projectId, "base", candidate, "add"));
+        db.transaction((tx) => resolveEvolution(tx, projectId, trial, candidate, "add"));
         expect(readWorkflow(db, setting<string>(db, activeKey))?.steps.map(({ id }) => id)).toEqual(["naming"]);
+        if (candidate.payload.kind !== "workflow" || candidate.payload.patch.kind !== "add-step") throw new Error("Unexpected fixture.");
+        const step = candidate.payload.patch.step;
+        const update: SuggestionCandidate = {
+            ...candidate, fingerprint: "update", payload: { kind: "workflow", rationale: "Use the new focus.", patch: {
+                kind: "update-step", step: { ...step, label: "Name and structure review", config: { ...step.config, focus: "Structure" } },
+            } },
+        };
+        db.transaction((tx) => resolveEvolution(tx, projectId, "base", update, "add"));
+        expect(readWorkflow(db, setting<string>(db, activeKey))?.steps).toMatchObject([{ id: "naming", label: "Name and structure review" }]);
+        const removal: SuggestionCandidate = {
+            ...candidate, fingerprint: "remove", payload: { kind: "workflow", rationale: "This step no longer helps.", patch: { kind: "remove-step", stepId: "naming" } },
+        };
+        db.transaction((tx) => resolveEvolution(tx, projectId, "base", removal, "add"));
+        expect(readWorkflow(db, setting<string>(db, activeKey))?.steps).toEqual([]);
 
         db.transaction((tx) => resolveEvolution(tx, projectId, "base", candidate, "decline"));
         expect(setting(db, `declinedSuggestions:${projectId}`)).toMatchObject([

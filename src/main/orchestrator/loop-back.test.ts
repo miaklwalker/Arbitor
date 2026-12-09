@@ -23,7 +23,7 @@ it("routes feedback across stages and runs another revision in the same feature"
     let failSpec = true;
     let askBeforeSpec = false;
     const trialPatch: WorkflowPatch = { kind: "add-step", step: {
-        id: "accessibility", label: "Accessibility review", stage: "review", placement: "before",
+        id: "accessibility", label: "Accessibility review", stage: "spec", placement: "after",
         handler: "advisory-review", advisory: true, readOnly: true,
         config: { focus: "Accessibility", rubric: "Check keyboard access." },
     } };
@@ -31,7 +31,7 @@ it("routes feedback across stages and runs another revision in the same feature"
     const runtime = {
         async run({ role, prompt, cwd, modelKey }: { role: string; prompt: string; cwd: string; modelKey: string }) {
             calls.push({ role, prompt, modelKey });
-            if (role === "workflow-advisory") return { text: "The implementation is consistent." };
+            if (role.startsWith("workflow-advisory:")) return { text: "The implementation is consistent." };
             if (role === "taste-review") return { data: { summary: "The names fit the codebase.", findings: [] } };
             if (role === "review-choices") return { data: { chips: ["Tighten spacing"], reflections: ["Prefer compact interfaces"], followUpIdea: "Add keyboard navigation." } };
             if (role === "distill-taste") {
@@ -207,6 +207,12 @@ it("routes feedback across stages and runs another revision in the same feature"
         await afterRestart.act({ type: "openCompletedReview" });
         expect(afterRestart.view().modal).toMatchObject({ kind: "review", evolution: { fingerprint: review.evolution.fingerprint } });
         await afterRestart.act({ type: "resolveEvolution", choice: "try-once", fingerprint: review.evolution.fingerprint });
+        await afterRestart.act({ type: "reset" });
+        expect(afterRestart.view().workflowSteps).toEqual([{
+            id: "workflow:accessibility", label: "Accessibility review", stage: "spec",
+            placement: "after", status: "planned", oneTime: true,
+        }]);
+        expect(db.select().from(t.settings).all().some(({ key }) => key === "nextWorkflow:project")).toBe(true);
         await afterRestart.act({ type: "start", prompt: "Add a follow-up feature" });
         const design = afterRestart.view().modal;
         if (design?.kind !== "design") throw new Error(JSON.stringify(design));
@@ -232,6 +238,11 @@ it("routes feedback across stages and runs another revision in the same feature"
             advisories: expect.arrayContaining([{ stepId: "accessibility", title: "Accessibility review", summary: "The implementation is consistent." }]),
         });
         expect(db.select().from(t.settings).all().some(({ key }) => key === "nextWorkflow:project")).toBe(false);
+        expect(afterRestart.view().workflowSteps).toContainEqual(expect.objectContaining({ id: "workflow:accessibility", status: "done" }));
+        const advisoryIndex = calls.findIndex(({ role }) => role === "workflow-advisory:accessibility");
+        expect(advisoryIndex).toBeGreaterThanOrEqual(0);
+        expect(advisoryIndex).toBeLessThan(calls.findLastIndex(({ role }) => role === "split"));
+        expect(calls[advisoryIndex]?.prompt).toContain("Use the existing shortcut");
         expect(db.select().from(t.stageRuns).all()).toEqual(expect.arrayContaining([
             expect.objectContaining({ stage: "build", promptVariantId: expect.stringMatching(/^build:v1:/) }),
             expect.objectContaining({ stage: "test", promptVariantId: expect.stringMatching(/^test:v1:/) }),

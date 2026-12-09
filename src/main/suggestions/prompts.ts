@@ -105,7 +105,7 @@ export function suggestionProposalPrompt(input: SuggestionPromptInput): { system
 
     const currentSteps =
         input.currentGraph.steps.length > 0
-            ? input.currentGraph.steps.map((s) => `${s.id} (${s.handler} ${s.placement} ${s.stage})`).join(", ")
+            ? input.currentGraph.steps.map((s) => `${s.id} (${s.label}, ${s.handler} ${s.placement} ${s.stage})`).join(", ")
             : "(none)";
 
     return {
@@ -117,7 +117,7 @@ Answer with the JSON object only.
 Goal: propose AT MOST ONE high-value, well-evidenced improvement across all three categories, OR {"candidate": null} when evidence is sparse, ambiguous, or nothing clearly warrants changing.
 
 Categories:
-1. "workflow": propose a WorkflowPatch ("add-step" with handler "advisory-review", "remove-step", or "set-stage-pool").
+1. "workflow": propose a WorkflowPatch ("add-step", "update-step", "remove-step", or "set-stage-pool"). To update a step, return its full replacement with the same ID and handler. Consider removing a repeatedly unhelpful optional step or updating one whose focus misses the developer’s needs. Ground the change in recorded choices and supplied preference guidance.
    - Never attempt to remove, bypass, or weaken Build & Test ("parallel"), clean-room isolation, or correctness Verify ("verify" must stay Opus-class).
    - Keep the six visible canvas columns fixed; attach advisory read-only steps only at allowed slots (design:after, spec:after, verify:after, review:before).
 2. "taxonomy": propose splitting an existing work type in knownWorkTypes into 2-5 narrower lowercase slug keys when tags clearly cluster.

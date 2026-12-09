@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, isNull } from "drizzle-orm";
+import type { StageKey } from "#shared/contract.ts";
 import { DEFAULT_TRACKS, type StageConfigs, type WorkerTrack } from "#shared/models.ts";
 import type { Db } from "../db/client.ts";
 import { settings, workflowVersions } from "../db/schema.ts";
-import { applyWorkflowPatch, compileWorkflowPlan, loadOnboardingWorkflowGraph } from "../workflow/index.ts";
+import { applyWorkflowPatch, compileWorkflowPlan, loadOnboardingWorkflowGraph, workflowPatchSchema } from "../workflow/index.ts";
 
 const stages = ["idea", "design", "spec", "parallel", "verify", "review"] as const;
 
@@ -16,6 +17,8 @@ export interface WorkflowRouting {
 export interface AdvisoryStep {
     id: string;
     title: string;
+    stage: StageKey;
+    placement: "before" | "after";
     instructions: string;
     modelPool?: string[];
     phase?: "design" | "spec" | "delivery";
@@ -31,12 +34,12 @@ export function workflowAdvisorySteps(raw: unknown): AdvisoryStep[] {
     if (!raw) return [];
     const graph = loadOnboardingWorkflowGraph(raw);
     return compileWorkflowPlan(graph).sequence.flatMap(({ step, stage }) => step ? [{
-        id: step.id, title: step.label, phase: stage === "design" || stage === "spec" ? stage : "delivery",
+        id: step.id, title: step.label, stage, placement: step.placement, phase: stage === "design" || stage === "spec" ? stage : "delivery",
         instructions: `${step.config.focus}\n${step.config.rubric}`, modelPool: step.config.modelPool,
     }] : []);
 }
 
-export function pinWorkflow(db: Pick<Db, "select" | "insert" | "delete">, activeVersionId: unknown, routing: WorkflowRouting, trialKey?: string): string {
+function workflowBase(db: Pick<Db, "select">, activeVersionId: unknown, routing: WorkflowRouting) {
     const parent = typeof activeVersionId === "string"
         ? db.select().from(workflowVersions).where(eq(workflowVersions.id, activeVersionId)).get()
         : db.select().from(workflowVersions).where(eq(workflowVersions.createdBy, "onboarding"))
@@ -51,28 +54,44 @@ export function pinWorkflow(db: Pick<Db, "select" | "insert" | "delete">, active
         stageConfigs: routing.stageConfigs,
         workerModels: routing.workerModels,
     };
-    if (trialKey) {
-        const trial = db.select({ value: settings.value }).from(settings).where(eq(settings.key, trialKey)).get();
-        if (trial) {
-            const id = randomUUID();
-            const trialGraph = applyWorkflowPatch(loadOnboardingWorkflowGraph(graph), trial.value);
-            db.insert(workflowVersions).values({ id, parentId: parent?.id ?? null, createdBy: "suggestion", graph: trialGraph }).run();
-            db.delete(settings).where(eq(settings.key, trialKey)).run();
-            return id;
-        }
+    return { parent, graph };
+}
+
+export function previewWorkflow(
+    db: Pick<Db, "select">, activeVersionId: unknown, routing: WorkflowRouting, trialKey: string,
+): { steps: AdvisoryStep[]; oneTimeId?: string } {
+    const { graph } = workflowBase(db, activeVersionId, routing);
+    const queued = db.select({ value: settings.value }).from(settings).where(eq(settings.key, trialKey)).get();
+    const patch = workflowPatchSchema.safeParse(queued?.value);
+    if (!patch.success) return { steps: workflowAdvisorySteps(graph) };
+    const patched = applyWorkflowPatch(loadOnboardingWorkflowGraph(graph), patch.data);
+    return { steps: workflowAdvisorySteps(patched), oneTimeId: patch.data.kind === "add-step" || patch.data.kind === "update-step" ? patch.data.step.id : undefined };
+}
+
+export function pinWorkflow(db: Pick<Db, "select" | "insert" | "delete">, activeVersionId: unknown, routing: WorkflowRouting, trialKey?: string): string {
+    const { parent, graph } = workflowBase(db, activeVersionId, routing);
+    const base = parent?.graph;
+    const existing = parent && JSON.stringify(base) === JSON.stringify(graph) ? parent
+        : db.select({ id: workflowVersions.id }).from(workflowVersions).where(and(
+            eq(workflowVersions.createdBy, "default"),
+            parent ? eq(workflowVersions.parentId, parent.id) : isNull(workflowVersions.parentId),
+            eq(workflowVersions.graph, graph),
+        )).get();
+    const baseId = existing?.id ?? randomUUID();
+    if (!existing) {
+        db.insert(workflowVersions).values({
+            id: baseId, parentId: parent?.id ?? null, createdBy: "default", graph,
+        }).run();
     }
-    if (parent && JSON.stringify(base) === JSON.stringify(graph)) return parent.id;
 
-    const existing = db.select({ id: workflowVersions.id }).from(workflowVersions).where(and(
-        eq(workflowVersions.createdBy, "default"),
-        parent ? eq(workflowVersions.parentId, parent.id) : isNull(workflowVersions.parentId),
-        eq(workflowVersions.graph, graph),
-    )).get();
-    if (existing) return existing.id;
-
+    if (!trialKey) return baseId;
+    const trial = db.select({ value: settings.value }).from(settings).where(eq(settings.key, trialKey)).get();
+    if (!trial) return baseId;
+    const trialGraph = applyWorkflowPatch(loadOnboardingWorkflowGraph(graph), trial.value);
     const id = randomUUID();
     db.insert(workflowVersions).values({
-        id, parentId: parent?.id ?? null, createdBy: "default", graph,
+        id, parentId: baseId, createdBy: "suggestion", graph: { ...trialGraph, trialOnly: true },
     }).run();
+    db.delete(settings).where(eq(settings.key, trialKey)).run();
     return id;
 }

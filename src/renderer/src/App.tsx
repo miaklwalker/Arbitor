@@ -73,7 +73,7 @@ export function App() {
         const offFlow = window.arbiter.onFlow((event) => {
             const v = latest.current.view;
             if (event.kind === "light") {
-                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, v.lit);
+                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, v.lit, v.workflowSteps);
                 sc.sendLight(event.pairs, null, event.duration);
             } else if (event.kind === "return") {
                 sc.returnToDesign(v?.designModels ?? [], () => {});
@@ -81,10 +81,10 @@ export function App() {
                 sc.sendBack(event.from, event.to, event.rewindTo);
             } else {
                 sc.reset();
-                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, ["idea"]);
+                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, ["idea"], v.workflowSteps);
             }
         });
-        if (latest.current.view) sc.buildGraph(latest.current.view.stageConfigs, latest.current.view.parallelNodes, latest.current.view.lit);
+        if (latest.current.view) sc.buildGraph(latest.current.view.stageConfigs, latest.current.view.parallelNodes, latest.current.view.lit, latest.current.view.workflowSteps);
         return () => {
             offFlow();
             sc.destroy();
@@ -92,7 +92,7 @@ export function App() {
     }, [ready]);
 
     useEffect(() => {
-        if (view) stageCanvas.current?.buildGraph(view.stageConfigs, view.parallelNodes, view.lit);
+        if (view) stageCanvas.current?.buildGraph(view.stageConfigs, view.parallelNodes, view.lit, view.workflowSteps);
     }, [view]);
 
     // A new modal always shows itself (v16 showCenteredModal resets peeking).
@@ -207,7 +207,7 @@ export function App() {
                             {expanded ? "Restore panel size" : "Expand panel"}
                         </button>
                     </div>}
-                    <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} act={act} />
+                    <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} workflowSteps={view.workflowSteps} act={act} />
                 </div>
             </div>
 
@@ -233,6 +233,11 @@ function StageEditor({ stage, view, act, close }: { stage: StageKey; view: ViewS
                 <button type="button" onClick={close} aria-label="Close stage details" className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">✕</button>
             </div>
             <p className="text-[var(--muted-foreground)]">{STAGE_DESCRIPTIONS[stage]}</p>
+            {view.workflowSteps.filter((step) => step.stage === stage).map((step) => (
+                <p key={step.id} className="rounded-lg quiet-box px-3 py-2">
+                    {step.label} · {step.placement === "before" ? "before" : "after"} this stage{step.oneTime ? " · next run only" : ""}
+                </p>
+            ))}
             {configurable && <StageModelPicker choices={view.models} models={models} set={set} />}
             {stage === "parallel" && (["build", "test"] as const).map((track) => (
                 <section key={track} className="space-y-2 border-t border-current/15 pt-3">

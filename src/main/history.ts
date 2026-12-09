@@ -7,12 +7,17 @@ import * as t from "./db/schema.ts";
 const outcomeLimit = 20_000;
 const replayLimit = 4_000;
 const strings = z.array(z.string());
+const stageSchema = z.enum(["idea", "design", "spec", "parallel", "verify", "review"]);
 const snapshotSchema = z.object({
-    stage: z.enum(["idea", "design", "spec", "parallel", "verify", "review"]),
+    stage: stageSchema,
     iteration: z.number().int().positive(),
     stageConfigs: z.object({ design: strings, spec: strings, verify: strings }),
     designModels: strings,
     parallelNodes: z.array(z.object({ id: z.string(), label: z.string() })),
+    workflowSteps: z.array(z.object({
+        id: z.string(), label: z.string(), stage: stageSchema,
+        placement: z.enum(["before", "after"]), status: z.enum(["planned", "active", "done"]), oneTime: z.boolean().optional(),
+    })).optional(),
     lit: strings,
     status: z.string(),
     runs: strings.default([]),

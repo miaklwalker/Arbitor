@@ -20,6 +20,7 @@ export class TopologyRecorder {
             stageConfigs: view.stageConfigs,
             designModels: view.designModels,
             parallelNodes: view.parallelNodes,
+            workflowSteps: view.workflowSteps,
             lit: view.lit,
             status: view.status,
             runs: view.agentRuns.filter((r) => r.active).map((r) => r.label),

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type SpecGapPrompt } from "#shared/contract.ts";
+import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type SpecGapPrompt, type WorkflowStepView } from "#shared/contract.ts";
 import { splitPatch } from "./diff-view.ts";
 import { SavedIdeasCard } from "./saved-ideas.tsx";
 import { OnboardingCard } from "./onboarding.tsx";
@@ -51,6 +51,7 @@ export function ModalBody(props: {
     modal: ModalView | null;
     permission: PermissionPrompt | null;
     specGap: SpecGapPrompt | null;
+    workflowSteps?: WorkflowStepView[];
     act: Act;
 }) {
     const { modal, permission, specGap, act } = props;
@@ -61,7 +62,7 @@ export function ModalBody(props: {
         case "onboarding":
             return <OnboardingCard modal={modal satisfies OnboardingView} act={act} />;
         case "idea":
-            return <IdeaCard modal={modal} act={act} />;
+            return <IdeaCard modal={modal} act={act} workflowSteps={props.workflowSteps ?? []} />;
         case "savedIdeas":
             return <SavedIdeasCard modal={modal} act={act} />;
         case "design":
@@ -89,7 +90,7 @@ export function isWide(modal: ModalView | null, interrupt: boolean): boolean {
 
 // ── 01 · INTENT ──────────────────────────────────────────────────────────────
 
-function IdeaCard({ modal, act }: { modal: Extract<ModalView, { kind: "idea" }>; act: Act }) {
+function IdeaCard({ modal, act, workflowSteps }: { modal: Extract<ModalView, { kind: "idea" }>; act: Act; workflowSteps: WorkflowStepView[] }) {
     const [prompt, setPrompt] = useState(modal.prompt);
     const [dismissedFollowUp, setDismissedFollowUp] = useState(false);
     const input = useRef<HTMLInputElement>(null);
@@ -153,6 +154,9 @@ function IdeaCard({ modal, act }: { modal: Extract<ModalView, { kind: "idea" }>;
                     </button>
                 </div>
             </div>
+            {workflowSteps.length > 0 && <ul className="space-y-1 text-xs font-mono text-[var(--muted-foreground)]" aria-label="Workflow steps for this run">
+                {workflowSteps.map((step) => <li key={step.id}>{step.label}{step.oneTime ? " · next run only" : ""}</li>)}
+            </ul>}
             {modal.saveError && <p role="alert" className="text-xs">{modal.saveError}</p>}
             {modal.saved && !prompt && <p role="status" className="text-xs text-[var(--muted-foreground)]">Saved for later.</p>}
         </div>

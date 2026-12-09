@@ -47,6 +47,15 @@ export function readWorkflow(db: Store, id: string | undefined): WorkflowGraph |
     return row ? loadOnboardingWorkflowGraph(row.graph) : undefined;
 }
 
+export function persistentWorkflowId(db: Store, projectId: string, baselineId: string): string {
+    const activeId = setting<string>(db, `activeWorkflow:${projectId}`);
+    if (activeId) return activeId;
+    const version = db.select({ parentId: t.workflowVersions.parentId, graph: t.workflowVersions.graph })
+        .from(t.workflowVersions).where(eq(t.workflowVersions.id, baselineId)).get();
+    if ((version?.graph as { trialOnly?: boolean } | undefined)?.trialOnly && version?.parentId) return version.parentId;
+    return baselineId;
+}
+
 export function taxonomy(db: Store, projectId: string): TaxonomyWorkTypeEntry[] {
     return setting<TaxonomyWorkTypeEntry[]>(db, `taxonomy:${projectId}`) ?? [];
 }
@@ -95,9 +104,9 @@ export function describeProposal(candidate: SuggestionCandidate): string {
     let detail: string;
     if (payload.kind === "policy") detail = `Allow this exact command in this project: ${payload.rule.pattern}`;
     else if (payload.kind === "taxonomy") detail = `Split ${payload.split.parentWorkType} into: ${payload.split.newWorkTypes.map(({ label }) => label).join(", ")}`;
-    else if (payload.patch.kind === "add-step") {
+    else if (payload.patch.kind === "add-step" || payload.patch.kind === "update-step") {
         const { step } = payload.patch;
-        detail = `${step.placement === "after" ? "After" : "Before"} ${step.stage}: ${step.label} — ${step.config.focus}. ${step.config.rubric}`;
+        detail = `${payload.patch.kind === "update-step" ? "Update" : "Add"} advisory step ${step.placement} ${step.stage}: ${step.label} — ${step.config.focus}. ${step.config.rubric}`;
     } else if (payload.patch.kind === "remove-step") detail = `Remove advisory step: ${payload.patch.stepId}`;
     else detail = `Models for ${payload.patch.stage}: ${payload.patch.models.join(", ")}`;
     return `${candidate.summary}\n${detail}`;
@@ -135,7 +144,7 @@ export function resolveEvolution(db: Store, projectId: string, baseId: string, c
     if (action === "try-once") {
         const key = `nextWorkflow:${projectId}`;
         if (setting(db, key)) throw new Error("A workflow trial is already queued for this project.");
-        const activeId = setting<string>(db, `activeWorkflow:${projectId}`) ?? baseId;
+        const activeId = persistentWorkflowId(db, projectId, baseId);
         const graph = readWorkflow(db, activeId);
         if (!graph) throw new Error("The workflow for this trial is unavailable.");
         applyWorkflowPatch(graph, payload.patch);
@@ -143,7 +152,7 @@ export function resolveEvolution(db: Store, projectId: string, baseId: string, c
         return;
     }
     const activeKey = `activeWorkflow:${projectId}`;
-    const parentId = setting<string>(db, activeKey) ?? baseId;
+    const parentId = persistentWorkflowId(db, projectId, baseId);
     const graph = readWorkflow(db, parentId);
     if (!graph) throw new Error("The workflow for this suggestion is unavailable.");
     const next = applyWorkflowPatch(graph, payload.patch);

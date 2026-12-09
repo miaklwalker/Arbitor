@@ -67,6 +67,10 @@ function canonicalPayloadKey(payload: SuggestionPayload): unknown {
                         patch.step.placement,
                         normalizeToken(patch.step.config.focus),
                     ];
+                case "update-step":
+                    return ["workflow", "update-step", patch.step.id, patch.step.stage, patch.step.placement,
+                        normalizeToken(patch.step.label), normalizeToken(patch.step.config.focus),
+                        normalizeToken(patch.step.config.rubric), patch.step.config.modelPool ?? []];
                 case "remove-step":
                     return ["workflow", "remove-step", patch.stepId.trim()];
                 case "set-stage-pool":

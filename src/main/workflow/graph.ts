@@ -128,6 +128,10 @@ export const workflowPatchSchema = z.discriminatedUnion("kind", [
         step: workflowStepSchema,
     }),
     z.object({
+        kind: z.literal("update-step"),
+        step: workflowStepSchema,
+    }),
+    z.object({
         kind: z.literal("remove-step"),
         stepId: z.string().trim().min(1),
     }),
@@ -318,6 +322,13 @@ export function applyWorkflowPatch(graph: WorkflowGraph, rawPatch: unknown): Wor
                 throw new WorkflowValidationError(`Step "${step.id}" already exists in workflow graph.`);
             }
             nextSteps = [...nextSteps, step];
+            break;
+        }
+        case "update-step": {
+            if (!nextSteps.some(({ id }) => id === patch.step.id)) {
+                throw new WorkflowValidationError(`Cannot update unknown step "${patch.step.id}".`);
+            }
+            nextSteps = nextSteps.map((step) => step.id === patch.step.id ? patch.step : step);
             break;
         }
         case "remove-step": {

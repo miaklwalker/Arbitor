@@ -182,6 +182,15 @@ export type ModalView =
       }
     | { kind: "error"; message: string; canRetry: boolean };
 
+export interface WorkflowStepView {
+    id: string;
+    label: string;
+    stage: StageKey;
+    placement: "before" | "after";
+    status: "planned" | "active" | "done";
+    oneTime?: boolean;
+}
+
 export interface ViewState {
     featureId: string | null;
     stage: StageKey;
@@ -196,6 +205,7 @@ export interface ViewState {
     /** Design nodes taking part in this run (v16 `state.designModels`). */
     designModels: string[];
     parallelNodes: TrackNode[];
+    workflowSteps: WorkflowStepView[];
     /** The verifier's loop per task: rounds so far, findings, and which tracks are fixing now. */
     verify: VerifyState;
     /** Node ids lit so far, so a reload repaints the canvas. */
