@@ -80,6 +80,7 @@ export interface VerifyState {
 
 export interface PermissionPrompt {
     id: string;
+    nodeId?: string;
     agent: string;
     title: string;
     detail?: string;
@@ -216,6 +217,8 @@ export interface ReviewDiff {
 
 export interface AgentRunRef {
     runId: string;
+    nodeId: string;
+    featureId?: string;
     threadId: string;
     label: string;
     active: boolean;
