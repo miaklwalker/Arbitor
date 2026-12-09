@@ -1,12 +1,12 @@
 /**
  * The models Arbiter can route work to. `key` is the short name v16 shows on the
- * canvas and in the stage editor; `modelId` is what the provider's CLI expects.
+ * canvas and in the stage editor; `modelId` is the provider's model identifier.
  *
  * Claude Code models run on the `claude login` subscription. Antigravity models run
  * through `agy acp` on the Google sign-in, which also offers Claude models: those are
  * listed under Claude Code only, so one subscription's quota isn't spent twice.
  */
-export type Provider = "claude-code" | "antigravity";
+export type Provider = "claude-code" | "antigravity" | "openai";
 
 export interface ModelInfo {
     key: string;

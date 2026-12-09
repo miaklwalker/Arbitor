@@ -43,6 +43,10 @@ export interface CanvasInputs {
     designModels: string[];
     /** The node whose agent runs the inspector is showing. */
     selectedNodeId: string | null;
+    /** Track nodes re-running on the verifier's findings; they breathe until done. */
+    fixingNodeIds: string[];
+    /** Quiet line under the verify node, e.g. "round 2/3". */
+    verifyLabel: string | null;
 }
 
 // Strictly ONE cohesive line per connection — zero splitting vine strands!
@@ -83,9 +87,16 @@ export class StageCanvas {
     private nodes: GraphNode[] = [];
     private edges: Edge[] = [];
     private activeLights: Light[] = [];
+    private pendingLights: Array<{ pair: { from: string; to: string }; duration: number; onDone: (() => void) | null }> = [];
     private returnArcLight: { startTime: number; duration: number; onDone: (() => void) | null } | null = null;
     private returnArcMeta = createSingleWispyLineMeta(99);
     private persistentReturnArcs = 0;
+    /** Verify → track loop-backs in flight (v16's return arc, re-aimed at the rejected tracks). */
+    private sendBackArcs: Array<{ from: string; to: string; startTime: number; duration: number; meta: WispMeta }> = [];
+    /** Faint traces left by finished loop-backs, like v16's Review → Design trace. */
+    private sendBackTraces = new Map<string, { from: string; to: string; meta: WispMeta }>();
+    /** Forward edges a rejection erased; not repainted until their next wisp runs. */
+    private suppressedEdges = new Set<string>();
     private cachedPal: Palette | null = null;
     private readonly swatch: CanvasRenderingContext2D;
     private raf = 0;
@@ -130,11 +141,20 @@ export class StageCanvas {
     /** v16 `buildGraph`, with the Build & Test column built from the real tasks. */
     buildGraph(configs: StageConfigs, parallel: TrackNode[], lit: string[]): void {
         const keep = new Map(this.nodes.map((n) => [n.id, n]));
+        const inFlightEdges = new Set(this.activeLights.map((l) => `${l.edge.from}>${l.edge.to}`));
+        const inFlightTargets = new Set([
+            ...this.activeLights.map((l) => l.edge.to),
+            ...this.pendingLights.map((p) => p.pair.to),
+        ]);
+        const completedTargets = new Set(this.edges.filter((e) => e.progress >= 1).map((e) => e.to));
+
         const nodes: GraphNode[] = [];
         const node = (id: string, stage: StageKey, x: number, y: number, model: string, pinned: boolean) => {
             const prev = keep.get(id);
-            const isLit = prev?.lit ?? lit.includes(id);
-            nodes.push({ id, stage, x, y, model, lit: isLit, current: prev?.current ?? false, pinned, revealAlpha: prev?.revealAlpha ?? (isLit ? 1 : 0) });
+            const arrivingOnly = inFlightTargets.has(id) && !prev?.lit && !completedTargets.has(id);
+            const isLit = arrivingOnly ? false : (prev?.lit ?? lit.includes(id));
+            const revealAlpha = arrivingOnly ? 0 : (prev?.revealAlpha ?? (isLit ? 1 : 0));
+            nodes.push({ id, stage, x, y, model, lit: isLit, current: prev?.current ?? false, pinned, revealAlpha });
         };
 
         node("idea", "idea", 0.06, 0.51, "", true);
@@ -166,8 +186,24 @@ export class StageCanvas {
         }
         this.nodes = nodes;
         this.edges = edges;
-        // Repaint lines already travelled (after a reload).
+
+        // Flush any lights queued before their target nodes (e.g. parallelNodes) existed in the graph.
+        if (this.pendingLights.length > 0) {
+            const remaining: typeof this.pendingLights = [];
+            for (const item of this.pendingLights) {
+                if (this.findEdge(item.pair.from, item.pair.to)) {
+                    this.startEdgeLight(item.pair, item.duration, item.onDone);
+                    inFlightEdges.add(`${item.pair.from}>${item.pair.to}`);
+                } else {
+                    remaining.push(item);
+                }
+            }
+            this.pendingLights = remaining;
+        }
+
+        // Repaint lines already travelled (after a reload), skipping edges currently animating in flight.
         for (const e of this.edges) {
+            if (inFlightEdges.has(`${e.from}>${e.to}`) || inFlightTargets.has(e.to) || this.suppressedEdges.has(`${e.from}>${e.to}`)) continue;
             const to = this.find(e.to);
             const from = this.find(e.from);
             if (to?.lit && from?.lit && e.progress === 0 && lit.includes(e.to) && lit.includes(e.from)) e.progress = 1;
@@ -178,14 +214,51 @@ export class StageCanvas {
     sendLight(pairs: Array<{ from: string; to: string }>, onComplete: (() => void) | null = null, duration = 880): void {
         this.nodes.forEach((n) => { n.current = false; });
         pairs.forEach((pair, idx) => {
-            const edge = this.findEdge(pair.from, pair.to);
-            if (!edge) return;
-            this.activeLights.push({ edge, startTime: 0, duration, pos: null, wake: [], onDone: idx === pairs.length - 1 ? onComplete : null });
+            const onDone = idx === pairs.length - 1 ? onComplete : null;
+            if (!this.findEdge(pair.from, pair.to)) {
+                this.pendingLights.push({ pair, duration, onDone });
+                return;
+            }
+            this.startEdgeLight(pair, duration, onDone);
+        });
+    }
+
+    private startEdgeLight(pair: { from: string; to: string }, duration: number, onDone: (() => void) | null): void {
+        const edge = this.findEdge(pair.from, pair.to);
+        if (!edge) return;
+        this.suppressedEdges.delete(`${pair.from}>${pair.to}`);
+        edge.progress = 0;
+        const dst = this.find(pair.to);
+        if (dst && !dst.lit) {
+            dst.current = false;
+            dst.revealAlpha = 0;
+        }
+        this.activeLights = this.activeLights.filter((l) => l.edge !== edge);
+        this.activeLights.push({ edge, startTime: 0, duration, pos: null, wake: [], onDone });
+    }
+
+    /**
+     * The verifier rejected one or both incoming tracks: v16's loop-back arc from
+     * the verify node to each rejected track, all at once. The track's forward
+     * line to Verify is erased; it draws again when the fixed work comes back.
+     */
+    sendBack(from: string, to: string[]): void {
+        to.forEach((id, i) => {
+            const forward = `${id}>${from}`;
+            const edge = this.findEdge(id, from);
+            if (edge) edge.progress = 0;
+            this.suppressedEdges.add(forward);
+            this.activeLights = this.activeLights.filter((l) => !(l.edge.from === id && l.edge.to === from));
+            this.sendBackArcs = this.sendBackArcs.filter((a) => !(a.from === from && a.to === id));
+            this.sendBackArcs.push({ from, to: id, startTime: 0, duration: 1020, meta: createSingleWispyLineMeta(this.sendBackTraces.size * 3 + i + 60) });
         });
     }
 
     /** v16 `sendBackToDesignArena` canvas half: clear downstream, send the return arc. */
     returnToDesign(designModels: string[], onDone: () => void): void {
+        this.activeLights = [];
+        this.pendingLights = [];
+        this.clearSendBacks();
         this.edges.forEach((e) => { if (e.from !== "idea") e.progress = 0; });
         this.nodes.forEach((n) => {
             if (n.stage !== "idea" && n.stage !== "design") {
@@ -206,8 +279,16 @@ export class StageCanvas {
         };
     }
 
+    private clearSendBacks(): void {
+        this.sendBackArcs = [];
+        this.sendBackTraces.clear();
+        this.suppressedEdges.clear();
+    }
+
     reset(): void {
         this.activeLights = [];
+        this.pendingLights = [];
+        this.clearSendBacks();
         this.returnArcLight = null;
         this.persistentReturnArcs = 0;
         this.iteration = 1;
@@ -274,9 +355,9 @@ export class StageCanvas {
         return { x, y: baseY + envelope * gentleWave };
     }
 
-    private returnArcSinglePoint(pStart: { x: number; y: number }, pEnd: { x: number; y: number }, u: number, meta: WispMeta) {
-        const cp1 = { x: pStart.x - (pStart.x - pEnd.x) * 0.25, y: this.ch * 0.92 };
-        const cp2 = { x: pEnd.x + (pStart.x - pEnd.x) * 0.25, y: this.ch * 0.92 };
+    private returnArcSinglePoint(pStart: { x: number; y: number }, pEnd: { x: number; y: number }, u: number, meta: WispMeta, depthY = this.ch * 0.92) {
+        const cp1 = { x: pStart.x - (pStart.x - pEnd.x) * 0.25, y: depthY };
+        const cp2 = { x: pEnd.x + (pStart.x - pEnd.x) * 0.25, y: depthY };
         const inv = 1 - u;
         const x = inv * inv * inv * pStart.x + 3 * inv * inv * u * cp1.x + 3 * inv * u * u * cp2.x + u * u * u * pEnd.x;
         const y = inv * inv * inv * pStart.y + 3 * inv * inv * u * cp1.y + 3 * inv * u * u * cp2.y + u * u * u * pEnd.y;
@@ -358,7 +439,7 @@ export class StageCanvas {
 
     private readonly animationLoop = (now: number) => {
         const ctx = this.ctx;
-        const { stage, editingStageKey, designModels, selectedNodeId } = this.inputs();
+        const { stage, editingStageKey, designModels, selectedNodeId, fixingNodeIds, verifyLabel } = this.inputs();
         this.frameTick++;
         const pal = this.getPalette();
         ctx.clearRect(0, 0, this.cw, this.ch);
@@ -448,6 +529,43 @@ export class StageCanvas {
             }
         }
 
+        // 3c. Verify → track loop-backs: the same return arc, looping just under its two nodes.
+        const loopDepth = (a: { y: number }, b: { y: number }) => Math.min(this.ch * 0.95, Math.max(a.y, b.y) + this.ch * 0.22);
+        for (const [key, trace] of this.sendBackTraces) {
+            if (this.sendBackArcs.some((x) => `${x.from}>${x.to}` === key)) continue;
+            const a = this.find(trace.from);
+            const b = this.find(trace.to);
+            if (!a || !b) continue;
+            const pA = this.ptOf(a);
+            const pB = this.ptOf(b);
+            this.drawSingleFuzzyWhiteLine((u) => this.returnArcSinglePoint(pA, pB, u, trace.meta, loopDepth(pA, pB)), trace.meta, 1, pal, 0.25);
+        }
+        for (let i = this.sendBackArcs.length - 1; i >= 0; i--) {
+            const arc = this.sendBackArcs[i];
+            if (!arc) continue;
+            const a = this.find(arc.from);
+            const b = this.find(arc.to);
+            if (!a || !b) {
+                this.sendBackArcs.splice(i, 1);
+                continue;
+            }
+            if (!arc.startTime) arc.startTime = now;
+            const raw = Math.min(1, (now - arc.startTime) / arc.duration);
+            const eased = easeInOutCubic(raw);
+            const pA = this.ptOf(a);
+            const pB = this.ptOf(b);
+            const depth = loopDepth(pA, pB);
+            this.drawSingleFuzzyWhiteLine((u) => this.returnArcSinglePoint(pA, pB, u, arc.meta, depth), arc.meta, eased, pal, 0.9);
+            this.drawTravellingWispHead(this.returnArcSinglePoint(pA, pB, eased, arc.meta, depth), [], pal);
+            if (raw >= 1) {
+                // The rejected track glows while it fixes.
+                b.lit = true;
+                b.current = true;
+                this.sendBackTraces.set(`${arc.from}>${arc.to}`, { from: arc.from, to: arc.to, meta: arc.meta });
+                this.sendBackArcs.splice(i, 1);
+            }
+        }
+
         // 4. Draw Each Chosen Connection as ONE Single Fuzzy Wispy White Line!
         this.edges.forEach((e) => {
             if (e.progress <= 0) return;
@@ -494,6 +612,24 @@ export class StageCanvas {
                 ctx.strokeStyle = rgb(pal.fg, ring);
                 ctx.lineWidth = 1;
                 ctx.stroke();
+            }
+            if (n.lit && fixingNodeIds.includes(n.id)) {
+                // Sent back by the verifier and fixing: a slow breathing halo.
+                const breath = 0.5 + 0.5 * Math.sin(this.frameTick * 0.05);
+                const outer = r * (2.6 + 1.4 * breath);
+                const pulse = ctx.createRadialGradient(p.x, p.y, r * 0.6, p.x, p.y, outer);
+                pulse.addColorStop(0, rgb(pal.orb, 0.16 + 0.14 * breath));
+                pulse.addColorStop(1, rgb(pal.orb, 0));
+                ctx.fillStyle = pulse;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, outer, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            if (n.lit && n.stage === "verify" && verifyLabel) {
+                ctx.font = "400 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+                ctx.textAlign = "center";
+                ctx.fillStyle = rgb(pal.fg, 0.48 * n.revealAlpha);
+                ctx.fillText(verifyLabel, p.x, p.y + r + 37);
             }
             if (n.lit && n.model) {
                 let text = n.model;

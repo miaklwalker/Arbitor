@@ -10,17 +10,28 @@ import {
     spawnHandleToAcpTransport,
 } from "@tanstack/ai-acp";
 import { claudeCodeText } from "@tanstack/ai-claude-code";
+import { openaiText } from "@tanstack/ai-openai";
 import { defineSandbox, withApprovalContinuation, withSandbox } from "@tanstack/ai-sandbox";
 import { localProcessSandbox } from "@tanstack/ai-sandbox-local-process";
 import type { z } from "zod";
 import { type ModelInfo, modelByKey } from "#shared/models.ts";
 import type { PermissionBroker } from "./broker.ts";
-import { ARBITER_POLICY, classifyAcpRequest, classifyClaudeRequest, commandOf } from "./policy.ts";
+import { ARBITER_POLICY, classifyAcpRequest, classifyClaudeRequest, commandOf, outsideScope, pathsOf, shellScopeMiss, type WriteScope } from "./policy.ts";
 import { nodeForRole } from "./nodes.ts";
 import type { RunHub } from "./run-hub.ts";
 import { withSessionModel } from "./session-model.ts";
 
 /** Claude Code's and Antigravity's usage-limit messages. */
+/**
+ * True when a whole reply is just a usage-limit notice ("⚠ Individual quota
+ * reached… Resets in 87h"): short, no tool calls. A real answer that merely
+ * mentions quotas has tool calls or length.
+ */
+export function isLimitReply(reply: string, toolCalls: number): boolean {
+    const r = reply.trim();
+    return toolCalls === 0 && r.length > 0 && r.length < 500 && /quota (reached|exceeded)|usage limit|hit your limit|limit reached|out of (usage|credits)/i.test(r);
+}
+
 export const LIMIT = /usage limit|hit your limit|limit reached|quota|rate.?limit|resets? (at|in)|\b429\b|resource.?exhausted/i;
 
 export class QuotaError extends Error {
@@ -46,6 +57,8 @@ export interface AgentCall<S extends z.ZodType | undefined = undefined> {
     schema?: S;
     /** Continue an earlier session of this agent (verify loops, restarts). */
     resumeSessionId?: string;
+    /** Clean-room tracks may only write their task's files (see WriteScope). */
+    writeScope?: WriteScope;
     signal?: AbortSignal;
 }
 
@@ -62,7 +75,7 @@ interface PendingApproval {
     title: string;
 }
 
-const SCRUB = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+const SCRUB = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"];
 const PASS = [
     "USER", "HOME", "PATH", "LANG", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "CLAUDE_CODE_OAUTH_TOKEN",
     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE",
@@ -86,7 +99,7 @@ export class AgentRuntime {
     ): Promise<AgentResult<S extends z.ZodType ? z.infer<S> : undefined>> {
         const model = modelByKey(call.modelKey);
         const threadId = `${call.featureId}:${call.role}:${randomUUID().slice(0, 8)}`;
-        let sessionId = call.resumeSessionId;
+        let sessionId = model.provider === "openai" ? undefined : call.resumeSessionId;
         let messages: Array<ModelMessage | Record<string, unknown>> = [{ role: "user", content: call.prompt }];
         let text = "";
         let data: unknown;
@@ -99,6 +112,8 @@ export class AgentRuntime {
             this.hub.start(runId, threadId, call.label, { featureId: call.featureId, nodeId: nodeForRole(call.role, model.key) });
             const pending: PendingApproval[] = [];
             let error: string | undefined;
+            let toolCalls = 0;
+            const roundStart = text.length;
             try {
                 const stream = chat({
                     adapter: this.adapterFor(model, call),
@@ -110,13 +125,14 @@ export class AgentRuntime {
                     ...(call.schema ? { outputSchema: call.schema } : {}),
                     ...(sessionId ? { modelOptions: { sessionId } } : {}),
                     ...(call.signal ? { abortController: abortFrom(call.signal) } : {}),
-                    middleware: [withSandbox(this.sandboxFor(call.cwd))],
+                    ...(model.provider === "openai" ? {} : { middleware: [withSandbox(this.sandboxFor(call.cwd))] }),
                 } as unknown as Parameters<typeof chat>[0]) as unknown as AsyncIterable<Record<string, unknown>>;
 
                 for await (const chunk of stream) {
                     this.hub.push(runId, chunk);
                     const type = chunk.type;
                     if (type === "TEXT_MESSAGE_CONTENT" && typeof chunk.delta === "string") text += chunk.delta;
+                    else if (type === "TOOL_CALL_START") toolCalls++;
                     else if (type === "RUN_ERROR") {
                         error = errorMessage(chunk.error ?? chunk);
                         console.error(`[agent] ${call.label} RUN_ERROR`, JSON.stringify(chunk).slice(0, 2000));
@@ -144,6 +160,8 @@ export class AgentRuntime {
                 this.hub.end(runId);
             }
 
+            // Antigravity reports a spent quota as an ordinary reply and a clean finish.
+            if (!error && isLimitReply(text.slice(roundStart), toolCalls)) error = text.slice(roundStart).trim();
             if (error) {
                 if (LIMIT.test(error)) throw new QuotaError(model.key, `${model.label} hit its usage limit: ${error}`);
                 throw new Error(`${call.label} failed: ${error}`);
@@ -184,8 +202,21 @@ export class AgentRuntime {
     }
 
     private adapterFor(model: ModelInfo, call: AgentCall<z.ZodType | undefined>) {
+        if (model.provider === "openai") {
+            if (!call.role.startsWith("design:") && call.role !== "behavior") {
+                throw new Error("OpenAI is available for Design and Behavior.");
+            }
+            if (!process.env.OPENAI_API_KEY?.trim()) {
+                throw new Error("Set OPENAI_API_KEY in the environment that launches Arbiter to use OpenAI.");
+            }
+            return openaiText(model.modelId as Parameters<typeof openaiText>[0]);
+        }
         if (model.provider === "claude-code") {
             const adapter = claudeCodeText(model.modelId as never, {
+                // Claude Code streams thinking events with empty text unless
+                // thinking summaries are on; the run inspector shows them.
+                // (The adapter splits this on spaces into argv, no shell.)
+                claudeExecutable: `claude --settings ${CLAUDE_SETTINGS}`,
                 authMode: "host",
                 permissionMode: "default",
                 settingSources: ["project", "local"],
@@ -213,17 +244,20 @@ export class AgentRuntime {
     private async decideClaude(request: ClaudePermissionRequest, call: AgentCall<z.ZodType | undefined>): Promise<ClaudePermissionAnswer> {
         const toolName = request.tool_name ?? "tool";
         const input = (request.input ?? {}) as Record<string, unknown>;
-        const decision = classifyClaudeRequest(toolName, input, call.cwd);
-        if (decision === "allow") return { behavior: "allow", updatedInput: input };
-        if (decision === "deny") return { behavior: "deny", message: "Blocked by Arbiter's policy. Don't retry it; find another way." };
+        const decision = classifyClaudeRequest(toolName, input, call.cwd, ARBITER_POLICY, call.writeScope);
         const command = typeof input.command === "string" ? input.command : undefined;
+        const stray = toolName === "Bash" && command && call.writeScope
+            ? shellScopeMiss(command, call.cwd, call.writeScope)
+            : scopeMiss({ rawInput: input }, call);
+        if (decision === "allow") return { behavior: "allow", updatedInput: input };
+        if (decision === "deny") return { behavior: "deny", message: stray.length ? scopeDenial(stray, call) : "Blocked by Arbiter's policy. Don't retry it; find another way." };
         const target = ["file_path", "notebook_path", "path", "url"].map((k) => input[k]).find((v): v is string => typeof v === "string");
         const allow = await this.broker.request({
             featureId: call.featureId,
             agent: call.label,
             key: `${toolName}:${command ?? target ?? JSON.stringify(input).slice(0, 200)}`,
-            title: command ? `Run: ${command}` : `${toolName}${target ? ` ${target}` : ""}`,
-            ...(command && target ? { detail: target } : {}),
+            title: stray.length ? `Write outside this task's files: ${stray.join(", ")}` : command ? `Run: ${command}` : `${toolName}${target ? ` ${target}` : ""}`,
+            ...(stray.length ? { detail: `The task reserved ${call.writeScope?.patterns.join(", ") || "no files"}.` } : command && target ? { detail: target } : {}),
         });
         return allow ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "Declined in Arbiter. Continue without it." };
     }
@@ -237,11 +271,16 @@ export class AgentRuntime {
             return { outcome: "cancelled" };
         };
         const toolCall = request.toolCall as Parameters<typeof classifyAcpRequest>[0];
-        const decision = classifyAcpRequest(toolCall, call.cwd);
+        const decision = classifyAcpRequest(toolCall, call.cwd, ARBITER_POLICY, call.writeScope);
         if (decision === "allow") return pick(["allow_once", "allow_always"]);
         if (decision === "deny") return pick(["reject_once", "reject_always"]);
         const command = commandOf(toolCall);
-        const title = command ? `Run: ${command}` : (request.toolCall.title ?? "Approve action");
+        const stray = toolCall.kind === "edit" || toolCall.kind === "move" || toolCall.kind === "delete"
+            ? scopeMiss(toolCall, call)
+            : toolCall.kind === "execute" && command && call.writeScope
+                ? shellScopeMiss(command, call.cwd, call.writeScope)
+                : [];
+        const title = stray.length ? `Write outside this task's files: ${stray.join(", ")}` : command ? `Run: ${command}` : (request.toolCall.title ?? "Approve action");
         const allow = await this.broker.request({
             featureId: call.featureId,
             agent: call.label,
@@ -259,6 +298,22 @@ async function openAgyTransport(ctx: AcpHarnessContext, modelId: string, log: (m
     const stream = withSessionModel(ndJsonStream(bytes.writable, bytes.readable), modelId, (m) => log(`[agy] ${m}`));
     return { kind: "stream", stream: stream as never, dispose: () => bytes.kill(), stderrTail: bytes.stderrTail };
 }
+
+/** The written paths a tool call has outside its track's write scope. */
+function scopeMiss(toolCall: Parameters<typeof pathsOf>[0], call: AgentCall<z.ZodType | undefined>): string[] {
+    return call.writeScope ? outsideScope(pathsOf(toolCall), call.cwd, call.writeScope) : [];
+}
+
+function scopeDenial(stray: string[], call: AgentCall<z.ZodType | undefined>): string {
+    return `You may only write ${call.writeScope?.patterns.join(", ")} in this clean-room track; ${stray.join(", ")} is outside it. Write tests against the spec's interface without creating implementation files or stubs.`;
+}
+
+/**
+ * Settings for every Claude agent. They ride in `claudeExecutable`, which the
+ * adapter splits on spaces, so the JSON must contain no whitespace.
+ */
+const CLAUDE_SETTINGS = JSON.stringify({ showThinkingSummaries: true });
+if (/\s/.test(CLAUDE_SETTINGS)) throw new Error("CLAUDE_SETTINGS must not contain whitespace (it is split into argv).");
 
 /** What Claude Code sends its `--permission-prompt-tool`, and what it expects back. */
 interface ClaudePermissionRequest {

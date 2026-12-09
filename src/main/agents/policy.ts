@@ -1,4 +1,5 @@
 import path from "node:path";
+import { matches } from "../workspace/reservations.ts";
 import { defineSandboxPolicy, evaluateCommand, type PolicyDecision, type SandboxPolicy } from "@tanstack/ai-sandbox";
 
 /**
@@ -9,7 +10,7 @@ import { defineSandboxPolicy, evaluateCommand, type PolicyDecision, type Sandbox
 export const ARBITER_POLICY: SandboxPolicy = defineSandboxPolicy({
     commands: {
         allow: [
-            "ls*", "pwd", "cat *", "head *", "tail *", "wc *", "grep *", "rg *", "find *", "echo *", "sed -n*", "diff *", "tree*",
+            "ls*", "pwd", "cat *", "head*", "tail*", "wc*", "sort*", "uniq*", "cut *", "tr *", "grep *", "rg *", "find *", "echo *", "sed -n*", "diff *", "tree*",
             "which *", "mkdir *", "touch *", "cp *", "mv *",
             "git status*", "git diff*", "git log*", "git show*", "git add*", "git commit*", "git branch*", "git rev-parse*", "git ls-files*",
             "npm test*", "npm run *", "npm ci*", "npx vitest*", "npx tsc*", "npx biome*", "npx eslint*", "npx prettier*", "npx playwright test*",
@@ -42,17 +43,20 @@ const WRITE_KINDS = new Set(["edit", "move", "delete"]);
  * Decides an ACP (`agy acp`) permission request. ACP requests carry paths, so
  * unlike Claude Code's prompt tool we can also escalate anything outside `root`.
  */
-export function classifyAcpRequest(toolCall: AcpToolCallLike, root: string, policy: SandboxPolicy = ARBITER_POLICY): PolicyDecision {
+export function classifyAcpRequest(toolCall: AcpToolCallLike, root: string, policy: SandboxPolicy = ARBITER_POLICY, scope?: WriteScope): PolicyDecision {
     const paths = collectPaths(toolCall);
     if (paths.some((p) => !isInside(root, p))) return toolCall.kind && READ_KINDS.has(toolCall.kind) ? "allow" : "ask";
 
     const kind = toolCall.kind ?? "other";
     if (READ_KINDS.has(kind)) return "allow";
-    if (WRITE_KINDS.has(kind)) return kind === "delete" ? "ask" : (policy.capabilities?.fileWrite ?? policy.default ?? "ask");
+    if (WRITE_KINDS.has(kind)) {
+        if (scope && outsideScope(paths, root, scope).length) return scope.outside;
+        return kind === "delete" ? "ask" : (policy.capabilities?.fileWrite ?? policy.default ?? "ask");
+    }
     if (kind === "fetch") return policy.capabilities?.network ?? policy.default ?? "ask";
     if (kind === "execute") {
         const command = commandOf(toolCall);
-        return command ? evaluateShell(command, root, policy) : "ask";
+        return command ? evaluateShell(command, root, policy, scope) : "ask";
     }
     return policy.default ?? "ask";
 }
@@ -71,8 +75,27 @@ const CLAUDE_KINDS: Record<string, string> = {
  * The request carries the tool's input, so paths and commands get the same
  * checks as an ACP request.
  */
-export function classifyClaudeRequest(toolName: string, input: unknown, root: string, policy: SandboxPolicy = ARBITER_POLICY): PolicyDecision {
-    return classifyAcpRequest({ title: toolName, kind: CLAUDE_KINDS[toolName] ?? "other", rawInput: input }, root, policy);
+export function classifyClaudeRequest(toolName: string, input: unknown, root: string, policy: SandboxPolicy = ARBITER_POLICY, scope?: WriteScope): PolicyDecision {
+    return classifyAcpRequest({ title: toolName, kind: CLAUDE_KINDS[toolName] ?? "other", rawInput: input }, root, policy, scope);
+}
+
+/**
+ * Which files a clean-room track may write (its task's reservation), and what
+ * happens to a write elsewhere: the build track asks, the test track is denied.
+ */
+export interface WriteScope {
+    patterns: string[];
+    outside: "ask" | "deny";
+}
+
+/** The written paths (relative to `root`) that fall outside the scope. */
+export function outsideScope(paths: string[], root: string, scope: WriteScope): string[] {
+    return paths.map((p) => path.relative(path.resolve(root), path.resolve(root, p))).filter((rel) => !scope.patterns.some((pattern) => matches(pattern, rel)));
+}
+
+/** The paths a tool call touches, for messages. */
+export function pathsOf(toolCall: AcpToolCallLike): string[] {
+    return collectPaths(toolCall);
 }
 
 /**
@@ -81,25 +104,88 @@ export function classifyClaudeRequest(toolName: string, input: unknown, root: st
  * substitution can hide anything, and redirecting into a file outside `root`
  * is a write there, so both ask.
  */
-export function evaluateShell(line: string, root: string, policy: SandboxPolicy = ARBITER_POLICY): PolicyDecision {
-    if (/\$\(|`/.test(line)) return worst("ask", evaluateSegments(line, root, policy));
-    return evaluateSegments(line, root, policy);
+export function evaluateShell(line: string, root: string, policy: SandboxPolicy = ARBITER_POLICY, scope?: WriteScope): PolicyDecision {
+    if (/\$\(|`/.test(line)) return worst("ask", evaluateSegments(line, root, policy, scope).decision);
+    return evaluateSegments(line, root, policy, scope).decision;
 }
 
-function evaluateSegments(line: string, root: string, policy: SandboxPolicy): PolicyDecision {
+/** Targets a shell line writes inside `root` that fall outside `scope`, for messages. */
+export function shellScopeMiss(line: string, root: string, scope: WriteScope): string[] {
+    return evaluateSegments(line, root, ARBITER_POLICY, scope).missed;
+}
+
+/** Commands that only read: the only ones that pass without asking once a line has left the worktree. */
+const READ_ONLY = /^(ls|pwd|cat|head|tail|wc|grep|rg|find|echo|sed -n|diff|tree|which|sort|uniq|cut|tr|git (status|diff|log|show|rev-parse|ls-files))(\s|$)/;
+/** Commands whose path arguments are where they write. */
+const PATH_WRITERS = /^(cp|mv|touch|mkdir|rm)\s/;
+
+function evaluateSegments(
+    line: string,
+    root: string,
+    policy: SandboxPolicy,
+    scope?: WriteScope,
+): { decision: PolicyDecision; missed: string[] } {
+    const top = path.resolve(root);
+    // Where the line is running, as `cd` moves it; null once it can't be known ($VAR, ~).
+    let cwd: string | null = top;
+    const inside = (target: string) => cwd !== null && !/[$~]/.test(target) && isInside(top, path.resolve(cwd, target));
+    const missed: string[] = [];
+    const checkScope = (target: string): PolicyDecision => {
+        if (!scope || !inside(target) || cwd === null) return "allow";
+        const miss = outsideScope([path.resolve(cwd, target)], top, scope);
+        if (miss.length === 0) return "allow";
+        for (const m of miss) if (!missed.includes(m)) missed.push(m);
+        return scope.outside;
+    };
+
     let result: PolicyDecision = "allow";
     for (const raw of splitShell(line)) {
         const segment = raw.replace(/^(\s*[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, "").trim();
         if (!segment) continue;
         for (const target of redirectTargets(segment)) {
-            if (target !== "/dev/null" && !target.startsWith("&") && !isInside(root, target)) result = worst(result, "ask");
+            if (target === "/dev/null" || target.startsWith("&")) continue;
+            if (!inside(target)) result = worst(result, "ask");
+            else result = worst(result, checkScope(target));
         }
         const bare = segment.replace(/\s*\d*>>?\s*(?:&\d+|"[^"]*"|'[^']*'|\S+)/g, "").trim();
-        if (/^cd(\s|$)/.test(bare)) continue;
-        result = worst(result, evaluateCommand(bare, policy));
-        if (result === "deny") return "deny";
+        const cd = /^cd(?:\s+(.*))?$/.exec(bare);
+        if (cd) {
+            const target = unquote(cd[1]?.trim() ?? "");
+            cwd = !target || /[$~]/.test(target) || cwd === null ? null : path.resolve(cwd, target);
+            continue;
+        }
+        let decision = evaluateCommand(bare, policy);
+        // Outside the worktree only reading is automatic: `cd ../main && git commit` asks.
+        if (decision === "allow" && (cwd === null || !isInside(top, cwd)) && !READ_ONLY.test(bare)) decision = "ask";
+        if (PATH_WRITERS.test(bare)) {
+            const targets = writeArgsOf(bare);
+            if (decision === "allow" && targets.some((a) => !inside(a))) decision = "ask";
+            for (const target of targets) decision = worst(decision, checkScope(target));
+        }
+        if (decision === "allow" && /^find\s/.test(bare) && /\s-(exec|execdir|ok|okdir|delete|fprint\w*)(\s|$)/.test(bare)) decision = "ask";
+        // No early return on deny: later segments' stray targets still go in `missed`.
+        result = worst(result, decision);
     }
-    return result;
+    return { decision: result, missed };
+}
+
+/** Path targets written/modified by `cp`, `mv`, `touch`, `mkdir`, or `rm`. */
+function writeArgsOf(command: string): string[] {
+    const args = argsOf(command);
+    if (/^cp\s/.test(command) && !/\s-t(\s|$)/.test(command) && args.length >= 2) {
+        const dest = args[args.length - 1];
+        return dest ? [dest] : [];
+    }
+    return args;
+}
+
+/** The non-flag arguments after the command word. */
+function argsOf(command: string): string[] {
+    return (command.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).slice(1).filter((a) => !a.startsWith("-")).map(unquote);
+}
+
+function unquote(s: string): string {
+    return s.replace(/^["']|["']$/g, "");
 }
 
 /** Splits on unquoted `&&`, `||`, `;`, `|`, `&` and newlines. */
