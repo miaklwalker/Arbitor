@@ -13,6 +13,7 @@ import { activeBackgroundJobs } from "./background-runs.ts";
 import { isWide, ModalBody } from "./modal.tsx";
 import { CaptureIdea } from "./saved-ideas.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
+import { BRAND_CLASS, CONTROLS_CLASS, HEADER_CLASS, STATUS_CLASS } from "./header-layout.ts";
 
 import { STAGE_DESCRIPTIONS, ModelGroups } from "./stage-details.tsx";
 
@@ -240,25 +241,25 @@ export function App() {
     return (
         <>
             {/* v9 Constellation Logo & Monospace Header */}
-            <header className="relative z-30 max-w-6xl w-full mx-auto px-5 sm:px-8 pt-5 pb-2 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
-                <div className="flex items-center gap-3">
-                    <div className="flex items-center gap-2.5">
-                        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="text-[var(--foreground)]" aria-hidden="true">
-                            <circle cx="2.2" cy="8" r="1.7" fill="currentColor" />
-                            <circle cx="6.2" cy="4.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
-                            <circle cx="6.2" cy="11.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
-                            <circle cx="10.4" cy="3.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
-                            <circle cx="10.4" cy="8" r="1.4" fill="currentColor" fillOpacity="0.88" />
-                            <circle cx="10.4" cy="12.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
-                            <circle cx="14" cy="8" r="1.7" fill="currentColor" />
-                        </svg>
-                        <span className="font-semibold tracking-[0.14em] uppercase">Arbiter</span>
-                    </div>
+            <header className={HEADER_CLASS}>
+                <div className={BRAND_CLASS}>
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="text-[var(--foreground)]" aria-hidden="true">
+                        <circle cx="2.2" cy="8" r="1.7" fill="currentColor" />
+                        <circle cx="6.2" cy="4.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
+                        <circle cx="6.2" cy="11.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
+                        <circle cx="10.4" cy="3.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
+                        <circle cx="10.4" cy="8" r="1.4" fill="currentColor" fillOpacity="0.88" />
+                        <circle cx="10.4" cy="12.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
+                        <circle cx="14" cy="8" r="1.7" fill="currentColor" />
+                    </svg>
+                    <span className="font-semibold tracking-[0.14em] uppercase">Arbiter</span>
+                </div>
+                <div className={STATUS_CLASS}>
                     <span className="text-[var(--muted-foreground)] opacity-35">/</span>
                     <span className="font-mono text-[var(--muted-foreground)]">{view.status}</span>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-4 font-mono text-xs text-[var(--muted-foreground)]">
+                <div className={CONTROLS_CLASS}>
                     {!onboarding ? (
                         <details className="relative">
                             <summary className="cursor-pointer hover:text-[var(--foreground)]">
