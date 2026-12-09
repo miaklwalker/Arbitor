@@ -202,7 +202,7 @@ export type ModalView =
     | OnboardingView
     | { kind: "idea"; prompt: string; project: string | null; followUpIdea?: string; completedReview?: boolean; reviewHasProposal?: boolean; savedCount?: number; saved?: boolean; saveError?: string }
     | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; error?: string }
-    | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string }
+    | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string; /** Models that failed and have no prototypes here. */ failedModels?: string[] }
     | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
     | { kind: "behaviorAnswers"; specModel: string; protoName: string; items: BehaviorItem[] }
     | {

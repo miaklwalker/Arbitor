@@ -166,6 +166,13 @@ interface Checkpoint {
     designModels: string[];
     /** When set, only these Design model keys re-run while other design nodes keep their prototypes. */
     designTargets?: string[];
+    /**
+     * Models that already returned prototypes in the current Design Arena round, saved as each
+     * one finishes so a retry or a resume after a pause reruns only the models still missing.
+     */
+    designDone?: { iteration: number; results: { slot: string; key: string; prototypes: { name: string; pitch: string; html: string }[] }[] };
+    /** Models whose prototypes are missing from the arena because they failed, even after fallbacks. */
+    designFailed?: string[];
     prototypes: Prototype[];
     pickedProtoId?: string;
     revisionFeedback: string;
@@ -941,8 +948,14 @@ export class Orchestrator {
                 const model = MODELS.find((model) => model.key === key);
                 return model && !this.disabledProviders.has(model.provider);
             });
-            const slots = f.designTargets?.length ? targets : enabledSlots.length ? enabledSlots : targets.slice(0, 1);
-            const results = await Promise.all(
+            const allSlots = f.designTargets?.length ? targets : enabledSlots.length ? enabledSlots : targets.slice(0, 1);
+            // Keep what finished in an earlier attempt at this round; run only the models still missing.
+            if (f.designDone && f.designDone.iteration !== f.iteration) f.designDone = undefined;
+            const done = f.designDone ?? { iteration: f.iteration, results: [] };
+            f.designDone = done;
+            const finished = new Set(done.results.map((r) => r.slot));
+            const slots = allSlots.filter((slot) => !finished.has(slot));
+            const settled = await Promise.allSettled(
                 slots.map((slotKey) => {
                     const slotIndex = f.designModels.indexOf(slotKey);
                     const { system, prompt } = P.designPrompt({ idea: f.idea, repo: f.repo, feedback: f.revisionFeedback, previous });
@@ -957,19 +970,31 @@ export class Orchestrator {
                             this.push();
                         }
                         const result = await this.runHandoff(f, "design", { featureId: f.id, role: `design:${key}`, label: `${key} · design`, modelKey: key, cwd: scratch, system: withTasteGuidance(system, notes), prompt, schema: P.prototypesSchema, signal: this.abort.signal });
-                        return { key, prototypes: result.data.prototypes };
+                        done.results.push({ slot: slotKey, key, prototypes: result.data.prototypes });
+                        this.checkpoint();
+                        return key;
                     });
                 }),
             );
+            const failures = settled.flatMap((outcome, i) => (outcome.status === "rejected" ? [{ slot: slots[i]!, error: outcome.reason as unknown }] : []));
+            // Stopping, or a usage pause, ends the round; whatever finished is kept for when it continues.
+            const pause = failures.find(({ error }) => error instanceof QuotaPauseError);
+            if (this.abort.signal.aborted || pause) throw pause?.error ?? failures[0]?.error;
+            // A model that failed for good: show what the others made, unless nothing came back at all.
+            if (failures.length && !done.results.length) throw failures[0]!.error;
+            for (const { slot, error } of failures) this.d.log(`[orchestrator] Design Arena: ${slot} failed and was left out: ${error instanceof Error ? error.message : String(error)}`);
+            const results = done.results;
             const generated = results.flatMap(({ key: modelKey, prototypes }) =>
                 prototypes.map((p) => ({ id: randomUUID().slice(0, 8), tag: "", name: p.name, pitch: p.pitch, html: p.html, modelKey })),
             );
-            const replaced = new Set([...slots, ...results.map(({ key }) => key)]);
+            const replaced = new Set([...allSlots.filter((slot) => !failures.some((x) => x.slot === slot)), ...results.map(({ key }) => key)]);
             const combined = f.designTargets?.length ? [...f.prototypes.filter((p) => !replaced.has(p.modelKey)), ...generated] : generated;
             f.prototypes = combined.map((p, idx) => ({ ...p, tag: String(idx + 1).padStart(2, "0") }));
             if (f.pickedProtoId && !f.prototypes.some((p) => p.id === f.pickedProtoId)) f.pickedProtoId = undefined;
             f.designTargets = undefined;
             f.fixingNodes = undefined;
+            f.designDone = undefined;
+            f.designFailed = failures.length ? failures.map(({ slot }) => slot) : undefined;
             this.artifact(f, "prototype", f.prototypes);
             f.stage = "design";
             this.waiting(f.iteration > 1 ? "design arena · revised prototypes" : "design arena · choose prototype");
@@ -979,7 +1004,7 @@ export class Orchestrator {
 
     private showDesign(): void {
         const f = this.need();
-        this.modal = { kind: "design", prototypes: f.prototypes, modelCount: new Set(f.prototypes.map((prototype) => prototype.modelKey)).size, revisionFeedback: f.revisionFeedback };
+        this.modal = { kind: "design", prototypes: f.prototypes, modelCount: new Set(f.prototypes.map((prototype) => prototype.modelKey)).size, revisionFeedback: f.revisionFeedback, ...(f.designFailed?.length ? { failedModels: f.designFailed } : {}) };
         this.push();
     }
 

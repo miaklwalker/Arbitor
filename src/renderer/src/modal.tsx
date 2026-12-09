@@ -183,6 +183,11 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                 {modal.revisionFeedback ? (
                     <span className="text-xs font-mono px-2.5 py-1 rounded-full quiet-box text-[var(--foreground)]">revision: "{modal.revisionFeedback}"</span>
                 ) : null}
+                {modal.failedModels?.length ? (
+                    <span role="status" className="text-xs font-mono text-[var(--muted-foreground)]">
+                        {modal.failedModels.join(", ")} failed; showing the other models' prototypes
+                    </span>
+                ) : null}
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                 {visible.map((p) => (
