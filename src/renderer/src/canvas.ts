@@ -6,6 +6,7 @@
  */
 import type { StageKey, TrackNode } from "#shared/contract.ts";
 import type { StageConfigs } from "#shared/models.ts";
+import { nodePhase, rippleTelemetry } from "./active-nodes.ts";
 
 export const STAGES: Array<{ key: StageKey; title: string; x: number }> = [
     { key: "idea", title: "Idea", x: 0.06 },
@@ -43,8 +44,8 @@ export interface CanvasInputs {
     designModels: string[];
     /** The node whose agent runs the inspector is showing. */
     selectedNodeId: string | null;
-    /** Track nodes re-running on the verifier's findings; they breathe until done. */
-    fixingNodeIds: string[];
+    activeNodeIds: string[];
+    waitingNodeIds?: string[];
     /** Quiet line under the verify node, e.g. "round 2/3". */
     verifyLabel: string | null;
 }
@@ -84,6 +85,11 @@ export class StageCanvas {
     private cw = 1000;
     private ch = 540;
     private frameTick = 0;
+    private readonly reducedMotionQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    private prefersReducedMotion = this.reducedMotionQuery?.matches ?? false;
+    private readonly onReducedMotion = (event: MediaQueryListEvent) => {
+        this.prefersReducedMotion = event.matches;
+    };
     private nodes: GraphNode[] = [];
     private edges: Edge[] = [];
     private activeLights: Light[] = [];
@@ -124,6 +130,7 @@ export class StageCanvas {
         canvas.addEventListener("mousemove", this.onMouseMove);
         canvas.addEventListener("click", this.onClick);
         window.addEventListener("themechange", this.onTheme);
+        this.reducedMotionQuery?.addEventListener?.("change", this.onReducedMotion);
         this.resize();
         this.raf = requestAnimationFrame(this.animationLoop);
     }
@@ -134,6 +141,7 @@ export class StageCanvas {
         this.canvas.removeEventListener("mousemove", this.onMouseMove);
         this.canvas.removeEventListener("click", this.onClick);
         window.removeEventListener("themechange", this.onTheme);
+        this.reducedMotionQuery?.removeEventListener?.("change", this.onReducedMotion);
     }
 
     // ── graph ────────────────────────────────────────────────────────────────
@@ -467,7 +475,7 @@ export class StageCanvas {
 
     private readonly animationLoop = (now: number) => {
         const ctx = this.ctx;
-        const { stage, editingStageKey, designModels, selectedNodeId, fixingNodeIds, verifyLabel } = this.inputs();
+        const { stage, editingStageKey, designModels, selectedNodeId, activeNodeIds, waitingNodeIds, verifyLabel } = this.inputs();
         this.frameTick++;
         const pal = this.getPalette();
         ctx.clearRect(0, 0, this.cw, this.ch);
@@ -607,14 +615,38 @@ export class StageCanvas {
             const p = this.ptOf(n);
             const r = n.lit ? 9.0 : n.pinned ? 6.0 : 4.8;
             if (n.lit && n.revealAlpha < 1) n.revealAlpha = Math.min(1, n.revealAlpha + 0.06);
+            const active = n.lit && activeNodeIds.includes(n.id);
+            const waiting = n.lit && !active && waitingNodeIds?.includes(n.id);
+            const telemetry = active
+                ? rippleTelemetry(this.frameTick * 0.016, r, nodePhase(n.id), 1, this.prefersReducedMotion)
+                : null;
             if (n.lit) {
-                const halo = ctx.createRadialGradient(p.x, p.y, r * 0.4, p.x, p.y, r * 2.3);
-                halo.addColorStop(0, rgb(pal.orb, 0.24));
+                const haloRadius = telemetry?.haloRadius ?? r * (waiting ? 2.5 : 2.3);
+                const haloAlpha = telemetry ? telemetry.haloAlpha * n.revealAlpha
+                    : waiting ? 0.26 * n.revealAlpha : 0.24;
+                const halo = ctx.createRadialGradient(p.x, p.y, r * 0.4, p.x, p.y, haloRadius);
+                halo.addColorStop(0, rgb(pal.orb, haloAlpha));
                 halo.addColorStop(1, rgb(pal.orb, 0));
                 ctx.fillStyle = halo;
                 ctx.beginPath();
-                ctx.arc(p.x, p.y, r * 2.3, 0, Math.PI * 2);
+                ctx.arc(p.x, p.y, haloRadius, 0, Math.PI * 2);
                 ctx.fill();
+            }
+            if (telemetry) {
+                for (const ring of telemetry.rings) {
+                    ctx.beginPath();
+                    ctx.arc(p.x, p.y, ring.radius, 0, Math.PI * 2);
+                    ctx.strokeStyle = rgb(pal.silk, ring.alpha * n.revealAlpha);
+                    ctx.lineWidth = ring.lineWidth;
+                    ctx.stroke();
+                }
+            }
+            if (waiting) {
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, r + 4, 0, Math.PI * 2);
+                ctx.strokeStyle = rgb(pal.fg, 0.32 * n.revealAlpha);
+                ctx.lineWidth = 1;
+                ctx.stroke();
             }
             ctx.beginPath();
             ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
@@ -623,7 +655,7 @@ export class StageCanvas {
             if (n.lit) {
                 ctx.beginPath();
                 ctx.arc(p.x, p.y, 1.9, 0, Math.PI * 2);
-                ctx.fillStyle = rgb(pal.core, 0.8);
+                ctx.fillStyle = rgb(pal.core, telemetry ? telemetry.coreAlpha * n.revealAlpha : 0.8);
                 ctx.fill();
             }
             // Inspector affordance: a hairline ring on the hovered / selected node.
@@ -634,18 +666,6 @@ export class StageCanvas {
                 ctx.strokeStyle = rgb(pal.fg, ring);
                 ctx.lineWidth = 1;
                 ctx.stroke();
-            }
-            if (n.lit && fixingNodeIds.includes(n.id)) {
-                // Sent back by the verifier and fixing: a slow breathing halo.
-                const breath = 0.5 + 0.5 * Math.sin(this.frameTick * 0.05);
-                const outer = r * (2.6 + 1.4 * breath);
-                const pulse = ctx.createRadialGradient(p.x, p.y, r * 0.6, p.x, p.y, outer);
-                pulse.addColorStop(0, rgb(pal.orb, 0.16 + 0.14 * breath));
-                pulse.addColorStop(1, rgb(pal.orb, 0));
-                ctx.fillStyle = pulse;
-                ctx.beginPath();
-                ctx.arc(p.x, p.y, outer, 0, Math.PI * 2);
-                ctx.fill();
             }
             if (n.lit && n.stage === "verify" && verifyLabel) {
                 ctx.font = "400 11px ui-monospace, SFMono-Regular, Menlo, monospace";

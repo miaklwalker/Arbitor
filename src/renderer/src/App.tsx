@@ -5,7 +5,8 @@ import { AgentStreams } from "./agent-streams.tsx";
 import { STAGES, StageCanvas } from "./canvas.ts";
 import { HistoryPanel } from "./history-panel.tsx";
 import { RunInspector } from "./inspector.tsx";
-import { fixingNodeIds, verifyLabel } from "./verify-view.ts";
+import { activeNodeIds, waitingNodeIds } from "./active-nodes.ts";
+import { verifyLabel } from "./verify-view.ts";
 import { isWide, ModalBody } from "./modal.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
 
@@ -49,14 +50,18 @@ export function App() {
         const sc = new StageCanvas(
             canvas,
             host,
-            () => ({
-                stage: latest.current.view?.stage ?? "idea",
-                editingStageKey: latest.current.editing,
-                designModels: latest.current.view?.designModels ?? [],
-                selectedNodeId: latest.current.inspecting,
-                fixingNodeIds: fixingNodeIds(latest.current.view?.verify, latest.current.view?.fixingNodes),
-                verifyLabel: verifyLabel(latest.current.view?.verify),
-            }),
+            () => {
+                const v = latest.current.view;
+                return {
+                    stage: v?.stage ?? "idea",
+                    editingStageKey: latest.current.editing,
+                    designModels: v?.designModels ?? [],
+                    selectedNodeId: latest.current.inspecting,
+                    activeNodeIds: v ? activeNodeIds(v) : [],
+                    waitingNodeIds: v ? waitingNodeIds(v) : [],
+                    verifyLabel: verifyLabel(v?.verify),
+                };
+            },
             (key) => setEditingStageKey((cur) => (cur === key ? null : key)),
             (node) => {
                 setEditingStageKey(null);
