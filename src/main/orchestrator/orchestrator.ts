@@ -34,6 +34,8 @@ import { resolveTargetNode, routeVerifyFindings, upstreamTargets } from "./retur
 
 const V16_CHIPS = ["Lighter spacing", "Simpler layout", "Show status badges", "More keyboard-driven"];
 const MAX_VERIFY_LOOPS = 3;
+type BehaviorAnswersView = Extract<ModalView, { kind: "behaviorAnswers" }>;
+type BehaviorAnswers = Extract<Action, { type: "submitBehaviorAnswers" }>["answers"];
 /**
  * Verifier passes a feature may spend before it pauses, however the loop is
  * reset by your answers: 3 per task plus one for the merged feature. Retry adds
@@ -139,6 +141,7 @@ interface Checkpoint {
     specModel?: string;
     spec?: string;
     decision?: { id: string; question: string; options: Array<{ id: string; label: string; summary: string; html: string }> };
+    pendingBehaviors?: BehaviorAnswersView["items"];
     behaviorChoice?: string;
     tasks: TaskState[];
     testCommand?: string;
@@ -349,6 +352,8 @@ export class Orchestrator {
                 return this.pickPrototype(action.id);
             case "lockBehavior":
                 return this.lockBehavior(action.optionId);
+            case "submitBehaviorAnswers":
+                return this.submitBehaviorAnswers(action.answers);
             case "pass":
                 return this.pass();
             case "openCompletedReview":
@@ -929,18 +934,56 @@ export class Orchestrator {
             } : undefined;
             this.artifact(f, "behavior", { spec: f.spec, decision: f.decision });
             f.stage = "spec";
-            if (!f.decision) {
-                delete f.behaviorChoice;
-                return this.runBuildAndTest();
+            if (result.data.behaviors?.length && !(f.iteration > 1 && f.behaviorChoice)) {
+                f.pendingBehaviors = result.data.behaviors.map((behavior, i) => ({ id: `b${i + 1}`, ...behavior }));
+                return this.showBehaviorAnswers(f.pendingBehaviors);
             }
             // A Review → Design revision carries the locked interaction rule forward.
-            if (f.iteration > 1 && f.behaviorChoice) {
-                await this.lockBehavior(f.behaviorChoice, true);
-                return;
-            }
-            this.waiting("behavior · confirm interaction rule");
-            this.showSpec();
+            if (f.decision && f.iteration > 1 && f.behaviorChoice) return this.lockBehavior(f.behaviorChoice, true);
+            return this.continueBehavior(f);
         });
+    }
+
+    private showBehaviorAnswers(items: BehaviorAnswersView["items"]): void {
+        const f = this.need();
+        this.waiting("behavior · review behaviors");
+        this.modal = { kind: "behaviorAnswers", specModel: f.specModel ?? "", protoName: this.picked(f).name, items };
+        this.push();
+    }
+
+    private async submitBehaviorAnswers(answers: BehaviorAnswers): Promise<void> {
+        const f = this.feature;
+        if (f?.stage !== "spec" || !f.pendingBehaviors?.length) return;
+
+        const byId = new Map(answers.map((answer) => [answer.id, answer]));
+        const groups = { important: [] as string[], notNeeded: [] as string[], wrong: [] as string[] };
+        for (const item of f.pendingBehaviors) {
+            const answer = byId.get(item.id);
+            if (!answer || answer.verdict === "unreviewed") continue;
+            const note = answer.verdict === "wrong" ? answer.note?.trim() : undefined;
+            groups[answer.verdict].push(`- ${item.title}${note ? `: ${note}` : ""}`);
+        }
+        const counts = { important: groups.important.length, notNeeded: groups.notNeeded.length, wrong: groups.wrong.length };
+        if (!counts.important && !counts.notNeeded && !counts.wrong) return;
+
+        const sections = [
+            ["### Important (must implement)", ...groups.important],
+            ["### Not needed (out of scope — do not build)", ...groups.notNeeded],
+            ["### Outright wrong (do not implement as written)", ...groups.wrong],
+        ];
+        f.spec = [f.spec, "## Behavior triage", ...sections.filter((section) => section.length > 1).map((section) => section.join("\n"))].join("\n\n");
+        delete f.pendingBehaviors;
+        this.decision(f, "spec", "behavior-answers", counts);
+        await this.continueBehavior(f);
+    }
+
+    private async continueBehavior(f: Checkpoint): Promise<void> {
+        if (!f.decision) {
+            delete f.behaviorChoice;
+            return this.runBuildAndTest();
+        }
+        this.waiting("behavior · confirm interaction rule");
+        this.showSpec();
     }
 
     private showSpec(): void {
@@ -952,7 +995,7 @@ export class Orchestrator {
 
     private async lockBehavior(optionId: string, auto = false): Promise<void> {
         const f = this.need();
-        if ((!auto && this.moving) || f.stage !== "spec" || !f.decision) return;
+        if ((!auto && this.moving) || f.stage !== "spec" || f.pendingBehaviors || !f.decision) return;
         const option = f.decision.options.find((o) => o.id === optionId) ?? f.decision.options[0];
         if (!option) return;
         f.behaviorChoice = option.id;
@@ -2049,6 +2092,7 @@ export class Orchestrator {
             f.revisionFeedback = [f.revisionFeedback, feedback].filter(Boolean).join("\n");
             delete f.spec;
             delete f.decision;
+            delete f.pendingBehaviors;
             if (source !== "review" || target !== "design") delete f.behaviorChoice;
         }
         if (target === "design") {
@@ -2160,6 +2204,7 @@ export class Orchestrator {
         this.abort = new AbortController();
         // Paused on the verify budget: Retry is your OK to spend one more pass per task.
         if ((f.verifyRuns ?? 0) >= (f.verifyAllowance ?? Number.POSITIVE_INFINITY)) f.verifyAllowance = (f.verifyRuns ?? 0) + Math.max(1, f.tasks.length);
+        if (f.stage === "spec" && f.pendingBehaviors?.length) return this.showBehaviorAnswers(f.pendingBehaviors);
         if (f.step === "waiting") {
             this.moving = false;
             // An agent's request to send work back waits on you, whatever the stage.
