@@ -8,8 +8,8 @@ describe("RunHub.refs", () => {
         hub.start("r2", "test", "Test", { featureId: "f2", nodeId: "p_test_t1" });
         hub.end("r2");
         expect(hub.refs()).toEqual([
-            { runId: "r1", threadId: "code", label: "Build", active: true, nodeId: "p_code_t1", featureId: "f1" },
-            { runId: "r2", threadId: "test", label: "Test", active: false, nodeId: "p_test_t1", featureId: "f2" },
+            { runId: "r1", threadId: "code", label: "Build", active: true, nodeId: "p_code_t1", featureId: "f1", startedAt: expect.any(Number) },
+            { runId: "r2", threadId: "test", label: "Test", active: false, nodeId: "p_test_t1", featureId: "f2", startedAt: expect.any(Number) },
         ]);
     });
 
@@ -18,7 +18,7 @@ describe("RunHub.refs", () => {
         hub.start("r1", "design", "Design", { featureId: "f1", nodeId: "d_hydrogen" });
         hub.end("r1");
         hub.start("r2", "design", "Design", { featureId: "f2", nodeId: "d_carbon" });
-        expect(hub.refs()).toEqual([{ runId: "r2", threadId: "design", label: "Design", active: true, nodeId: "d_carbon", featureId: "f2" }]);
+        expect(hub.refs()).toEqual([{ runId: "r2", threadId: "design", label: "Design", active: true, nodeId: "d_carbon", featureId: "f2", startedAt: expect.any(Number) }]);
     });
 });
 

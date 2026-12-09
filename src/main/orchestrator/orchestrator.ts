@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { and, asc, count, desc, eq, inArray, isNull, like } from "drizzle-orm";
-import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type LoopBackTarget } from "#shared/contract.ts";
+import { AUTO_META_MODEL, DEFAULT_META_MODELS, LOOP_BACK_LABELS, LOOP_BACK_TARGETS, META_ROLES, type LoopBackTarget, type MetaModelConfigs, type MetaRoleKey } from "#shared/contract.ts";
 import type { AccountStatus, Action, FlowEvent, ModalView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState, WorkflowStepView } from "#shared/contract.ts";
 import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, PROVIDER_LABELS, resolveModelKey, type Provider, type StageConfigs, type WorkerTrack } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
@@ -238,6 +238,7 @@ export class Orchestrator {
     private feature: Checkpoint | null = null;
     private stageConfigs: StageConfigs = structuredClone(DEFAULT_STAGE_CONFIGS);
     private workerModels: Partial<Record<WorkerTrack, string[]>> = {};
+    private metaModels: MetaModelConfigs = { ...DEFAULT_META_MODELS };
     private readonly disabledProviders = new Set<Provider>();
     private status = "awaiting intent";
     private moving = false;
@@ -289,6 +290,7 @@ export class Orchestrator {
                 .filter((key) => MODELS.some((model) => model.key === key));
             if (available.length) this.workerModels[track] = available;
         }
+        this.metaModels = normalizeMetaModels(this.getSetting("metaModels"));
         const limits = this.d.db.select().from(t.settings).where(eq(t.settings.key, "modelLimits")).get();
         for (const [key, until] of Object.entries((limits?.value ?? {}) as Record<string, number>)) {
             if (until > this.now()) this.limited.set(key, until);
@@ -371,6 +373,7 @@ export class Orchestrator {
             permission: this.d.broker.current(),
             specGap: this.clarifications.current(),
             agentRuns: this.d.hub.refs(),
+            metaModels: this.metaModels,
         };
     }
 
@@ -460,6 +463,8 @@ export class Orchestrator {
                 return;
             case "setStageModels":
                 return this.setStageModels(action.stage, action.models);
+            case "setMetaModels":
+                return this.setMetaModels(action.configs);
             case "permission":
                 return this.d.broker.answer(action.id, action.allow);
             case "specGap":
@@ -866,12 +871,13 @@ export class Orchestrator {
             this.working("identifying the type of work");
             let workTypes: string[] = [];
             try {
-                this.requireEnabled("Opus");
+                const model = this.metaModelFor("workType");
+                if (!model) throw new Error("no background model is available");
                 const custom = taxonomy(this.d.db, f.projectId);
                 const prompt = classifier.prompt({ idea: f.idea });
                 const accepted = new Set([...WORK_TYPES, ...custom.map(({ key }) => key)]);
                 const result = await this.d.runtime.run({
-                    featureId: f.id, role: "work-type", label: "Opus · classify work", modelKey: "Opus",
+                    featureId: f.id, role: "work-type", label: `${model} · classify work`, modelKey: model,
                     cwd: await this.scratch(f, "work-type"), ...prompt,
                     ...(custom.length ? {
                         system: `${prompt.system}\nProject taxonomy extends the seed keys. You may also choose the accepted keys listed below.`,
@@ -1751,7 +1757,8 @@ export class Orchestrator {
             if (signal.aborted) return;
             if (f.workflowAdvisories?.some(({ stepId }) => stepId === step.id)) continue;
             try {
-                const candidates = step.modelPool ?? ["Opus"];
+                const fallback = this.metaModelFor("advisory");
+                const candidates = step.modelPool ?? (fallback ? [fallback] : []);
                 const modelKey = candidates.find((key) => !this.disabledProviders.has(modelByKey(key).provider) && (this.limited.get(key) ?? 0) <= this.now());
                 if (!modelKey) continue;
                 this.activeAdvisory = { featureId: f.id, stepId: step.id };
@@ -1915,7 +1922,7 @@ export class Orchestrator {
             const result = await this.runMeta(f, "prompt-gardener", {
                 ...input,
                 system: `${input.system}\nPropose supplemental handoff guidance of at most 1,500 characters. The built-in stage prompt stays in effect.`,
-            }, gardenerProposalSchema);
+            }, gardenerProposalSchema, "promptGardener");
             if (!result || this.feature !== f) return;
             const { candidate } = createChallengerPromptCandidate(result, { incumbent, evidence });
             if (candidate && candidate.text.length <= 1500) {
@@ -1928,10 +1935,12 @@ export class Orchestrator {
     }
 
     private async runMeta<S extends z.ZodType>(
-        f: Checkpoint, role: string, prompt: { system: string; prompt: string }, schema: S, modelKey = "Opus",
+        f: Checkpoint, role: string, prompt: { system: string; prompt: string }, schema: S, metaRole: MetaRoleKey, model?: string,
     ): Promise<z.output<S> | undefined> {
         const signal = this.abort.signal;
         try {
+            const modelKey = model ?? this.metaModelFor(metaRole);
+            if (!modelKey) return undefined;
             this.requireEnabled(modelKey);
             if ((this.limited.get(modelKey) ?? 0) > Date.now()) return undefined;
             const result = await this.d.runtime.run({
@@ -1953,10 +1962,12 @@ export class Orchestrator {
             diff: diff.slice(0, 30_000), notes: this.tasteNotes(f),
         };
         if (!f.tasteReview) {
-            const candidates = this.rankModels(f, "spec", this.runStageConfigs(f).spec);
-            const reviewer = candidates.find((key) => !this.disabledProviders.has(modelByKey(key).provider) && (this.limited.get(key) ?? 0) <= this.now());
+            // "auto": the Behavior model routing ranks first; otherwise your pick for the taste review.
+            const reviewer = this.metaModels.tasteReview === AUTO_META_MODEL
+                ? this.rankModels(f, "spec", this.runStageConfigs(f).spec).find((key) => !this.disabledProviders.has(modelByKey(key).provider) && (this.limited.get(key) ?? 0) <= this.now()) ?? this.metaModelFor("tasteReview")
+                : this.metaModelFor("tasteReview");
             if (reviewer) {
-                const result = await this.runMeta(f, "taste-review", tasteReviewPrompt(input), tasteReviewSchema, reviewer);
+                const result = await this.runMeta(f, "taste-review", tasteReviewPrompt(input), tasteReviewSchema, "tasteReview", reviewer);
                 if (result) f.tasteReview = {
                     stepId: "taste-review", title: "Taste review",
                     summary: [result.summary, ...result.findings.map((finding) => `• ${finding}`)].join("\n").slice(0, 3000),
@@ -1964,7 +1975,7 @@ export class Orchestrator {
             }
         }
         if (!f.reviewChoices && !this.abort.signal.aborted) {
-            f.reviewChoices = await this.runMeta(f, "review-choices", reviewChipsPrompt(input), reviewChipsSchema);
+            f.reviewChoices = await this.runMeta(f, "review-choices", reviewChipsPrompt(input), reviewChipsSchema, "reviewChoices");
         }
         if (!this.abort.signal.aborted) this.checkpoint();
     }
@@ -2000,7 +2011,7 @@ export class Orchestrator {
             .filter(({ kind }) => ["pick-prototype", "lock-behavior", "send-back", "pass", "reflection"].includes(kind));
         if (!evidence.length) return;
         const context = { projectId: f.projectId, workTypes: f.workTypes ?? [] };
-        const result = await this.runMeta(f, "distill-taste", distillTastePrompt({ context, notes: this.tasteNotes(f), evidence }), distillTasteSchema);
+        const result = await this.runMeta(f, "distill-taste", distillTastePrompt({ context, notes: this.tasteNotes(f), evidence }), distillTasteSchema, "distillTaste");
         if (!result) return;
         const ids = new Set(evidence.map(({ id }) => id));
         const notes = result.notes.filter(({ scope, evidenceIds }) =>
@@ -2136,7 +2147,7 @@ export class Orchestrator {
             const prompt = suggestionProposalPrompt(context);
             const result = await this.runMeta(f, "workflow-suggestion", {
                 ...prompt, system: withTasteGuidance(prompt.system, this.tasteNotes(f)),
-            }, suggestionProposalSchema);
+            }, suggestionProposalSchema, "suggestion");
             if (!result || this.feature !== f) return;
             const candidate = resolveSuggestionCandidate(result, context);
             if (!candidate || !supportsProposal(candidate, context)) return;
@@ -2357,6 +2368,25 @@ export class Orchestrator {
         this.d.emitFlow({ kind: "reset" });
         if (f?.passed) this.lastPrompt = "";
         this.showIdea(undefined, f?.passed ? f : undefined);
+    }
+
+    private setMetaModels(configs: Partial<MetaModelConfigs>): void {
+        this.metaModels = normalizeMetaModels({ ...this.metaModels, ...configs });
+        this.setSetting("metaModels", this.metaModels);
+        this.push();
+    }
+
+    /**
+     * The model a background job runs on: your choice, or when that provider is
+     * off or rate-limited, Opus and then other models, so the job (and what it
+     * learns) isn't skipped. Undefined only when nothing is available.
+     */
+    private metaModelFor(role: MetaRoleKey, chosen = this.metaModels[role]): string | undefined {
+        const first = chosen === AUTO_META_MODEL ? "Opus" : chosen;
+        const chain = [...new Set([first, "Opus", ...MODELS.filter((m) => m.opusClass).map((m) => m.key), ...fallbacksFor(first)])];
+        const pick = chain.find((key) => MODELS.some((m) => m.key === key) && !this.disabledProviders.has(modelByKey(key).provider) && (this.limited.get(key) ?? 0) <= this.now());
+        if (pick && pick !== first) this.d.log(`[orchestrator] ${role}: ${first} is unavailable, using ${pick}.`);
+        return pick;
     }
 
     private setStageModels(stage: keyof StageConfigs, models: string[]): void {
@@ -2691,6 +2721,23 @@ export class Orchestrator {
  * Never an Opus-class model: those are the verifier's, and rerouting worker tracks
  * onto them is how a quota outage turns into an Opus bill. Out of options → pause.
  */
+/** Saved background-model choices, keeping only known models (and "auto" for the taste review). */
+function normalizeMetaModels(saved: unknown): MetaModelConfigs {
+    const out: MetaModelConfigs = { ...DEFAULT_META_MODELS };
+    if (!saved || typeof saved !== "object") return out;
+    for (const role of META_ROLES) {
+        const value = (saved as Record<string, unknown>)[role];
+        if (typeof value !== "string") continue;
+        if (value === AUTO_META_MODEL) {
+            if (role === "tasteReview") out[role] = value;
+            continue;
+        }
+        const key = resolveModelKey(value);
+        if (MODELS.some((m) => m.key === key)) out[role] = key;
+    }
+    return out;
+}
+
 export function fallbacksFor(key: string): string[] {
     const provider = MODELS.find((m) => m.key === key)?.provider;
     const others = MODELS.filter((m) => m.key !== key && !m.opusClass);

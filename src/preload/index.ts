@@ -16,7 +16,7 @@ const bridge: ArbiterBridge = {
         ipcRenderer.on(IPC.flow, handler);
         return () => ipcRenderer.removeListener(IPC.flow, handler);
     },
-    listRuns: (nodeId) => ipcRenderer.invoke(IPC.listRuns, nodeId),
+    listRuns: (nodeId, featureId) => ipcRenderer.invoke(IPC.listRuns, nodeId, featureId),
     historyOverview: (days) => ipcRenderer.invoke(IPC.historyOverview, days),
     featureSummary: (featureId) => ipcRenderer.invoke(IPC.featureSummary, featureId),
     runReplay: (featureId) => ipcRenderer.invoke(IPC.runReplay, featureId),

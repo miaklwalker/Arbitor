@@ -215,8 +215,8 @@ app.whenReady().then(async () => {
         const [base = threadId, runId] = threadId.split("#");
         return { messages: [], activeRunId: runId ?? hub.latestRun(base) };
     });
-    ipcMain.handle(IPC.listRuns, (_e, nodeId: string): RunSummary[] => {
-        const featureId = orchestrator?.view().featureId;
+    ipcMain.handle(IPC.listRuns, (_e, nodeId: string, requested?: unknown): RunSummary[] => {
+        const featureId = typeof requested === "string" && requested ? requested : orchestrator?.view().featureId;
         if (!featureId) return [];
         return db
             .select()

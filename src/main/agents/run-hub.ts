@@ -21,6 +21,7 @@ interface RunRecord {
     threadId: string;
     label: string;
     meta: RunMeta;
+    startedAt: number;
     chunks: unknown[];
     done: boolean;
     listeners: Set<{ onChunk: (c: unknown) => void; onEnd: () => void }>;
@@ -38,7 +39,7 @@ export class RunHub {
     ) {}
 
     start(runId: string, threadId: string, label: string, meta: RunMeta): void {
-        this.runs.set(runId, { threadId, label, meta, chunks: [], done: false, listeners: new Set() });
+        this.runs.set(runId, { threadId, label, meta, startedAt: Date.now(), chunks: [], done: false, listeners: new Set() });
         this.store?.started(runId, threadId, label, meta);
         this.threads.set(threadId, [...(this.threads.get(threadId) ?? []), runId]);
         this.order.push(runId);
@@ -105,6 +106,7 @@ export class RunHub {
                 active: !run.done,
                 nodeId: run.meta.nodeId,
                 featureId: run.meta.featureId,
+                startedAt: run.startedAt,
             });
         }
         return [...latest.values()];

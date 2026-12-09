@@ -22,6 +22,30 @@ export const LOOP_BACK_LABELS: Record<LoopBackTarget, string> = {
     verify: "Verify",
 };
 
+/**
+ * Background jobs outside the stages, each with its own model: work-type tagging,
+ * the taste review and review chips, taste distillation, workflow suggestions, the
+ * prompt gardener, and custom advisory steps that name no model pool.
+ */
+export const META_ROLES = ["workType", "tasteReview", "reviewChoices", "distillTaste", "suggestion", "promptGardener", "advisory"] as const;
+export type MetaRoleKey = (typeof META_ROLES)[number];
+/** A model key per background job. `tasteReview` may also be "auto": the top-ranked Behavior model. */
+export type MetaModelConfigs = Record<MetaRoleKey, string>;
+export const AUTO_META_MODEL = "auto";
+export const DEFAULT_META_MODELS: MetaModelConfigs = {
+    workType: "Opus", tasteReview: AUTO_META_MODEL, reviewChoices: "Opus", distillTaste: "Opus",
+    suggestion: "Opus", promptGardener: "Opus", advisory: "Opus",
+};
+export const META_ROLE_LABELS: Record<MetaRoleKey, string> = {
+    workType: "Classify work",
+    tasteReview: "Taste review",
+    reviewChoices: "Review chips",
+    distillTaste: "Learn taste",
+    suggestion: "Workflow suggestions",
+    promptGardener: "Prompt gardener",
+    advisory: "Advisory steps",
+};
+
 /** One Design Arena option: a real, rendered HTML mockup from one model. */
 export interface Prototype {
     id: string;
@@ -243,6 +267,8 @@ export interface ViewState {
     specGap: SpecGapPrompt | null;
     /** Agent runs whose streams the renderer joins through useChat. */
     agentRuns: AgentRunRef[];
+    /** The model each background job uses. */
+    metaModels: MetaModelConfigs;
 }
 
 export interface ReviewDiff {
@@ -259,6 +285,8 @@ export interface AgentRunRef {
     threadId: string;
     label: string;
     active: boolean;
+    /** When the run started (ms since epoch). */
+    startedAt?: number;
 }
 
 /** Ask the canvas to send wisps along edges (v16 `sendLight`), or loop back (return arc). */
@@ -272,6 +300,8 @@ export type FlowEvent =
 /** Everything the renderer can ask the orchestrator to do. */
 export type Action =
     | { type: "start"; prompt: string }
+    /** Choose the model for one or more background jobs (saved across restarts). */
+    | { type: "setMetaModels"; configs: Partial<MetaModelConfigs> }
     | { type: "savedIdeas.save"; prompt: string }
     | { type: "savedIdeas.capture"; prompt: string }
     | { type: "savedIdeas.open"; draft: string }
@@ -320,8 +350,11 @@ export interface ArbiterBridge {
     /** Replay then tail one agent run's TanStack AI stream chunks. */
     joinRun(runId: string, onChunk: (chunk: unknown) => void, onEnd: () => void): () => void;
     hydrateThread(threadId: string): Promise<{ messages: unknown[]; activeRunId: string | null }>;
-    /** Every run (live or past) behind a canvas node of the current feature, oldest first. */
-    listRuns(nodeId: string): Promise<RunSummary[]>;
+    /**
+     * Every run (live or past) behind a node, oldest first. Defaults to the current
+     * feature; background jobs can outlive it (after Pass), so they pass their own.
+     */
+    listRuns(nodeId: string, featureId?: string): Promise<RunSummary[]>;
     historyOverview(days?: HistoryWindow): Promise<HistoryOverview>;
     featureSummary(featureId: string): Promise<FeatureRunSummary | null>;
     runReplay(featureId: string): Promise<RunReplay>;

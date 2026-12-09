@@ -21,6 +21,7 @@ function runElapsedLabel(run: RunSummary, now: number, nodeId: string, holds: Re
 
 export function RunInspector({
     nodeId,
+    featureId,
     liveRuns,
     verify,
     now: externalNow,
@@ -28,6 +29,8 @@ export function RunInspector({
     close,
 }: {
     nodeId: string;
+    /** Another feature's runs (a background job that outlived it); defaults to the current one. */
+    featureId?: string;
     liveRuns: AgentRunRef[];
     verify?: VerifyState;
     now?: number;
@@ -44,11 +47,11 @@ export function RunInspector({
     // biome-ignore lint/correctness/useExhaustiveDependencies: liveKey is the refresh signal
     useEffect(() => {
         let alive = true;
-        void window.arbiter.listRuns(nodeId).then((r) => alive && setRuns(r));
+        void window.arbiter.listRuns(nodeId, featureId).then((r) => alive && setRuns(r));
         return () => {
             alive = false;
         };
-    }, [nodeId, liveKey]);
+    }, [nodeId, featureId, liveKey]);
     useEffect(() => setPicked(null), [nodeId]);
     useEffect(() => {
         if (externalNow !== undefined || !hasActiveRun) return;

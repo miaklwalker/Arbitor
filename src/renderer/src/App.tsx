@@ -8,6 +8,8 @@ import { RunInspector } from "./inspector.tsx";
 import { activeNodeIds, type NodeTimerState, reconcileNodeTimers, waitingNodeIds } from "./active-nodes.ts";
 import { formatDuration, heldElapsedMs } from "./run-duration.ts";
 import { verifyLabel } from "./verify-view.ts";
+import { BackgroundBar, BackgroundModels } from "./background-bar.tsx";
+import { activeBackgroundJobs } from "./background-runs.ts";
 import { isWide, ModalBody } from "./modal.tsx";
 import { CaptureIdea } from "./saved-ideas.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
@@ -23,6 +25,9 @@ export function App() {
     const [ideaNote, setIdeaNote] = useState("");
     const [expandedPanel, setExpandedPanel] = useState<string>();
     const [inspecting, setInspecting] = useState<string | null>(null);
+    /** Set when inspecting a background job of a feature the view has already left (after Pass). */
+    const [inspectFeature, setInspectFeature] = useState<string | null>(null);
+    const [modelsOpen, setModelsOpen] = useState(false);
     const [now, setNow] = useState(() => Date.now());
     const [nodeTargets, setNodeTargets] = useState<CanvasNodeTarget[]>([]);
     const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -41,6 +46,7 @@ export function App() {
 
     const toggleInspect = useCallback((nodeId: string) => {
         setEditingStageKey(null);
+        setInspectFeature(null);
         setInspecting((cur) => (cur === nodeId ? null : nodeId));
     }, []);
 
@@ -62,7 +68,8 @@ export function App() {
 
     const activeIds = view ? activeNodeIds(view) : [];
     const waitingIds = view ? waitingNodeIds(view) : [];
-    const hasLiveNodes = activeIds.length > 0 || waitingIds.length > 0;
+    const backgroundJobs = view ? activeBackgroundJobs(view.agentRuns, now) : [];
+    const hasLiveNodes = activeIds.length > 0 || waitingIds.length > 0 || backgroundJobs.length > 0;
     const nodeElapsed: Record<string, string> = {};
     for (const [id, entry] of timersRef.current) {
         nodeElapsed[id] = formatDuration(heldElapsedMs(entry.startedAt, now, entry.holds));
@@ -277,6 +284,7 @@ export function App() {
                     ) : null}
                     {!onboarding && !interrupt && (
                         <>
+                            <button type="button" onClick={() => setModelsOpen((open) => !open)} className="hover:text-[var(--foreground)] transition">Background models</button>
                             <button type="button" onClick={() => setCapturing(true)} className="hover:text-[var(--foreground)] transition">Save an idea</button>
                             <button type="button" onClick={() => setHistoryOpen(true)} className="hover:text-[var(--foreground)] transition">Run history</button>
                         </>
@@ -351,9 +359,10 @@ export function App() {
                         );
                     })}
                 </div>
-                {inspecting && view.featureId ? (
+                {inspecting && (view.featureId || inspectFeature) ? (
                     <RunInspector
                         nodeId={inspecting}
+                        {...(inspectFeature ? { featureId: inspectFeature } : {})}
                         liveRuns={view.agentRuns}
                         verify={view.verify}
                         now={now}
@@ -383,6 +392,18 @@ export function App() {
             </div>
 
             <AgentStreams runs={view.agentRuns} />
+            {!onboarding ? (
+                <BackgroundBar
+                    jobs={backgroundJobs}
+                    open={(job) => {
+                        setEditingStageKey(null);
+                        setInspectFeature(job.featureId && job.featureId !== view.featureId ? job.featureId : null);
+                        setInspecting(job.nodeId);
+                    }}
+                    openModels={() => setModelsOpen((open) => !open)}
+                />
+            ) : null}
+            {modelsOpen && !onboarding ? <BackgroundModels view={view} act={act} close={() => setModelsOpen(false)} /> : null}
             {historyOpen && !interrupt && <HistoryPanel close={() => setHistoryOpen(false)} />}
             {capturing && !interrupt && <CaptureIdea prompt={ideaNote} setPrompt={setIdeaNote} close={() => setCapturing(false)} />}
         </>
