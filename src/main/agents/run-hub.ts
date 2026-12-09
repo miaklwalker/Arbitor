@@ -98,7 +98,14 @@ export class RunHub {
         const latest = new Map<string, AgentRunRef>();
         for (const runId of this.order) {
             const run = this.runs.get(runId);
-            if (run) latest.set(run.threadId, { runId, threadId: run.threadId, label: run.label, active: !run.done });
+            if (run) latest.set(run.threadId, {
+                runId,
+                threadId: run.threadId,
+                label: run.label,
+                active: !run.done,
+                nodeId: run.meta.nodeId,
+                featureId: run.meta.featureId,
+            });
         }
         return [...latest.values()];
     }

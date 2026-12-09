@@ -33,13 +33,19 @@ export class PermissionBroker {
         private readonly approvedCommand?: (request: { featureId: string; key: string; title: string }) => boolean,
     ) {}
 
-    request(input: { featureId: string; agent: string; key: string; title: string; detail?: string }): Promise<boolean> {
+    request(input: { featureId: string; agent: string; key: string; title: string; detail?: string; nodeId?: string }): Promise<boolean> {
         const known = this.remembered.get(input.featureId)?.get(input.key);
         if (known !== undefined) return Promise.resolve(known);
         if (this.approvedCommand?.(input)) return Promise.resolve(true);
         return new Promise((resolve) => {
             this.queue.push({
-                prompt: { id: randomUUID(), agent: input.agent, title: input.title, ...(input.detail ? { detail: input.detail } : {}) },
+                prompt: {
+                    id: randomUUID(),
+                    agent: input.agent,
+                    title: input.title,
+                    ...(input.detail ? { detail: input.detail } : {}),
+                    ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
+                },
                 featureId: input.featureId,
                 key: input.key,
                 resolve,

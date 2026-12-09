@@ -168,7 +168,7 @@ export class AgentRuntime {
                 throw new Error(`${call.label} failed: ${error}`);
             }
             if (pending.length === 0) {
-                if (model.provider === "openai" && call.writeScope) await this.enforceScopeAfter(call);
+                if (model.provider === "openai" && call.writeScope) await this.enforceScopeAfter(call, model);
                 if (call.schema && data === undefined) data = parseTrailingJson(text);
                 const parsed = call.schema ? call.schema.parse(data) : undefined;
                 return { data: parsed as never, text, sessionId, threadId, usage };
@@ -176,7 +176,13 @@ export class AgentRuntime {
 
             const decisions: Array<{ approvalId: string; title: string; allow: boolean }> = [];
             for (const p of pending) {
-                const allow = await this.broker.request({ featureId: call.featureId, agent: call.label, key: p.approvalId, title: p.title });
+                const allow = await this.broker.request({
+                    featureId: call.featureId,
+                    nodeId: nodeForRole(call.role, model.key),
+                    agent: call.label,
+                    key: p.approvalId,
+                    title: p.title,
+                });
                 decisions.push({ ...p, allow });
             }
             const approvals = new Map(decisions.map((d) => [d.approvalId, d.allow]));
@@ -241,7 +247,7 @@ export class AgentRuntime {
             // Ours holds Claude's permission prompt open until the broker has an
             // answer, the same as the ACP path. (The tool bridge awaits it.)
             (adapter as unknown as { buildPermissionResolver: () => (r: ClaudePermissionRequest) => Promise<ClaudePermissionAnswer> }).buildPermissionResolver = () => (request) =>
-                this.decideClaude(request, call);
+                this.decideClaude(request, call, model);
             return adapter;
         }
         return acpCompatibleText(model.modelId, {
@@ -249,7 +255,7 @@ export class AgentRuntime {
             cwd: call.cwd,
             authMode: "host",
             emitDiff: false,
-            onPermissionRequest: (request) => this.decideAcp(request, call),
+            onPermissionRequest: (request) => this.decideAcp(request, call, model),
             openTransport: (ctx) => openAgyTransport(ctx, model.modelId, this.log),
         });
     }
@@ -259,7 +265,7 @@ export class AgentRuntime {
      * its files are judged after the run: a `deny` scope reverts them, an `ask`
      * scope asks you whether to keep them.
      */
-    private async enforceScopeAfter(call: AgentCall<z.ZodType | undefined>): Promise<void> {
+    private async enforceScopeAfter(call: AgentCall<z.ZodType | undefined>, model: ModelInfo): Promise<void> {
         if (!call.writeScope) return;
         // The sandbox's own bookkeeping files aren't the agent's writes.
         const written = (await changedPaths(call.cwd)).filter((p) => !p.startsWith(".tanstack-"));
@@ -269,6 +275,7 @@ export class AgentRuntime {
             call.writeScope.outside === "ask" &&
             (await this.broker.request({
                 featureId: call.featureId,
+                nodeId: nodeForRole(call.role, model.key),
                 agent: call.label,
                 key: `scope:${stray.join(",")}`,
                 title: `Keep writes outside this task's files: ${stray.join(", ")}`,
@@ -279,7 +286,7 @@ export class AgentRuntime {
         this.log(`[${call.label}] reverted writes outside its files: ${stray.join(", ")}`);
     }
 
-    private async decideClaude(request: ClaudePermissionRequest, call: AgentCall<z.ZodType | undefined>): Promise<ClaudePermissionAnswer> {
+    private async decideClaude(request: ClaudePermissionRequest, call: AgentCall<z.ZodType | undefined>, model: ModelInfo): Promise<ClaudePermissionAnswer> {
         const toolName = request.tool_name ?? "tool";
         const input = (request.input ?? {}) as Record<string, unknown>;
         const decision = classifyClaudeRequest(toolName, input, call.cwd, ARBITER_POLICY, call.writeScope);
@@ -292,6 +299,7 @@ export class AgentRuntime {
         const target = ["file_path", "notebook_path", "path", "url"].map((k) => input[k]).find((v): v is string => typeof v === "string");
         const allow = await this.broker.request({
             featureId: call.featureId,
+            nodeId: nodeForRole(call.role, model.key),
             agent: call.label,
             key: `${toolName}:${command ?? target ?? JSON.stringify(input).slice(0, 200)}`,
             title: stray.length ? `Write outside this task's files: ${stray.join(", ")}` : command ? `Run: ${command}` : `${toolName}${target ? ` ${target}` : ""}`,
@@ -300,7 +308,7 @@ export class AgentRuntime {
         return allow ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "Declined in Arbiter. Continue without it." };
     }
 
-    private async decideAcp(request: AcpPermissionRequest, call: AgentCall<z.ZodType | undefined>): Promise<AcpPermissionOutcome> {
+    private async decideAcp(request: AcpPermissionRequest, call: AgentCall<z.ZodType | undefined>, model: ModelInfo): Promise<AcpPermissionOutcome> {
         const pick = (kinds: string[]): AcpPermissionOutcome => {
             for (const kind of kinds) {
                 const option = request.options.find((o) => o.kind === kind);
@@ -321,6 +329,7 @@ export class AgentRuntime {
         const title = stray.length ? `Write outside this task's files: ${stray.join(", ")}` : command ? `Run: ${command}` : (request.toolCall.title ?? "Approve action");
         const allow = await this.broker.request({
             featureId: call.featureId,
+            nodeId: nodeForRole(call.role, model.key),
             agent: call.label,
             key: `${request.toolCall.kind ?? "tool"}:${command ?? request.toolCall.title ?? request.toolCall.toolCallId}`,
             title,
