@@ -52,9 +52,96 @@ export function classifyAcpRequest(toolCall: AcpToolCallLike, root: string, poli
     if (kind === "fetch") return policy.capabilities?.network ?? policy.default ?? "ask";
     if (kind === "execute") {
         const command = commandOf(toolCall);
-        return command ? evaluateCommand(command, policy) : "ask";
+        return command ? evaluateShell(command, root, policy) : "ask";
     }
     return policy.default ?? "ask";
+}
+
+/** Claude Code's built-in tools, by what they do. Anything else (MCP tools…) falls to the policy default. */
+const CLAUDE_KINDS: Record<string, string> = {
+    Read: "read", Glob: "search", Grep: "search", LS: "search", NotebookRead: "read",
+    TodoWrite: "think", Task: "think", Agent: "think", ExitPlanMode: "think", BashOutput: "think", KillShell: "think",
+    Write: "edit", Edit: "edit", MultiEdit: "edit", NotebookEdit: "edit",
+    WebFetch: "fetch", WebSearch: "fetch",
+    Bash: "execute",
+};
+
+/**
+ * Decides a Claude Code permission request (its `--permission-prompt-tool`).
+ * The request carries the tool's input, so paths and commands get the same
+ * checks as an ACP request.
+ */
+export function classifyClaudeRequest(toolName: string, input: unknown, root: string, policy: SandboxPolicy = ARBITER_POLICY): PolicyDecision {
+    return classifyAcpRequest({ title: toolName, kind: CLAUDE_KINDS[toolName] ?? "other", rawInput: input }, root, policy);
+}
+
+/**
+ * Judges a whole shell line, not just its first word: every command joined by
+ * `&&`, `||`, `;`, `|` or a newline must pass. `cd` alone is harmless; command
+ * substitution can hide anything, and redirecting into a file outside `root`
+ * is a write there, so both ask.
+ */
+export function evaluateShell(line: string, root: string, policy: SandboxPolicy = ARBITER_POLICY): PolicyDecision {
+    if (/\$\(|`/.test(line)) return worst("ask", evaluateSegments(line, root, policy));
+    return evaluateSegments(line, root, policy);
+}
+
+function evaluateSegments(line: string, root: string, policy: SandboxPolicy): PolicyDecision {
+    let result: PolicyDecision = "allow";
+    for (const raw of splitShell(line)) {
+        const segment = raw.replace(/^(\s*[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, "").trim();
+        if (!segment) continue;
+        for (const target of redirectTargets(segment)) {
+            if (target !== "/dev/null" && !target.startsWith("&") && !isInside(root, target)) result = worst(result, "ask");
+        }
+        const bare = segment.replace(/\s*\d*>>?\s*(?:&\d+|"[^"]*"|'[^']*'|\S+)/g, "").trim();
+        if (/^cd(\s|$)/.test(bare)) continue;
+        result = worst(result, evaluateCommand(bare, policy));
+        if (result === "deny") return "deny";
+    }
+    return result;
+}
+
+/** Splits on unquoted `&&`, `||`, `;`, `|`, `&` and newlines. */
+export function splitShell(line: string): string[] {
+    const out: string[] = [];
+    let current = "";
+    let quote: string | null = null;
+    for (let i = 0; i < line.length; i++) {
+        const c = line[i] as string;
+        if (quote) {
+            if (c === "\\" && quote === '"') {
+                current += c + (line[++i] ?? "");
+                continue;
+            }
+            if (c === quote) quote = null;
+            current += c;
+            continue;
+        }
+        if (c === "'" || c === '"') {
+            quote = c;
+            current += c;
+        } else if (c === "\\") {
+            current += c + (line[++i] ?? "");
+        } else if (c === ";" || c === "\n" || c === "|" || (c === "&" && line[i - 1] !== ">" && line[i + 1] !== ">")) {
+            if ((c === "|" || c === "&") && line[i + 1] === c) i++;
+            out.push(current);
+            current = "";
+        } else {
+            current += c;
+        }
+    }
+    out.push(current);
+    return out.map((s) => s.trim()).filter(Boolean);
+}
+
+function redirectTargets(segment: string): string[] {
+    return [...segment.matchAll(/\d*>>?\s*("[^"]*"|'[^']*'|[^\s;&|]+)/g)].map((m) => (m[1] ?? "").replace(/^["']|["']$/g, ""));
+}
+
+const RANK: Record<PolicyDecision, number> = { allow: 0, ask: 1, deny: 2 };
+function worst(a: PolicyDecision, b: PolicyDecision): PolicyDecision {
+    return RANK[b] > RANK[a] ? b : a;
 }
 
 export function commandOf(toolCall: AcpToolCallLike): string | undefined {
@@ -73,7 +160,7 @@ function collectPaths(toolCall: AcpToolCallLike): string[] {
     const out = (toolCall.locations ?? []).map((l) => l.path).filter((p): p is string => typeof p === "string");
     const input = toolCall.rawInput;
     if (input && typeof input === "object") {
-        for (const key of ["path", "file_path", "filePath", "TargetFile", "AbsolutePath", "target_file"]) {
+        for (const key of ["path", "file_path", "filePath", "notebook_path", "TargetFile", "AbsolutePath", "target_file"]) {
             const value = (input as Record<string, unknown>)[key];
             if (typeof value === "string") out.push(value);
         }

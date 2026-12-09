@@ -74,6 +74,8 @@ export interface OrchestratorDeps {
     log: (msg: string) => void;
 }
 
+const STAGE_NAMES: Record<string, string> = { idea: "Idea", design: "Design", spec: "Behavior", parallel: "Build & Test", verify: "Verify", review: "Review" };
+
 export const nodeId = {
     design: (key: string) => `d_${key.toLowerCase()}`,
     spec: (key: string) => `s_${key.toLowerCase()}`,
@@ -163,6 +165,8 @@ export class Orchestrator {
                 return this.sendBack(action.chips, action.text);
             case "reset":
                 return this.reset();
+            case "stop":
+                return this.stop();
             case "retry":
                 return this.feature ? this.resume() : this.showIdea();
             case "setStageModels":
@@ -639,6 +643,24 @@ export class Orchestrator {
         f.stage = "design";
         this.d.db.update(t.features).set({ iteration: f.iteration }).where(eq(t.features.id, f.id)).run();
         await this.runDesign();
+    }
+
+    /**
+     * Kills every running agent of the feature and pauses it. The checkpoint,
+     * worktrees and branches stay, so Retry picks the stage up again.
+     */
+    private stop(): void {
+        const f = this.feature;
+        if (!f || !this.moving) return;
+        this.abort.abort();
+        this.d.broker.cancelFeature(f.id);
+        if (this.specGap) this.specGap.resolve("");
+        this.specGap = null;
+        this.d.db.update(t.features).set({ status: "paused", checkpoint: f, updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
+        this.moving = false;
+        this.status = "stopped";
+        this.modal = { kind: "error", message: `Stopped during ${STAGE_NAMES[f.stage] ?? f.stage}. Retry picks it up from there, or start a new idea.`, canRetry: true };
+        this.push();
     }
 
     private async reset(): Promise<void> {

@@ -123,6 +123,11 @@ export function App() {
                             {peeking ? "show modal" : "peek canvas"}
                         </button>
                     ) : null}
+                    {view.featureId && view.moving ? (
+                        <button type="button" onClick={() => act({ type: "stop" })} className="hover:text-[var(--foreground)] transition">
+                            ■ stop
+                        </button>
+                    ) : null}
                     {view.featureId ? (
                         <button type="button" onClick={() => act({ type: "reset" })} className="hover:text-[var(--foreground)] transition">
                             ↺ new idea

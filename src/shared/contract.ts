@@ -106,6 +106,8 @@ export type Action =
     | { type: "reflect"; choice: number | null }
     | { type: "sendBack"; chips: string[]; text: string }
     | { type: "reset" }
+    /** Stop the agents now; the feature pauses where it is and Retry resumes it. */
+    | { type: "stop" }
     | { type: "retry" }
     | { type: "setStageModels"; stage: keyof StageConfigs; models: string[] }
     | { type: "permission"; id: string; allow: boolean }

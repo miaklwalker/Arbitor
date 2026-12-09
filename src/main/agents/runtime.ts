@@ -15,7 +15,7 @@ import { localProcessSandbox } from "@tanstack/ai-sandbox-local-process";
 import type { z } from "zod";
 import { type ModelInfo, modelByKey } from "#shared/models.ts";
 import type { PermissionBroker } from "./broker.ts";
-import { ARBITER_POLICY, classifyAcpRequest, commandOf } from "./policy.ts";
+import { ARBITER_POLICY, classifyAcpRequest, classifyClaudeRequest, commandOf } from "./policy.ts";
 import { nodeForRole } from "./nodes.ts";
 import type { RunHub } from "./run-hub.ts";
 import { withSessionModel } from "./session-model.ts";
@@ -185,13 +185,20 @@ export class AgentRuntime {
 
     private adapterFor(model: ModelInfo, call: AgentCall<z.ZodType | undefined>) {
         if (model.provider === "claude-code") {
-            return claudeCodeText(model.modelId as never, {
+            const adapter = claudeCodeText(model.modelId as never, {
                 authMode: "host",
                 permissionMode: "default",
                 settingSources: ["project", "local"],
                 streamPartials: true,
                 emitDiff: false,
             });
+            // The adapter's own resolver denies an `ask` at once and expects a
+            // re-run, so the agent saw a failure and the pop-up came after the run.
+            // Ours holds Claude's permission prompt open until the broker has an
+            // answer, the same as the ACP path. (The tool bridge awaits it.)
+            (adapter as unknown as { buildPermissionResolver: () => (r: ClaudePermissionRequest) => Promise<ClaudePermissionAnswer> }).buildPermissionResolver = () => (request) =>
+                this.decideClaude(request, call);
+            return adapter;
         }
         return acpCompatibleText(model.modelId, {
             name: "antigravity",
@@ -201,6 +208,24 @@ export class AgentRuntime {
             onPermissionRequest: (request) => this.decideAcp(request, call),
             openTransport: (ctx) => openAgyTransport(ctx, model.modelId, this.log),
         });
+    }
+
+    private async decideClaude(request: ClaudePermissionRequest, call: AgentCall<z.ZodType | undefined>): Promise<ClaudePermissionAnswer> {
+        const toolName = request.tool_name ?? "tool";
+        const input = (request.input ?? {}) as Record<string, unknown>;
+        const decision = classifyClaudeRequest(toolName, input, call.cwd);
+        if (decision === "allow") return { behavior: "allow", updatedInput: input };
+        if (decision === "deny") return { behavior: "deny", message: "Blocked by Arbiter's policy. Don't retry it; find another way." };
+        const command = typeof input.command === "string" ? input.command : undefined;
+        const target = ["file_path", "notebook_path", "path", "url"].map((k) => input[k]).find((v): v is string => typeof v === "string");
+        const allow = await this.broker.request({
+            featureId: call.featureId,
+            agent: call.label,
+            key: `${toolName}:${command ?? target ?? JSON.stringify(input).slice(0, 200)}`,
+            title: command ? `Run: ${command}` : `${toolName}${target ? ` ${target}` : ""}`,
+            ...(command && target ? { detail: target } : {}),
+        });
+        return allow ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "Declined in Arbiter. Continue without it." };
     }
 
     private async decideAcp(request: AcpPermissionRequest, call: AgentCall<z.ZodType | undefined>): Promise<AcpPermissionOutcome> {
@@ -234,6 +259,13 @@ async function openAgyTransport(ctx: AcpHarnessContext, modelId: string, log: (m
     const stream = withSessionModel(ndJsonStream(bytes.writable, bytes.readable), modelId, (m) => log(`[agy] ${m}`));
     return { kind: "stream", stream: stream as never, dispose: () => bytes.kill(), stderrTail: bytes.stderrTail };
 }
+
+/** What Claude Code sends its `--permission-prompt-tool`, and what it expects back. */
+interface ClaudePermissionRequest {
+    tool_name?: string;
+    input?: unknown;
+}
+type ClaudePermissionAnswer = { behavior: "allow"; updatedInput: Record<string, unknown> } | { behavior: "deny"; message: string };
 
 function pushUnique(list: PendingApproval[], item: PendingApproval): void {
     if (!list.some((p) => p.approvalId === item.approvalId)) list.push(item);
