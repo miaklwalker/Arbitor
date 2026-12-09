@@ -1,4 +1,4 @@
-import type { HistoryOverview, HistoryWindow, RunReplay } from "./history.ts";
+import type { FeatureRunSummary, HistoryOverview, HistoryWindow, RunReplay } from "./history.ts";
 import type { Provider, StageConfigs, WorkerTrack } from "./models.ts";
 
 /** v16's six visible stages. */
@@ -294,6 +294,7 @@ export interface ArbiterBridge {
     /** Every run (live or past) behind a canvas node of the current feature, oldest first. */
     listRuns(nodeId: string): Promise<RunSummary[]>;
     historyOverview(days?: HistoryWindow): Promise<HistoryOverview>;
+    featureSummary(featureId: string): Promise<FeatureRunSummary | null>;
     runReplay(featureId: string): Promise<RunReplay>;
 }
 
@@ -319,5 +320,6 @@ export const IPC = {
     hydrate: "arbiter:hydrate",
     listRuns: "arbiter:list-runs",
     historyOverview: "arbiter:history-overview",
+    featureSummary: "arbiter:feature-summary",
     runReplay: "arbiter:run-replay",
 } as const;

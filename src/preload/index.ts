@@ -18,6 +18,7 @@ const bridge: ArbiterBridge = {
     },
     listRuns: (nodeId) => ipcRenderer.invoke(IPC.listRuns, nodeId),
     historyOverview: (days) => ipcRenderer.invoke(IPC.historyOverview, days),
+    featureSummary: (featureId) => ipcRenderer.invoke(IPC.featureSummary, featureId),
     runReplay: (featureId) => ipcRenderer.invoke(IPC.runReplay, featureId),
     joinRun(runId, onChunk, onEnd) {
         const sub = `s${++subCounter}`;

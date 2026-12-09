@@ -124,7 +124,7 @@ export function App() {
             {/* v9 Constellation Logo & Monospace Header */}
             <header className="relative z-30 max-w-6xl w-full mx-auto px-5 sm:px-8 pt-5 pb-2 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
                 <div className="flex items-center gap-3">
-                    <button type="button" onClick={() => act({ type: "reset" })} className="flex items-center gap-2.5 text-left">
+                    <div className="flex items-center gap-2.5">
                         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="text-[var(--foreground)]" aria-hidden="true">
                             <circle cx="2.2" cy="8" r="1.7" fill="currentColor" />
                             <circle cx="6.2" cy="4.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
@@ -135,7 +135,7 @@ export function App() {
                             <circle cx="14" cy="8" r="1.7" fill="currentColor" />
                         </svg>
                         <span className="font-semibold tracking-[0.14em] uppercase">Arbiter</span>
-                    </button>
+                    </div>
                     <span className="text-[var(--muted-foreground)] opacity-35">/</span>
                     <span className="font-mono text-[var(--muted-foreground)]">{view.status}</span>
                 </div>
@@ -165,7 +165,7 @@ export function App() {
                         </details>
                     ) : null}
                     {!onboarding && !interrupt && (
-                        <button type="button" onClick={() => setHistoryOpen(true)} className="hover:text-[var(--foreground)] transition">Stats &amp; Replay</button>
+                        <button type="button" onClick={() => setHistoryOpen(true)} className="hover:text-[var(--foreground)] transition">Run history</button>
                     )}
                     {view.iteration > 1 ? <span className="text-[var(--foreground)]">round {view.iteration}</span> : null}
                     {hasModal && !onboarding ? (

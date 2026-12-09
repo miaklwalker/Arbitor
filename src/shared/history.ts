@@ -21,12 +21,30 @@ export interface HandoffUsage {
     outputTokens: number;
 }
 
+export interface FeatureHistoryEntry {
+    id: string;
+    label: string;
+    projectId: string;
+    startedAt: number;
+    status: string;
+}
+
+export interface FeatureRunSummary {
+    request: string;
+    status: string;
+    stage: string;
+    branch: string | null;
+    summary: string;
+    advisories: { title: string; summary: string }[];
+}
+
 export interface HistoryOverview {
     projects: { id: string; name: string }[];
     modelOutcomes: ModelOutcomeStats[];
     usage: HandoffUsage[];
     findings: { projectId: string; fault: string; count: number }[];
-    replays: { id: string; label: string; projectId: string; startedAt: number; status: string }[];
+    summaries: FeatureHistoryEntry[];
+    replays: FeatureHistoryEntry[];
     outcomesTruncated: boolean;
 }
 

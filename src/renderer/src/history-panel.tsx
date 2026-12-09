@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { HistoryOverview, HistoryWindow, ReplayEvent, ReplaySnapshot, RunReplay } from "#shared/history.ts";
+import type { FeatureRunSummary, HistoryOverview, HistoryWindow, ReplayEvent, ReplaySnapshot, RunReplay } from "#shared/history.ts";
 import { StageCanvas } from "./canvas.ts";
 
 const quietButton = "rounded-full quiet-box px-3 py-1 disabled:opacity-40";
@@ -12,7 +12,7 @@ const stageLabels: Record<string, string> = {
 
 export function HistoryPanel({ close }: { close: () => void }) {
     const dialog = useRef<HTMLDialogElement>(null);
-    const [tab, setTab] = useState<"stats" | "replay">("stats");
+    const [tab, setTab] = useState<"summaries" | "stats" | "replay">("summaries");
     const [overview, setOverview] = useState<HistoryOverview>();
     const [failed, setFailed] = useState(false);
     const [project, setProject] = useState("");
@@ -34,11 +34,12 @@ export function HistoryPanel({ close }: { close: () => void }) {
     return (
         <dialog ref={dialog} aria-labelledby="history-title" onCancel={(event) => { event.preventDefault(); close(); }} className="modal-card m-auto max-h-[88vh] w-[min(58rem,94vw)] overflow-y-auto rounded-2xl p-5 text-[var(--foreground)] backdrop:bg-black/40 sm:p-6">
             <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                <h2 id="history-title" className="font-semibold">Stats & Replay</h2>
+                <h2 id="history-title" className="font-semibold">Run history</h2>
                 <button type="button" className={quietButton} onClick={close}>Close</button>
             </header>
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3 font-mono text-xs">
-                <div className="flex gap-2" aria-label="History view">
+                <div className="flex flex-wrap gap-2" aria-label="History view">
+                    <button type="button" aria-pressed={tab === "summaries"} className={`${quietButton} ${tab === "summaries" ? "selected-fill" : ""}`} onClick={() => setTab("summaries")}>Summaries</button>
                     <button type="button" aria-pressed={tab === "stats"} className={`${quietButton} ${tab === "stats" ? "selected-fill" : ""}`} onClick={() => setTab("stats")}>Model stats</button>
                     <button type="button" aria-pressed={tab === "replay"} className={`${quietButton} ${tab === "replay" ? "selected-fill" : ""}`} onClick={() => setTab("replay")}>Replay</button>
                 </div>
@@ -60,9 +61,71 @@ export function HistoryPanel({ close }: { close: () => void }) {
                     </select>
                 </label>}
             </div>
-            {overview ? (tab === "stats" ? <ModelStats overview={overview} project={project} /> : <ReplayPicker overview={overview} project={project} />)
-                : <p className={`text-sm ${muted}`} role={failed ? "alert" : "status"}>{failed ? "Couldn’t load history." : "Loading history…"}</p>}
+            {overview && tab === "summaries" && <SummaryPicker overview={overview} project={project} />}
+            {overview && tab === "stats" && <ModelStats overview={overview} project={project} />}
+            {overview && tab === "replay" && <ReplayPicker overview={overview} project={project} />}
+            {!overview && <p className={`text-sm ${muted}`} role={failed ? "alert" : "status"}>{failed ? "Couldn’t load history." : "Loading history…"}</p>}
         </dialog>
+    );
+}
+
+function SummaryPicker({ overview, project }: { overview: HistoryOverview; project: string }) {
+    const [selected, setSelected] = useState("");
+    const runs = overview.summaries.filter((run) => !project || run.projectId === project);
+    const selectedId = runs.some(({ id }) => id === selected) ? selected
+        : (runs.find(({ status }) => status === "merged") ?? runs[0])?.id;
+    if (!selectedId) return <p className={muted}>No runs recorded for this project selection.</p>;
+
+    return (
+        <div className="space-y-4">
+            <label className="flex flex-wrap items-center gap-2 text-xs font-mono">Feature run
+                <select value={selectedId} onChange={(event) => setSelected(event.currentTarget.value)} className="min-w-0 flex-1 rounded px-2 py-1 quiet-box">
+                    {runs.map(({ id, label, startedAt, status, projectId }) => <option key={id} value={id}>
+                        {label} · {overview.projects.find((p) => p.id === projectId)?.name ?? "Project"} · {new Date(startedAt).toLocaleDateString()} · {status}
+                    </option>)}
+                </select>
+            </label>
+            <SummaryDetail key={selectedId} featureId={selectedId} />
+        </div>
+    );
+}
+
+function SummaryDetail({ featureId }: { featureId: string }) {
+    const [summary, setSummary] = useState<FeatureRunSummary | null>();
+    const [failed, setFailed] = useState(false);
+    useEffect(() => {
+        let alive = true;
+        void window.arbiter.featureSummary(featureId).then(
+            (data) => { if (alive) setSummary(data); },
+            () => { if (alive) setFailed(true); },
+        );
+        return () => { alive = false; };
+    }, [featureId]);
+
+    if (!summary) return (
+        <p role={failed ? "alert" : "status"} className={muted}>
+            {failed ? "Couldn’t load the summary." : summary === null ? "This run is no longer available." : "Loading summary…"}
+        </p>
+    );
+    return (
+        <article className="space-y-4 text-sm">
+            <p className={`font-mono text-xs capitalize ${muted}`}>{summary.status} · {stageLabels[summary.stage] ?? summary.stage}</p>
+            {summary.branch && <p className={`break-all font-mono text-xs ${muted}`}>{summary.branch}</p>}
+            <section className="space-y-1">
+                <h3 className="font-medium">Original request</h3>
+                <p className="whitespace-pre-wrap break-words">{summary.request}</p>
+            </section>
+            <section className="space-y-1">
+                <h3 className="font-medium">Run summary</h3>
+                <p className={`whitespace-pre-wrap break-words ${muted}`}>{summary.summary || "This run has no saved summary."}</p>
+            </section>
+            {summary.advisories.map(({ title, summary: report }, index) => (
+                <details key={`${index}:${title}`} className="rounded-xl quiet-box px-3 py-2">
+                    <summary className="cursor-pointer font-medium">{title}</summary>
+                    <p className={`pt-2 whitespace-pre-wrap break-words ${muted}`}>{report}</p>
+                </details>
+            ))}
+        </article>
     );
 }
 

@@ -1,6 +1,6 @@
-import { asc, count, desc, eq, exists, gte, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, exists, gte, sql } from "drizzle-orm";
 import { z } from "zod";
-import type { HistoryOverview, ModelOutcomeStats, RunReplay } from "#shared/history.ts";
+import type { FeatureHistoryEntry, FeatureRunSummary, HistoryOverview, ModelOutcomeStats, RunReplay } from "#shared/history.ts";
 import type { Db } from "./db/client.ts";
 import * as t from "./db/schema.ts";
 
@@ -59,14 +59,52 @@ export function loadHistoryOverview(db: Db, days?: unknown): HistoryOverview {
         .from(t.verifyFindings).innerJoin(t.features, eq(t.verifyFindings.featureId, t.features.id))
         .where(since === undefined ? undefined : gte(t.verifyFindings.createdAt, new Date(since)))
         .groupBy(t.features.projectId, t.verifyFindings.fault).all();
-    const replays = db.select({
-        id: t.features.id, label: t.features.idea, projectId: t.features.projectId, startedAt: t.features.createdAt, status: t.features.status,
-    }).from(t.features).where(exists(db.select({ id: t.topologyEvents.id }).from(t.topologyEvents).where(eq(t.topologyEvents.featureId, t.features.id))))
-        .orderBy(desc(t.features.createdAt), desc(t.features.id)).limit(100).all()
-        .map(({ label, startedAt, ...feature }) => ({
-            ...feature, label: label.replace(/\s+/g, " ").trim().slice(0, 120), startedAt: startedAt.getTime(),
-        }));
-    return { projects, modelOutcomes: [...stats.values()], usage, findings, replays, outcomesTruncated: outcomes.length > outcomeLimit };
+    const featureColumns = {
+        id: t.features.id, label: t.features.idea, projectId: t.features.projectId,
+        startedAt: t.features.createdAt, status: t.features.status,
+    };
+    const entry = ({ label, startedAt, ...feature }: Omit<FeatureHistoryEntry, "startedAt"> & { startedAt: Date }): FeatureHistoryEntry => ({
+        ...feature, label: label.replace(/\s+/g, " ").trim().slice(0, 120), startedAt: startedAt.getTime(),
+    });
+    const summaries = db.select(featureColumns).from(t.features)
+        .orderBy(desc(t.features.updatedAt), desc(t.features.createdAt), desc(t.features.id)).limit(100).all().map(entry);
+    const replays = db.select(featureColumns).from(t.features)
+        .where(exists(db.select({ id: t.topologyEvents.id }).from(t.topologyEvents).where(eq(t.topologyEvents.featureId, t.features.id))))
+        .orderBy(desc(t.features.createdAt), desc(t.features.id)).limit(100).all().map(entry);
+    return { projects, modelOutcomes: [...stats.values()], usage, findings, summaries, replays, outcomesTruncated: outcomes.length > outcomeLimit };
+}
+
+const advisorySchema = z.object({ title: z.string(), summary: z.string() });
+const checkpointSummarySchema = z.object({
+    summary: z.string().nullish().catch(undefined),
+    tasteReview: advisorySchema.nullish().catch(undefined),
+    workflowAdvisories: z.array(advisorySchema).optional().catch(undefined),
+});
+const verdictSummarySchema = z.object({ summary: z.string() });
+
+export function loadFeatureSummary(db: Db, featureId: unknown): FeatureRunSummary | null {
+    if (typeof featureId !== "string" || !featureId || featureId.length > 128) return null;
+    const feature = db.select({
+        request: t.features.idea, status: t.features.status, stage: t.features.stage,
+        branch: t.features.branch, checkpoint: t.features.checkpoint,
+    }).from(t.features).where(eq(t.features.id, featureId)).get();
+    if (!feature) return null;
+
+    const { checkpoint, ...run } = feature;
+    const saved = checkpointSummarySchema.safeParse(checkpoint);
+    const data = saved.success ? saved.data : undefined;
+    let summary = data?.summary ?? "";
+    if (!summary) {
+        const verdict = db.select({ data: t.artifacts.data }).from(t.artifacts)
+            .where(and(eq(t.artifacts.featureId, featureId), eq(t.artifacts.kind, "verdict")))
+            .orderBy(desc(t.artifacts.createdAt), sql`rowid desc`).limit(1).get();
+        const fallback = verdictSummarySchema.safeParse(verdict?.data);
+        if (fallback.success) summary = fallback.data.summary;
+    }
+    return {
+        ...run, summary,
+        advisories: [...(data?.tasteReview ? [data.tasteReview] : []), ...(data?.workflowAdvisories ?? [])],
+    };
 }
 
 export function loadRunReplay(db: Db, featureId: unknown): RunReplay {

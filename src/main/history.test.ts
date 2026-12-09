@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { DEFAULT_STAGE_CONFIGS } from "#shared/models.ts";
 import { openDb } from "./db/client.ts";
 import * as t from "./db/schema.ts";
-import { loadHistoryOverview, loadRunReplay } from "./history.ts";
+import { loadFeatureSummary, loadHistoryOverview, loadRunReplay } from "./history.ts";
 
 it("summarizes observed model fit separately from usage and verifier findings", () => {
     const db = openDb(":memory:", path.resolve("drizzle"));
@@ -65,6 +65,44 @@ it("loads only one feature's valid timeline in recording order, including events
             { kind: "flow", at: createdAt.getTime(), data: { kind: "sendBack", from: "s_opus", to: ["d_opus"], rewindTo: "design" } },
         ]);
         expect(loadRunReplay(db, { invalid: true }).events).toEqual([]);
+    } finally {
+        db.$client.close();
+    }
+});
+
+
+it("keeps merged summaries and advisory results readable after another run is abandoned", () => {
+    const db = openDb(":memory:", path.resolve("drizzle"));
+    try {
+        db.insert(t.projects).values({ id: "p", path: "/project", name: "Sample", baseBranch: "main" }).run();
+        db.insert(t.features).values([
+            {
+                id: "merged", projectId: "p", idea: "Add elapsed time", status: "merged",
+                stage: "review", branch: "arbiter/merged/feature", checkpoint: {
+                    summary: "Elapsed time is displayed.",
+                    workflowAdvisories: [{ stepId: "contract", title: "Spec contract check", summary: "The timestamp types are clear." }],
+                    tasteReview: { title: "Taste review", summary: "The layout stays readable." },
+                    internalPreference: "This field must not be sent to the renderer.",
+                },
+            },
+            { id: "abandoned", projectId: "p", idea: "Show time on the canvas", status: "abandoned", stage: "idea" },
+            { id: "legacy", projectId: "p", idea: "Legacy run", status: "paused", stage: "verify" },
+        ]).run();
+        db.insert(t.artifacts).values({
+            id: "legacy-verdict", featureId: "legacy", kind: "verdict", data: { summary: "One test needs attention." },
+        }).run();
+
+        expect(loadHistoryOverview(db).summaries.map(({ id }) => id)).toEqual(expect.arrayContaining(["merged", "abandoned", "legacy"]));
+        expect(loadFeatureSummary(db, "merged")).toEqual({
+            request: "Add elapsed time", status: "merged", stage: "review", branch: "arbiter/merged/feature",
+            summary: "Elapsed time is displayed.", advisories: [
+                { title: "Taste review", summary: "The layout stays readable." },
+                { title: "Spec contract check", summary: "The timestamp types are clear." },
+            ],
+        });
+        expect(loadFeatureSummary(db, "abandoned")).toMatchObject({ request: "Show time on the canvas", status: "abandoned", summary: "" });
+        expect(loadFeatureSummary(db, "legacy")).toMatchObject({ summary: "One test needs attention." });
+        expect(loadFeatureSummary(db, "missing")).toBeNull();
     } finally {
         db.$client.close();
     }
