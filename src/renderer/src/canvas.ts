@@ -36,7 +36,17 @@ interface WispMeta { phaseA: number; phaseB: number; motes: Mote[] }
 interface GraphNode { id: string; stage: StageKey; x: number; y: number; model: string; lit: boolean; current: boolean; pinned: boolean; revealAlpha: number; workflowStep?: WorkflowStepView }
 interface Edge { from: string; to: string; progress: number; meta: WispMeta }
 interface Light { edge: Edge; startTime: number; duration: number; pos: { x: number; y: number } | null; wake: Array<{ x: number; y: number; vx: number; vy: number; r: number; a: number }>; onDone: (() => void) | null }
-type Palette = { fg: number[]; muted: number[]; isDark: boolean; silk: number[]; orb: number[]; core: number[] };
+type Palette = { fg: number[]; muted: number[]; card: number[]; border: number[]; isDark: boolean; silk: number[]; orb: number[]; core: number[] };
+
+export interface CanvasNodeTarget {
+    id: string;
+    label: string;
+    marker: { x: number; y: number; r: number };
+    capsule: { x: number; y: number; w: number; h: number } | null;
+    active: boolean;
+    waiting: boolean;
+    elapsed: string | null;
+}
 
 export interface CanvasInputs {
     stage: StageKey;
@@ -46,6 +56,8 @@ export interface CanvasInputs {
     selectedNodeId: string | null;
     activeNodeIds: string[];
     waitingNodeIds?: string[];
+    /** Formatted elapsed duration per active or waiting node ID. */
+    nodeElapsed?: Record<string, string>;
     /** Quiet line under the verify node, e.g. "round 2/3". */
     verifyLabel: string | null;
 }
@@ -108,6 +120,7 @@ export class StageCanvas {
     private raf = 0;
     private readonly resizeObserver: ResizeObserver;
     private iteration = 1;
+    private capsuleRects = new Map<string, { x: number; y: number; w: number; h: number }>();
     hoveredStageKey: StageKey | null = null;
     hoveredNodeId: string | null = null;
 
@@ -117,6 +130,7 @@ export class StageCanvas {
         private readonly inputs: () => CanvasInputs,
         private readonly onStageClick: (key: StageKey) => void,
         private readonly onNodeClick: (nodeId: string) => void = () => {},
+        private readonly onTargetsChange: () => void = () => {},
     ) {
         const ctx = canvas.getContext("2d");
         const swatch = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
@@ -353,10 +367,12 @@ export class StageCanvas {
         const fg = this.resolveRgb(s.getPropertyValue("--foreground").trim() || "#f5f6fa");
         const bg = this.resolveRgb(s.getPropertyValue("--background").trim() || "#0d0e12");
         const muted = this.resolveRgb(s.getPropertyValue("--muted-foreground").trim() || "#888");
+        const card = this.resolveRgb(s.getPropertyValue("--card").trim() || "#15171d");
+        const border = this.resolveRgb(s.getPropertyValue("--border").trim() || "#2c2f38");
         const bgLum = (0.299 * (bg[0] ?? 0) + 0.587 * (bg[1] ?? 0) + 0.114 * (bg[2] ?? 0)) / 255;
         const isDark = bgLum < 0.5;
         this.cachedPal = {
-            fg, muted, isDark,
+            fg, muted, card, border, isDark,
             silk: isDark ? [236, 240, 252] : [36, 40, 52],
             orb: isDark ? [214, 224, 245] : [48, 54, 70],
             core: isDark ? [255, 255, 255] : [16, 18, 24],
@@ -374,6 +390,110 @@ export class StageCanvas {
         this.canvas.width = Math.round(this.cw * dpr);
         this.canvas.height = Math.round(this.ch * dpr);
         this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        this.onTargetsChange();
+    }
+
+    setHoveredNode(nodeId: string | null): void {
+        this.hoveredNodeId = nodeId;
+        this.canvas.style.cursor = this.hoveredStageKey || nodeId ? "pointer" : "default";
+    }
+
+    private isInspectableNode(n: GraphNode): boolean {
+        return Boolean(n.lit && n.model && (n.workflowStep || (n.stage !== "idea" && n.stage !== "review")));
+    }
+
+    private nodeLabel(n: GraphNode, stage: StageKey): string | null {
+        if (n.workflowStep) {
+            return n.workflowStep.oneTime ? `${n.workflowStep.label} · once` : n.workflowStep.label;
+        }
+        if (n.lit && n.model) {
+            return n.stage === "design" && stage === "design" ? "3 options" : n.model;
+        }
+        return null;
+    }
+
+    private computeCapsuleLayout(n: GraphNode, p: { x: number; y: number }, r: number, label: string, elapsed: string) {
+        const ctx = this.ctx;
+        const fontSize = n.workflowStep ? 11 : 11.5;
+        const labelFont = `400 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        const timeFont = "500 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+
+        ctx.save();
+        ctx.font = labelFont;
+        const rawNameW = ctx.measureText(label).width;
+        const nameW = n.workflowStep ? Math.min(rawNameW, this.cw * 0.14) : rawNameW;
+
+        ctx.font = timeFont;
+        (ctx as CanvasRenderingContext2D & { fontVariantNumeric?: string }).fontVariantNumeric = "tabular-nums";
+        const template = elapsed.includes("h") ? "88h 88m 88s" : elapsed.includes("m") ? "88m 88s" : "88s";
+        const timeBoxW = Math.max(ctx.measureText(elapsed).width, ctx.measureText(template).width);
+        ctx.restore();
+
+        const pillH = 22;
+        const padL = 9;
+        const dotR = 2.6;
+        const dotGap = 6;
+        const padMidL = 8;
+        const padMidR = 8;
+        const padR = 9;
+        const leftW = padL + dotR * 2 + dotGap + nameW + padMidL;
+        const rightW = padMidR + timeBoxW + padR;
+        const pillW = leftW + rightW;
+        const pillX = Math.round(p.x - pillW / 2);
+        const pillY = Math.round(p.y + r + 8);
+        return {
+            pillX, pillY, pillW, pillH, leftW, rightW,
+            dotR, dotX: pillX + padL + dotR, dotY: pillY + pillH / 2,
+            nameX: pillX + padL + dotR * 2 + dotGap, nameW,
+            labelFont, timeFont,
+        };
+    }
+
+    private roundRectPath(x: number, y: number, w: number, h: number, radius: number): void {
+        const ctx = this.ctx;
+        const r = Math.min(radius, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.arcTo(x + w, y, x + w, y + h, r);
+        ctx.arcTo(x + w, y + h, x, y + h, r);
+        ctx.arcTo(x, y + h, x, y, r);
+        ctx.arcTo(x, y, x + w, y, r);
+        ctx.closePath();
+    }
+
+    /** Returns keyboard/DOM hit targets for all inspectable nodes and their capsules. */
+    interactiveTargets(): CanvasNodeTarget[] {
+        const { stage, activeNodeIds, waitingNodeIds, nodeElapsed } = this.inputs();
+        const targets: CanvasNodeTarget[] = [];
+        for (const n of this.nodes) {
+            if (!this.isInspectableNode(n)) continue;
+            const p = this.ptOf(n);
+            const r = n.lit ? 9.0 : n.pinned ? 6.0 : 4.8;
+            const waiting = Boolean(waitingNodeIds?.includes(n.id));
+            const active = !waiting && (activeNodeIds.includes(n.id) || n.workflowStep?.status === "active");
+            const label = this.nodeLabel(n, stage) ?? n.model;
+            const elapsed = active || waiting ? (nodeElapsed?.[n.id] ?? "0s") : null;
+            let capsule: { x: number; y: number; w: number; h: number } | null = null;
+            if ((active || waiting) && label) {
+                const existing = this.capsuleRects.get(n.id);
+                if (existing) {
+                    capsule = existing;
+                } else {
+                    const layout = this.computeCapsuleLayout(n, p, r, label, elapsed ?? "0s");
+                    capsule = { x: layout.pillX, y: layout.pillY, w: layout.pillW, h: layout.pillH };
+                }
+            }
+            targets.push({
+                id: n.id,
+                label,
+                marker: { x: p.x, y: p.y, r },
+                capsule,
+                active,
+                waiting,
+                elapsed,
+            });
+        }
+        return targets;
     }
 
     private find(id: string) { return this.nodes.find((n) => n.id === id); }
@@ -490,10 +610,103 @@ export class StageCanvas {
         ctx.restore();
     }
 
+    private drawSplitCapsule(
+        n: GraphNode,
+        p: { x: number; y: number },
+        r: number,
+        label: string,
+        elapsed: string,
+        pal: Palette,
+        active: boolean,
+        waiting: boolean,
+        selected: boolean,
+        breath: number,
+    ): { x: number; y: number; w: number; h: number } {
+        const ctx = this.ctx;
+        const layout = this.computeCapsuleLayout(n, p, r, label, elapsed);
+        const { pillX, pillY, pillW, pillH, leftW, rightW, dotR, dotX, dotY, nameX, nameW, labelFont, timeFont } = layout;
+        const radius = pillH / 2;
+        const hovered = this.hoveredNodeId === n.id;
+
+        ctx.save();
+        this.roundRectPath(pillX, pillY, pillW, pillH, radius);
+        ctx.clip();
+
+        ctx.fillStyle = rgb(pal.card, 0.92 * n.revealAlpha);
+        ctx.fillRect(pillX, pillY, pillW, pillH);
+
+        ctx.fillStyle = rgb(pal.fg, (waiting ? 0.045 : 0.095) * n.revealAlpha);
+        ctx.fillRect(pillX + leftW, pillY, rightW, pillH);
+
+        const divX = Math.round(pillX + leftW) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(divX, pillY + 4);
+        ctx.lineTo(divX, pillY + pillH - 4);
+        ctx.strokeStyle = rgb(pal.fg, (selected ? 0.34 : waiting ? 0.14 : 0.22) * n.revealAlpha);
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.save();
+        this.roundRectPath(pillX, pillY, pillW, pillH, radius);
+        if (selected) {
+            ctx.strokeStyle = rgb(pal.fg, 0.85 * n.revealAlpha);
+            ctx.lineWidth = 1.5;
+        } else if (hovered) {
+            ctx.strokeStyle = rgb(pal.fg, 0.48 * n.revealAlpha);
+            ctx.lineWidth = 1;
+        } else {
+            ctx.strokeStyle = rgb(pal.border, 0.85 * n.revealAlpha);
+            ctx.lineWidth = 1;
+        }
+        ctx.stroke();
+
+        // Status indicator in left segment: pulsing/steady solid dot for active, steady hollow circle for waiting.
+        if (waiting) {
+            ctx.beginPath();
+            ctx.arc(dotX, dotY, dotR, 0, Math.PI * 2);
+            ctx.strokeStyle = rgb(pal.fg, 0.72 * n.revealAlpha);
+            ctx.lineWidth = 1.25;
+            ctx.stroke();
+        } else if (active) {
+            if (!this.prefersReducedMotion) {
+                ctx.beginPath();
+                ctx.arc(dotX, dotY, dotR + 1.8 * breath, 0, Math.PI * 2);
+                ctx.fillStyle = rgb(pal.core, (0.12 + 0.22 * breath) * n.revealAlpha);
+                ctx.fill();
+            }
+            const dotAlpha = this.prefersReducedMotion ? 0.92 : 0.5 + 0.5 * breath;
+            ctx.beginPath();
+            ctx.arc(dotX, dotY, dotR, 0, Math.PI * 2);
+            ctx.fillStyle = rgb(pal.core, dotAlpha * n.revealAlpha);
+            ctx.fill();
+        }
+
+        // Left segment: node name.
+        ctx.font = labelFont;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = rgb(pal.fg, (waiting ? 0.75 : 0.92) * n.revealAlpha);
+        ctx.fillText(label, nameX, pillY + pillH / 2 + 0.5, nameW);
+
+        // Right segment: elapsed duration in tabular monospace figures.
+        ctx.font = timeFont;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        (ctx as CanvasRenderingContext2D & { fontVariantNumeric?: string }).fontVariantNumeric = "tabular-nums";
+        ctx.fillStyle = waiting ? rgb(pal.muted, 0.85 * n.revealAlpha) : rgb(pal.fg, 0.94 * n.revealAlpha);
+        ctx.fillText(elapsed, pillX + leftW + rightW / 2, pillY + pillH / 2 + 0.5);
+        ctx.restore();
+
+        return { x: pillX, y: pillY, w: pillW, h: pillH };
+    }
+
     private readonly animationLoop = (now: number) => {
         const ctx = this.ctx;
-        const { stage, editingStageKey, designModels, selectedNodeId, activeNodeIds, waitingNodeIds, verifyLabel } = this.inputs();
+        const { stage, editingStageKey, designModels, selectedNodeId, activeNodeIds, waitingNodeIds, nodeElapsed, verifyLabel } = this.inputs();
         this.frameTick++;
+        this.capsuleRects.clear();
+        let targetsDirty = false;
         const pal = this.getPalette();
         ctx.clearRect(0, 0, this.cw, this.ch);
 
@@ -555,6 +768,7 @@ export class StageCanvas {
             L.wake = L.wake.filter((w) => w.a > 0.04);
             if (raw >= 1) {
                 L.edge.progress = 1;
+                if (!b.lit) targetsDirty = true;
                 b.lit = true;
                 b.current = true;
                 const done = L.onDone;
@@ -606,6 +820,7 @@ export class StageCanvas {
             this.drawTravellingWispHead(this.returnArcSinglePoint(pA, pB, eased, arc.meta, depth), [], pal);
             if (raw >= 1) {
                 // The rejected node glows while it fixes.
+                if (!b.lit) targetsDirty = true;
                 b.lit = true;
                 b.current = true;
                 this.sendBackTraces.set(`${arc.from}>${arc.to}`, { from: arc.from, to: arc.to, meta: arc.meta });
@@ -701,53 +916,70 @@ export class StageCanvas {
                 ctx.lineWidth = 1;
                 ctx.stroke();
             }
+            const label = this.nodeLabel(n, stage);
+            const showCapsule = Boolean(n.lit && label && (active || waiting));
+            let capsuleRect: { x: number; y: number; w: number; h: number } | null = null;
+            if (showCapsule && label) {
+                capsuleRect = this.drawSplitCapsule(
+                    n,
+                    p,
+                    r,
+                    label,
+                    nodeElapsed?.[n.id] ?? "0s",
+                    pal,
+                    Boolean(active),
+                    Boolean(waiting),
+                    n.id === selectedNodeId,
+                    telemetry?.breath ?? 0.5,
+                );
+                this.capsuleRects.set(n.id, capsuleRect);
+            } else if (n.workflowStep && label) {
+                ctx.font = "400 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+                ctx.textAlign = "center";
+                ctx.fillStyle = rgb(pal.fg, n.lit ? 0.85 : 0.66);
+                ctx.fillText(label, p.x, p.y + r + 15, this.cw * 0.16);
+            } else if (n.lit && label) {
+                ctx.font = "400 13px ui-monospace, SFMono-Regular, Menlo, monospace";
+                ctx.textAlign = "center";
+                ctx.fillStyle = rgb(pal.fg, 0.78 * n.revealAlpha);
+                ctx.fillText(label, p.x, p.y + r + 20);
+            }
             if (n.lit && n.stage === "verify" && verifyLabel && !n.workflowStep) {
                 ctx.font = "400 11px ui-monospace, SFMono-Regular, Menlo, monospace";
                 ctx.textAlign = "center";
                 ctx.fillStyle = rgb(pal.fg, 0.48 * n.revealAlpha);
-                ctx.fillText(verifyLabel, p.x, p.y + r + 37);
-            }
-            if (n.workflowStep) {
-                ctx.font = "400 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-                ctx.textAlign = "center";
-                ctx.fillStyle = rgb(pal.fg, n.lit ? 0.85 : 0.66);
-                const label = n.workflowStep.oneTime ? `${n.workflowStep.label} · once` : n.workflowStep.label;
-                ctx.fillText(label, p.x, p.y + r + 15, this.cw * 0.16);
-            } else if (n.lit && n.model) {
-                let text = n.model;
-                if (n.stage === "design" && stage === "design") text = "3 options";
-                ctx.font = "400 13px ui-monospace, SFMono-Regular, Menlo, monospace";
-                ctx.textAlign = "center";
-                ctx.fillStyle = rgb(pal.fg, 0.78 * n.revealAlpha);
-                ctx.fillText(text, p.x, p.y + r + 20);
+                const sublabelY = capsuleRect ? capsuleRect.y + capsuleRect.h + 14 : p.y + r + 37;
+                ctx.fillText(verifyLabel, p.x, sublabelY);
             }
         });
 
+        if (targetsDirty) this.onTargetsChange();
         this.raf = requestAnimationFrame(this.animationLoop);
     };
 
-    // Canvas Stage Header Click -> Pin or Edit Stage Models
-    private readonly onMouseMove = (e: MouseEvent) => {
-        const rect = this.canvas.getBoundingClientRect();
-        const mx = e.clientX - rect.left;
-        const my = e.clientY - rect.top;
-        let hit: StageKey | null = null;
+    private hitTest(mx: number, my: number): { stage: StageKey | null; node: string | null } {
+        let stage: StageKey | null = null;
         if (my <= 38) {
             let nearest = 44;
             for (const st of STAGES) {
                 const distance = Math.abs(mx - st.x * this.cw);
                 if (distance < nearest) {
                     nearest = distance;
-                    hit = st.key;
+                    stage = st.key;
                 }
             }
         }
-        // Lit model nodes (not Idea / Review) open the run inspector.
+        // Lit model nodes (not Idea / Review) and their Split Label Capsules open the run inspector.
         let node: string | null = null;
-        if (!hit) {
+        if (!stage) {
             let best = 18 * 18;
             for (const n of this.nodes) {
-                if (!n.lit || !n.model || (!n.workflowStep && (n.stage === "idea" || n.stage === "review"))) continue;
+                if (!this.isInspectableNode(n)) continue;
+                const rect = this.capsuleRects.get(n.id);
+                if (rect && mx >= rect.x - 2 && mx <= rect.x + rect.w + 2 && my >= rect.y - 2 && my <= rect.y + rect.h + 2) {
+                    node = n.id;
+                    break;
+                }
                 const p = this.ptOf(n);
                 const d = (p.x - mx) ** 2 + (p.y - my) ** 2;
                 if (d < best) {
@@ -756,6 +988,13 @@ export class StageCanvas {
                 }
             }
         }
+        return { stage, node };
+    }
+
+    // Canvas Stage Header Click -> Pin or Edit Stage Models
+    private readonly onMouseMove = (e: MouseEvent) => {
+        const rect = this.canvas.getBoundingClientRect();
+        const { stage: hit, node } = this.hitTest(e.clientX - rect.left, e.clientY - rect.top);
         if (hit !== this.hoveredStageKey || node !== this.hoveredNodeId) {
             this.hoveredStageKey = hit;
             this.hoveredNodeId = node;
@@ -763,8 +1002,12 @@ export class StageCanvas {
         }
     };
 
-    private readonly onClick = () => {
-        if (this.hoveredStageKey) this.onStageClick(this.hoveredStageKey);
-        else if (this.hoveredNodeId) this.onNodeClick(this.hoveredNodeId);
+    private readonly onClick = (e: MouseEvent) => {
+        const rect = this.canvas.getBoundingClientRect();
+        const { stage, node } = this.hitTest(e.clientX - rect.left, e.clientY - rect.top);
+        const stageHit = stage ?? this.hoveredStageKey;
+        const nodeHit = node ?? this.hoveredNodeId;
+        if (stageHit) this.onStageClick(stageHit);
+        else if (nodeHit) this.onNodeClick(nodeHit);
     };
 }
