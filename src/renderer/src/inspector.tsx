@@ -2,6 +2,7 @@ import { useChat } from "@tanstack/ai-react";
 import { useEffect, useRef, useState } from "react";
 import type { AgentRunRef, Fault, RunSummary, VerifyRound, VerifyState } from "#shared/contract.ts";
 import { inspectConnection } from "./agent-streams.tsx";
+import { formatDuration, formatRunElapsed } from "./run-duration.ts";
 
 /**
  * Click a lit node on the canvas → its agent runs, live or past: the model's
@@ -14,6 +15,8 @@ const STAGE_OF: Record<string, string> = { d: "Design", s: "Behavior", p: "Build
 export function RunInspector({ nodeId, liveRuns, verify, close }: { nodeId: string; liveRuns: AgentRunRef[]; verify?: VerifyState; close: () => void }) {
     const [runs, setRuns] = useState<RunSummary[]>([]);
     const [picked, setPicked] = useState<string | null>(null);
+    const [now, setNow] = useState(() => Date.now());
+    const hasActiveRun = runs.some((r) => r.active);
     // Refetch whenever the set of live runs changes (a run started or ended).
     const liveKey = liveRuns.map((r) => `${r.runId}:${r.active}`).join(",");
     // biome-ignore lint/correctness/useExhaustiveDependencies: liveKey is the refresh signal
@@ -25,6 +28,12 @@ export function RunInspector({ nodeId, liveRuns, verify, close }: { nodeId: stri
         };
     }, [nodeId, liveKey]);
     useEffect(() => setPicked(null), [nodeId]);
+    useEffect(() => {
+        if (!hasActiveRun) return;
+        setNow(Date.now());
+        const interval = setInterval(() => setNow(Date.now()), 1000);
+        return () => clearInterval(interval);
+    }, [hasActiveRun]);
 
     const own = runs.filter((r) => r.nodeId === nodeId);
     const run = runs.find((r) => r.runId === picked) ?? own[own.length - 1] ?? runs[runs.length - 1];
@@ -45,21 +54,32 @@ export function RunInspector({ nodeId, liveRuns, verify, close }: { nodeId: stri
             {nodeId.startsWith("v_") && verify && verify.rounds.length > 0 ? <VerifyHistory verify={verify} /> : null}
             {runs.length > 1 ? (
                 <div className="flex flex-wrap gap-1.5 px-4 py-2.5 border-b border-[var(--border)] font-mono text-[11px]">
-                    {runs.map((r, i) => (
-                        <button
-                            key={r.runId}
-                            type="button"
-                            onClick={() => setPicked(r.runId)}
-                            className={`px-2.5 py-0.5 rounded-full quiet-box ${r.runId === run?.runId ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}
-                        >
-                            {r.active ? <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--foreground)] mr-1.5 align-middle animate-pulse" /> : null}
-                            {r.label.split(" · ")[1] ?? r.label} {roundOf(runs, i)}
-                        </button>
-                    ))}
+                    {runs.map((r, i) => {
+                        const isSelected = r.runId === run?.runId;
+                        return (
+                            <button
+                                key={r.runId}
+                                type="button"
+                                aria-pressed={isSelected}
+                                onClick={() => setPicked(r.runId)}
+                                className={`inline-flex overflow-hidden rounded-full quiet-box ${isSelected ? "selected-fill font-medium" : "text-[var(--foreground)]"}`}
+                            >
+                                <span className="px-2.5 py-0.5">
+                                    {r.active ? <span className="inline-block w-1.5 h-1.5 rounded-full bg-current mr-1.5 align-middle animate-pulse" /> : null}
+                                    {r.label.split(" · ")[1] ?? r.label} {roundOf(runs, i)}
+                                </span>
+                                <time
+                                    className={`whitespace-nowrap border-l border-[color-mix(in_srgb,currentColor_20%,transparent)] px-2 py-0.5 tabular-nums ${r.active ? "bg-[color-mix(in_srgb,currentColor_14%,transparent)] font-bold" : "bg-[color-mix(in_srgb,currentColor_7%,transparent)]"}`}
+                                >
+                                    {formatRunElapsed(r, now) ?? "—"}
+                                </time>
+                            </button>
+                        );
+                    })}
                 </div>
             ) : null}
             {run ? (
-                <RunTranscript key={run.runId} run={run} />
+                <RunTranscript key={run.runId} run={run} now={now} />
             ) : (
                 <p className="px-4 py-6 text-xs font-mono text-[var(--muted-foreground)]">no agent runs on this node yet</p>
             )}
@@ -145,7 +165,7 @@ function roundOf(runs: RunSummary[], i: number): string {
 
 type Part = { type: string; [k: string]: unknown };
 
-function RunTranscript({ run }: { run: RunSummary }) {
+function RunTranscript({ run, now }: { run: RunSummary; now: number }) {
     const { messages } = useChat({ threadId: `${run.threadId}#${run.runId}`, persistence: true, connection: inspectConnection });
     const scroller = useRef<HTMLDivElement>(null);
     const stick = useRef(true);
@@ -170,7 +190,7 @@ function RunTranscript({ run }: { run: RunSummary }) {
         >
             <div className="font-mono text-[11px] text-[var(--muted-foreground)]">
                 {run.label} · {new Date(run.startedAt).toLocaleTimeString()}
-                {run.active ? " · live" : run.endedAt ? ` · ${duration(run.endedAt - run.startedAt)}` : " · interrupted"}
+                {run.active ? ` · live · ${formatDuration(now - run.startedAt)}` : ` · ${formatRunElapsed(run, now) ?? "interrupted"}`}
             </div>
             {parts.length === 0 ? <p className="font-mono text-[var(--muted-foreground)]">{run.active ? "waiting for the model…" : "nothing was recorded"}</p> : null}
             {parts.map((p, i) => {
@@ -285,7 +305,3 @@ function contentText(content: unknown): string {
     return content === undefined ? "" : JSON.stringify(content, null, 2);
 }
 
-function duration(ms: number): string {
-    const s = Math.round(ms / 1000);
-    return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
-}
