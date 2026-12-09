@@ -122,6 +122,7 @@ export const verifyFindings = sqliteTable("verify_findings", {
 export const settings = sqliteTable("settings", {
     key: text("key").primaryKey(),
     value: json<unknown>("value").notNull(),
+    updatedAt: integer("updated_at"),
 });
 
 /** Every agent run's TanStack AI stream, so any canvas node can show its thinking and tool calls later. */

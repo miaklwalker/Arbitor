@@ -90,8 +90,10 @@ export function App() {
     const hasModal = Boolean(view.modal || interrupt);
     const overlayHidden = !hasModal || peeking;
 
+    // Onboarding has no canvas peek: its card is the only way through.
+    const onboarding = view.modal?.kind === "onboarding" && !interrupt;
     const togglePeek = () => {
-        if (view.moving && !interrupt) return;
+        if ((view.moving || onboarding) && !interrupt) return;
         setPeeking((p) => !p);
     };
 
@@ -118,7 +120,7 @@ export function App() {
 
                 <div className="flex items-center gap-4 font-mono text-xs text-[var(--muted-foreground)]">
                     {view.iteration > 1 ? <span className="text-[var(--foreground)]">round {view.iteration}</span> : null}
-                    {hasModal ? (
+                    {hasModal && !onboarding ? (
                         <button type="button" onClick={togglePeek} className="hover:text-[var(--foreground)] transition">
                             {peeking ? "show modal" : "peek canvas"}
                         </button>
