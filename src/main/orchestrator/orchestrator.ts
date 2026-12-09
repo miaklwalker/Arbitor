@@ -1,0 +1,861 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, rm } from "node:fs/promises";
+import path from "node:path";
+import { desc, eq, inArray } from "drizzle-orm";
+import type { Action, FlowEvent, ModalView, Prototype, StageKey, TrackNode, ViewState } from "#shared/contract.ts";
+import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, MODELS, modelByKey, type StageConfigs } from "#shared/models.ts";
+import type { PermissionBroker } from "../agents/broker.ts";
+import type { RunHub } from "../agents/run-hub.ts";
+import { type AgentRuntime, QuotaError } from "../agents/runtime.ts";
+import type { Db } from "../db/client.ts";
+import * as t from "../db/schema.ts";
+import * as gitOps from "../workspace/git.ts";
+import { matches, schedulable } from "../workspace/reservations.ts";
+import * as P from "./prompts.ts";
+
+const V16_CHIPS = ["Lighter spacing", "Simpler layout", "Show status badges", "More keyboard-driven"];
+const MAX_VERIFY_LOOPS = 3;
+
+interface TaskState {
+    id: string;
+    title: string;
+    description: string;
+    files: string[];
+    testFiles: string[];
+    buildModel: string;
+    testModel: string;
+    buildBranch: string;
+    testBranch: string;
+    verifyBranch: string;
+    buildSession?: string | undefined;
+    testSession?: string | undefined;
+    status: "queued" | "running" | "verifying" | "done" | "failed";
+}
+
+/** Everything needed to resume a feature after a restart (PLAN §8). */
+interface Checkpoint {
+    id: string;
+    projectId: string;
+    repo: string;
+    baseBranch: string;
+    idea: string;
+    iteration: number;
+    stage: StageKey;
+    /** Which step of the stage we are in; waiting steps resume by re-showing the modal. */
+    step: "working" | "waiting";
+    designModels: string[];
+    prototypes: Prototype[];
+    pickedProtoId?: string;
+    revisionFeedback: string;
+    specModel?: string;
+    spec?: string;
+    decision?: { id: string; question: string; options: Array<{ id: string; label: string; summary: string; html: string }> };
+    behaviorChoice?: string;
+    tasks: TaskState[];
+    testCommand?: string;
+    verifier?: string;
+    featureBranch?: string;
+    summary?: string;
+    diffStat?: string;
+    lit: string[];
+    passed?: boolean;
+    merged?: string;
+}
+
+export interface OrchestratorDeps {
+    db: Db;
+    runtime: AgentRuntime;
+    broker: PermissionBroker;
+    hub: RunHub;
+    emitState: (state: ViewState) => void;
+    emitFlow: (event: FlowEvent) => void;
+    pickProject: () => Promise<string | null>;
+    scratchRoot: string;
+    log: (msg: string) => void;
+}
+
+export const nodeId = {
+    design: (key: string) => `d_${key.toLowerCase()}`,
+    spec: (key: string) => `s_${key.toLowerCase()}`,
+    verify: (key: string) => `v_${key.toLowerCase()}`,
+};
+
+export class Orchestrator {
+    private feature: Checkpoint | null = null;
+    private stageConfigs: StageConfigs = structuredClone(DEFAULT_STAGE_CONFIGS);
+    private status = "awaiting intent";
+    private moving = false;
+    private modal: ModalView | null = null;
+    private specGap: { id: string; question: string; resolve: (answer: string) => void } | null = null;
+    private abort = new AbortController();
+    private lastPrompt = "";
+
+    constructor(private readonly d: OrchestratorDeps) {}
+
+    // ── lifecycle ────────────────────────────────────────────────────────────
+
+    /** modelKey → when its usage limit resets (ms). */
+    private readonly limited = new Map<string, number>();
+
+    async init(): Promise<void> {
+        const saved = this.d.db.select().from(t.settings).where(eq(t.settings.key, "stageConfigs")).get();
+        if (saved) this.stageConfigs = saved.value as StageConfigs;
+        const open = this.d.db
+            .select()
+            .from(t.features)
+            .where(inArray(t.features.status, ["running", "waiting", "paused"]))
+            .orderBy(desc(t.features.createdAt))
+            .get();
+        if (open?.checkpoint) {
+            this.feature = open.checkpoint as Checkpoint;
+            if (open.status === "paused") {
+                // Paused on a usage limit or an error: let the user choose when to retry.
+                this.fail(`Feature "${this.feature.idea.slice(0, 80)}" is paused at ${this.feature.stage}. Retry to continue it, or start a new idea.`);
+                return;
+            }
+            this.d.log(`Resuming feature ${open.id} at ${this.feature.stage}/${this.feature.step}`);
+            void this.resume();
+        } else {
+            this.showIdea();
+        }
+    }
+
+    view(): ViewState {
+        const f = this.feature;
+        return {
+            featureId: f?.id ?? null,
+            stage: f?.stage ?? "idea",
+            status: this.status,
+            iteration: f?.iteration ?? 1,
+            moving: this.moving,
+            modal: this.modal,
+            stageConfigs: this.stageConfigs,
+            modelKeys: MODELS.map((m) => m.key),
+            designModels: f?.designModels.map(nodeId.design) ?? [],
+            parallelNodes: f ? this.parallelNodes(f) : [],
+            lit: f?.lit ?? ["idea"],
+            permission: this.d.broker.current(),
+            specGap: this.specGap ? { id: this.specGap.id, question: this.specGap.question } : null,
+            agentRuns: this.d.hub.refs(),
+        };
+    }
+
+    push(): void {
+        this.d.emitState(this.view());
+    }
+
+    async act(action: Action): Promise<void> {
+        switch (action.type) {
+            case "start":
+                return this.start(action.prompt);
+            case "chooseProject":
+                await this.chooseProject();
+                return this.showIdea();
+            case "pickPrototype":
+                return this.pickPrototype(action.id);
+            case "lockBehavior":
+                return this.lockBehavior(action.optionId);
+            case "pass":
+                return this.pass();
+            case "reflect":
+                return this.reflect(action.choice);
+            case "sendBack":
+                return this.sendBack(action.chips, action.text);
+            case "reset":
+                return this.reset();
+            case "retry":
+                return this.feature ? this.resume() : this.showIdea();
+            case "setStageModels":
+                return this.setStageModels(action.stage, action.models);
+            case "permission":
+                return this.d.broker.answer(action.id, action.allow);
+            case "specGap":
+                if (this.specGap?.id === action.id) {
+                    const gap = this.specGap;
+                    this.specGap = null;
+                    gap.resolve(action.answer);
+                    this.push();
+                }
+                return;
+        }
+    }
+
+    // ── 01 · intent ──────────────────────────────────────────────────────────
+
+    private showIdea(): void {
+        this.feature = null;
+        this.moving = false;
+        this.status = "awaiting intent";
+        const project = this.currentProject();
+        this.modal = { kind: "idea", prompt: this.lastPrompt, project: project?.name ?? null };
+        this.push();
+    }
+
+    private currentProject() {
+        const setting = this.d.db.select().from(t.settings).where(eq(t.settings.key, "currentProject")).get();
+        if (!setting) return undefined;
+        return this.d.db.select().from(t.projects).where(eq(t.projects.id, setting.value as string)).get();
+    }
+
+    private async chooseProject() {
+        const dir = await this.d.pickProject();
+        if (!dir) return undefined;
+        if (!(await gitOps.isRepo(dir))) {
+            this.fail(`${dir} isn't a git repository. Arbiter works in git worktrees, so the project needs \`git init\` and one commit first.`);
+            return undefined;
+        }
+        const repo = await gitOps.git(dir, ["rev-parse", "--show-toplevel"]);
+        let project = this.d.db.select().from(t.projects).where(eq(t.projects.path, repo)).get();
+        if (!project) {
+            project = { id: randomUUID(), path: repo, name: path.basename(repo), baseBranch: await gitOps.currentBranch(repo), overrides: null, createdAt: new Date() };
+            this.d.db.insert(t.projects).values(project).run();
+        }
+        this.setSetting("currentProject", project.id);
+        return project;
+    }
+
+    private async start(prompt: string): Promise<void> {
+        if (this.moving || !prompt.trim()) return;
+        this.lastPrompt = prompt.trim();
+        const project = this.currentProject() ?? (await this.chooseProject());
+        if (!project) return this.showIdea();
+        if (this.feature) {
+            this.abort.abort();
+            this.d.db.update(t.features).set({ status: "abandoned", updatedAt: new Date() }).where(eq(t.features.id, this.feature.id)).run();
+        }
+
+        const id = randomUUID().slice(0, 8);
+        const pool = this.stageConfigs.design;
+        this.feature = {
+            id,
+            projectId: project.id,
+            repo: project.path,
+            baseBranch: project.baseBranch,
+            idea: this.lastPrompt,
+            iteration: 1,
+            stage: "idea",
+            step: "working",
+            // v16 sends the idea to the first two design models of the pool.
+            designModels: pool.slice(0, Math.min(2, pool.length)),
+            prototypes: [],
+            revisionFeedback: "",
+            tasks: [],
+            lit: ["idea"],
+        };
+        this.d.db
+            .insert(t.features)
+            .values({ id, projectId: project.id, idea: this.lastPrompt, status: "running", stage: "idea", iteration: 1, checkpoint: this.feature })
+            .run();
+        this.abort = new AbortController();
+        await this.runDesign();
+    }
+
+    // ── 02 · Design Arena ────────────────────────────────────────────────────
+
+    private async runDesign(): Promise<void> {
+        const f = this.need();
+        this.working("design arena · generating 3 prototypes per model");
+        if (f.iteration === 1) this.light(f.designModels.map((k) => ({ from: "idea", to: nodeId.design(k) })));
+        const scratch = await this.scratch(f, "design");
+        await this.guard(async () => {
+            const previous = f.prototypes.map((p) => p.name);
+            const results = await Promise.all(
+                f.designModels.map((slotKey, i) => {
+                    const { system, prompt } = P.designPrompt({ idea: f.idea, repo: f.repo, feedback: f.revisionFeedback, previous });
+                    const fallbacks = [...this.stageConfigs.design, ...fallbacksFor(slotKey)].filter((k) => !f.designModels.includes(k));
+                    return this.routed(slotKey, fallbacks, (key) => {
+                        if (f.designModels[i] !== key) {
+                            f.designModels[i] = key;
+                            f.lit = ["idea", ...f.designModels.map(nodeId.design)];
+                            this.push();
+                        }
+                        return this.d.runtime.run({ featureId: f.id, role: `design:${key}`, label: `${key} · design`, modelKey: key, cwd: scratch, system, prompt, schema: P.prototypesSchema, signal: this.abort.signal });
+                    });
+                }),
+            );
+            let n = 0;
+            f.prototypes = results.flatMap((r, i) =>
+                r.data.prototypes.map((p) => ({ id: randomUUID().slice(0, 8), tag: String(++n).padStart(2, "0"), name: p.name, pitch: p.pitch, html: p.html, modelKey: f.designModels[i] ?? "" })),
+            );
+            this.artifact(f, "prototype", f.prototypes);
+            f.stage = "design";
+            this.waiting(f.iteration > 1 ? "design arena · revised prototypes" : "design arena · choose prototype");
+            this.showDesign();
+        });
+    }
+
+    private showDesign(): void {
+        const f = this.need();
+        this.modal = { kind: "design", prototypes: f.prototypes, modelCount: f.designModels.length, revisionFeedback: f.revisionFeedback };
+        this.push();
+    }
+
+    private async pickPrototype(protoId: string): Promise<void> {
+        const f = this.need();
+        if (this.moving || f.stage !== "design") return;
+        const proto = f.prototypes.find((p) => p.id === protoId);
+        if (!proto) return;
+        f.pickedProtoId = protoId;
+        this.decision(f, "design", "pick-prototype", { protoId, name: proto.name, modelKey: proto.modelKey, iteration: f.iteration, shown: f.prototypes.map((p) => ({ id: p.id, modelKey: p.modelKey, name: p.name })) });
+        f.specModel = this.stageConfigs.spec[0] ?? "Carbon";
+        this.working("routing chosen prototype to behavior spec");
+        this.light([{ from: nodeId.design(proto.modelKey), to: nodeId.spec(f.specModel) }]);
+        await this.runBehavior();
+    }
+
+    // ── 03 · Behavior ────────────────────────────────────────────────────────
+
+    private async runBehavior(): Promise<void> {
+        const f = this.need();
+        const proto = this.picked(f);
+        const specModel = f.specModel ?? "Carbon";
+        const scratch = await this.scratch(f, "behavior");
+        await this.guard(async () => {
+            const { system, prompt } = P.behaviorPrompt({ idea: f.idea, repo: f.repo, protoName: proto.name, protoHtml: proto.html, feedback: f.revisionFeedback });
+            const result = await this.routed(specModel, [...this.stageConfigs.spec, ...fallbacksFor(specModel)], (key) => {
+                f.specModel = key;
+                return this.d.runtime.run({ featureId: f.id, role: "behavior", label: `${key} · behavior`, modelKey: key, cwd: scratch, system, prompt, schema: P.behaviorSchema, signal: this.abort.signal });
+            });
+            f.spec = result.data.spec;
+            f.decision = {
+                id: randomUUID().slice(0, 8),
+                question: result.data.decision.question,
+                options: result.data.decision.options.map((o, i) => ({ id: `opt${i}`, ...o })),
+            };
+            this.artifact(f, "behavior", { spec: f.spec, decision: f.decision });
+            f.stage = "spec";
+            // v16: on a revision round the behaviour rule is already locked, so go straight on.
+            if (f.iteration > 1 && f.behaviorChoice) {
+                this.working("behavior locked · synthesizing code & blind tests");
+                await this.lockBehavior(f.behaviorChoice, true);
+                return;
+            }
+            this.waiting("behavior · confirm interaction rule");
+            this.showSpec();
+        });
+    }
+
+    private showSpec(): void {
+        const f = this.need();
+        if (!f.decision) return;
+        this.modal = { kind: "spec", specModel: f.specModel ?? "", protoName: this.picked(f).name, decision: f.decision };
+        this.push();
+    }
+
+    private async lockBehavior(optionId: string, auto = false): Promise<void> {
+        const f = this.need();
+        if ((!auto && this.moving) || f.stage !== "spec" || !f.decision) return;
+        const option = f.decision.options.find((o) => o.id === optionId) ?? f.decision.options[0];
+        if (!option) return;
+        f.behaviorChoice = option.id;
+        if (!auto) this.decision(f, "spec", "lock-behavior", { question: f.decision.question, chose: option.label, options: f.decision.options.map((o) => o.label) });
+        f.spec = `${f.spec}\n\n## Locked interaction rule\n${f.decision.question}\n→ ${option.label}: ${option.summary}`;
+        await this.runBuildAndTest();
+    }
+
+    // ── 04 · Build & Test (split → clean-room tracks) ────────────────────────
+
+    private async runBuildAndTest(): Promise<void> {
+        const f = this.need();
+        f.stage = "parallel";
+        this.working("parallel clean-room · splitting into tasks");
+        await this.guard(async () => {
+            const scratch = await this.scratch(f, "split");
+            const split = await this.routed(DEFAULT_TRACKS.split, fallbacksFor(DEFAULT_TRACKS.split), (key) =>
+                this.d.runtime.run({
+                    featureId: f.id, role: "split", label: `${key} · split`, modelKey: key, cwd: scratch,
+                    ...P.splitPrompt({ spec: f.spec ?? "", repo: f.repo }), schema: P.splitSchema, signal: this.abort.signal,
+                }),
+            );
+            f.testCommand = split.data.testCommand;
+            f.tasks = split.data.tasks.map((task, i) => {
+                const tid = `t${i + 1}`;
+                const base = `arbiter/${f.id}/${tid}`;
+                return {
+                    id: tid, title: task.title, description: task.description, files: task.files, testFiles: task.testFiles,
+                    buildModel: DEFAULT_TRACKS.build, testModel: DEFAULT_TRACKS.test,
+                    buildBranch: `${base}-build`, testBranch: `${base}-test`, verifyBranch: base, status: "queued",
+                };
+            });
+            this.d.db.insert(t.tasks).values(f.tasks.map((task) => ({
+                id: `${f.id}-${task.id}`, featureId: f.id, title: task.title, description: task.description,
+                files: task.files, testFiles: task.testFiles, branch: task.verifyBranch, status: "queued" as const,
+            }))).run();
+            this.artifact(f, "split", split.data);
+
+            this.working("parallel clean-room · writing code & tests separately");
+            const specNode = nodeId.spec(f.specModel ?? "Carbon");
+            this.light(this.parallelNodes(f).map((n) => ({ from: specNode, to: n.id })));
+
+            // Run tasks whose reservations don't overlap together; the rest wait their turn.
+            const running = new Map<string, Promise<void>>();
+            while (f.tasks.some((task) => task.status === "queued" || task.status === "running" || task.status === "verifying")) {
+                const queued = f.tasks.filter((task) => task.status === "queued");
+                const active = f.tasks.filter((task) => task.status === "running" || task.status === "verifying");
+                const reserve = (task: TaskState) => ({ id: task.id, files: [...task.files, ...task.testFiles] });
+                for (const pick of schedulable(queued.map(reserve), active.map(reserve))) {
+                    const task = f.tasks.find((x) => x.id === pick.id);
+                    if (!task) continue;
+                    task.status = "running";
+                    this.reserve(f, task);
+                    running.set(task.id, this.runTask(f, task).finally(() => running.delete(task.id)));
+                }
+                this.checkpoint();
+                if (running.size === 0) break;
+                await Promise.race(running.values());
+            }
+            if (f.tasks.some((task) => task.status === "failed")) throw new Error("A task couldn't be verified.");
+            await this.integrate();
+        });
+    }
+
+    private async runTask(f: Checkpoint, task: TaskState): Promise<void> {
+        const buildDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-build`, task.buildBranch, f.baseBranch);
+        const testDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-test`, task.testBranch, f.baseBranch);
+        await Promise.all([this.runBuild(f, task, buildDir), this.runTests(f, task, testDir)]);
+
+        for (let loop = 1; ; loop++) {
+            task.status = "verifying";
+            const verdict = await this.verifyTask(f, task);
+            if (verdict.verdict === "pass") {
+                task.status = "done";
+                f.summary = [f.summary, verdict.summary].filter(Boolean).join("\n\n");
+                this.release(f, task);
+                return;
+            }
+            for (const finding of verdict.findings) {
+                this.d.db.insert(t.verifyFindings).values({ id: randomUUID(), featureId: f.id, taskId: task.id, loop, fault: finding.fault, note: finding.note }).run();
+            }
+            const notes = (fault: string) => verdict.findings.filter((x) => x.fault === fault).map((x) => `- ${x.note}`).join("\n");
+            const gaps = verdict.findings.filter((x) => x.fault === "spec");
+            if (loop >= MAX_VERIFY_LOOPS) {
+                const answer = await this.askSpecGap(`The verifier still fails "${task.title}" after ${MAX_VERIFY_LOOPS} rounds:\n${verdict.findings.map((x) => `• (${x.fault}) ${x.note}`).join("\n")}\n\nHow should it proceed?`);
+                f.spec = `${f.spec}\n\n## Clarification\n${answer}`;
+                loop = 0;
+            } else {
+                for (const gap of gaps) {
+                    const answer = await this.askSpecGap(gap.note);
+                    f.spec = `${f.spec}\n\n## Clarification\n${gap.note}\n→ ${answer}`;
+                }
+            }
+            const codeNotes = notes("code");
+            const testNotes = notes("test");
+            this.working(`verifier sent back ${task.title.toLowerCase()} · fixing`);
+            await Promise.all([
+                codeNotes || gaps.length ? this.runBuild(f, task, buildDir, codeNotes || "The spec was clarified; update the code to match.") : Promise.resolve(),
+                testNotes || gaps.length ? this.runTests(f, task, testDir, testNotes || "The spec was clarified; update the tests to match.") : Promise.resolve(),
+            ]);
+        }
+    }
+
+    private async runBuild(f: Checkpoint, task: TaskState, dir: string, feedback?: string): Promise<void> {
+        const { system, prompt } = P.buildPrompt({ spec: f.spec ?? "", task, ...(feedback ? { feedback } : {}) });
+        const result = await this.routed(task.buildModel, fallbacksFor(task.buildModel), (key) => {
+            if (key !== task.buildModel) {
+                // A different harness can't resume the old session.
+                task.buildModel = key;
+                delete task.buildSession;
+                this.push();
+            }
+            return this.d.runtime.run({
+                featureId: f.id, role: `build:${task.id}`, label: `${key} · code`, modelKey: key, cwd: dir, system, prompt,
+                ...(task.buildSession ? { resumeSessionId: task.buildSession } : {}), signal: this.abort.signal,
+            });
+        });
+        task.buildSession = result.sessionId;
+        await gitOps.commitAll(dir, `${task.title} (build${feedback ? ", fix" : ""})`);
+        this.checkpoint();
+    }
+
+    private async runTests(f: Checkpoint, task: TaskState, dir: string, feedback?: string): Promise<void> {
+        const { system, prompt } = P.testPrompt({ spec: f.spec ?? "", task, testCommand: f.testCommand ?? "npm test", ...(feedback ? { feedback } : {}) });
+        const result = await this.routed(task.testModel, fallbacksFor(task.testModel), (key) => {
+            if (key !== task.testModel) {
+                // A different harness can't resume the old session.
+                task.testModel = key;
+                delete task.testSession;
+                this.push();
+            }
+            return this.d.runtime.run({
+                featureId: f.id, role: `test:${task.id}`, label: `${key} · test`, modelKey: key, cwd: dir, system, prompt,
+                ...(task.testSession ? { resumeSessionId: task.testSession } : {}), signal: this.abort.signal,
+            });
+        });
+        task.testSession = result.sessionId;
+        await gitOps.commitAll(dir, `${task.title} (tests${feedback ? ", fix" : ""})`);
+        this.checkpoint();
+    }
+
+    // ── 05 · Verify ──────────────────────────────────────────────────────────
+
+    /** Merges the two tracks into a fresh worktree (dropping builder edits to test files) and has the verifier judge it. */
+    private async verifyTask(f: Checkpoint, task: TaskState) {
+        const verifier = this.verifierModel();
+        f.verifier = verifier;
+        const name = `${f.id}-${task.id}-verify`;
+        const dir = path.join(gitOps.worktreeRoot(f.repo), name);
+        await gitOps.removeWorktree(f.repo, dir).catch(() => undefined);
+        await gitOps.git(f.repo, ["branch", "-D", task.verifyBranch]).catch(() => undefined);
+        await gitOps.addWorktree(f.repo, name, task.verifyBranch, f.baseBranch);
+        await gitOps.mergeInto(dir, task.buildBranch, `Merge build track: ${task.title}`);
+
+        const touched = (await gitOps.git(dir, ["diff", "--name-only", `${f.baseBranch}...HEAD`])).split("\n").filter(Boolean);
+        const intrusions = touched.filter((file) => task.testFiles.some((p) => matches(p, file)));
+        for (const file of intrusions) {
+            await gitOps.git(dir, ["checkout", f.baseBranch, "--", file]).catch(() => gitOps.git(dir, ["rm", "-q", "-f", file]));
+        }
+        if (intrusions.length) await gitOps.commitAll(dir, `Drop build-track edits to reserved test files: ${intrusions.join(", ")}`);
+        await gitOps.mergeInto(dir, task.testBranch, `Merge test track: ${task.title}`);
+
+        this.working(`${verifier.toLowerCase()} verifying tests & feature code`);
+        const parallel = this.parallelNodes(f).filter((n) => n.id.endsWith(`_${task.id}`));
+        this.light(parallel.map((n) => ({ from: n.id, to: nodeId.verify(verifier) })), 820);
+
+        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: `Task "${task.title}": ${task.description}` });
+        const result = await this.d.runtime.run({ featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
+        // The verifier reports; it never changes the code it judges.
+        await gitOps.git(dir, ["reset", "-q", "--hard"]);
+        await gitOps.git(dir, ["clean", "-q", "-fd"]);
+        this.artifact(f, "verdict", { task: task.id, ...result.data });
+        return result.data;
+    }
+
+    private verifierModel(): string {
+        const key = this.stageConfigs.verify.find((k) => modelByKey(k).opusClass) ?? this.stageConfigs.verify[0];
+        return key ?? "Opus";
+    }
+
+    /** Merges every task into the feature branch, re-runs the whole suite, then opens Review. */
+    private async integrate(): Promise<void> {
+        const f = this.need();
+        f.stage = "verify";
+        const verifier = this.verifierModel();
+        const branch = `arbiter/${f.id}`;
+        f.featureBranch = branch;
+        const name = `${f.id}-feature`;
+        const dir = path.join(gitOps.worktreeRoot(f.repo), name);
+        await gitOps.removeWorktree(f.repo, dir).catch(() => undefined);
+        await gitOps.git(f.repo, ["branch", "-D", branch]).catch(() => undefined);
+        await gitOps.addWorktree(f.repo, name, branch, f.baseBranch);
+        for (const task of f.tasks) await gitOps.mergeInto(dir, task.verifyBranch, `Merge ${task.title}`);
+
+        if (f.tasks.length > 1) {
+            this.working("verifying the merged feature · full suite");
+            const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite." });
+            const result = await this.d.runtime.run({ featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
+            await gitOps.git(dir, ["reset", "-q", "--hard"]);
+            if (result.data.verdict === "fail") {
+                const answer = await this.askSpecGap(`The merged feature fails verification:\n${result.data.findings.map((x) => `• (${x.fault}) ${x.note}`).join("\n")}\n\nHow should it proceed?`);
+                f.spec = `${f.spec}\n\n## Clarification\n${answer}`;
+                for (const task of f.tasks) task.status = "queued";
+                return this.runBuildAndTest();
+            }
+            f.summary = result.data.summary;
+        }
+        f.diffStat = await gitOps.diffStat(dir, f.baseBranch).catch(() => "");
+        await gitOps.removeWorktree(f.repo, dir);
+        for (const task of f.tasks) await this.removeTaskWorktrees(f, task);
+        this.d.db.update(t.features).set({ branch }).where(eq(t.features.id, f.id)).run();
+
+        this.working("verified · opening final implementation");
+        this.light([{ from: nodeId.verify(verifier), to: "review" }], 760);
+        f.stage = "review";
+        f.passed = false;
+        this.waiting("review · final implementation");
+        this.showReview();
+    }
+
+    // ── 06 · Review ──────────────────────────────────────────────────────────
+
+    private showReview(reflection: "saved" | "none" | null = null): void {
+        const f = this.need();
+        const proto = this.picked(f);
+        this.modal = {
+            kind: "review",
+            protoName: proto.name,
+            protoHtml: proto.html,
+            designer: proto.modelKey,
+            verifier: f.verifier ?? "Opus",
+            iteration: f.iteration,
+            summary: [f.summary, f.diffStat].filter(Boolean).join("\n\n"),
+            branch: f.featureBranch ?? "",
+            suggestions: this.reflectionSuggestions(f),
+            chips: V16_CHIPS,
+            passed: Boolean(f.passed),
+            merged: f.merged ?? "",
+            reflection,
+        };
+        this.push();
+    }
+
+    /** Pass is your merge click: the feature branch merges into the project's base branch locally. Nothing is pushed. */
+    private async pass(): Promise<void> {
+        const f = this.need();
+        if (f.stage !== "review" || f.passed || !f.featureBranch) return;
+        const current = await gitOps.currentBranch(f.repo);
+        if (current !== f.baseBranch || !(await gitOps.isClean(f.repo))) {
+            this.fail(`To merge, ${f.repo} needs ${f.baseBranch} checked out with no uncommitted changes (it has ${current}${(await gitOps.isClean(f.repo)) ? "" : " with changes"}). The feature is ready on branch ${f.featureBranch}.`);
+            return;
+        }
+        await gitOps.mergeInto(f.repo, f.featureBranch, `Arbiter: ${f.idea}`);
+        f.passed = true;
+        f.merged = `${f.featureBranch} → ${f.baseBranch}`;
+        this.decision(f, "review", "pass", { iteration: f.iteration });
+        this.d.db.update(t.features).set({ status: "merged", stage: "review", checkpoint: f, updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
+        this.status = "review · merged";
+        this.showReview();
+    }
+
+    private reflect(choice: number | null): void {
+        const f = this.feature;
+        if (!f?.passed) return;
+        const suggestions = this.reflectionSuggestions(f);
+        const saved = choice !== null && suggestions[choice] !== undefined;
+        this.decision(f, "review", "reflection", { choice, suggestion: saved ? suggestions[choice ?? 0] : null });
+        this.showReview(saved ? "saved" : "none");
+    }
+
+    /** v16's reflection cards: a candidate preference built from what you picked. */
+    private reflectionSuggestions(f: Checkpoint): string[] {
+        const proto = this.picked(f);
+        const rule = f.decision?.options.find((o) => o.id === f.behaviorChoice);
+        return [`Prefer ${proto.modelKey} for ${proto.name.toLowerCase()} interfaces`, ...(rule ? [`Default to ${rule.label.toLowerCase()} in future features`] : [])];
+    }
+
+    /** "Not quite right…": feedback goes back to the Design Arena for another round. */
+    private async sendBack(chips: string[], text: string): Promise<void> {
+        const f = this.need();
+        if (this.moving || f.stage !== "review") return;
+        f.revisionFeedback = [...chips, text.trim()].filter(Boolean).join(" · ") || "Lighter visual chrome and tighter spacing";
+        this.decision(f, "review", "send-back", { chips, text, iteration: f.iteration });
+        this.working("returning feedback to design arena");
+        this.d.emitFlow({ kind: "return" });
+        for (const task of f.tasks) await this.removeTaskWorktrees(f, task, true);
+        if (f.featureBranch) await gitOps.git(f.repo, ["branch", "-D", f.featureBranch]).catch(() => undefined);
+        f.iteration += 1;
+        f.tasks = [];
+        f.summary = undefined;
+        f.lit = ["idea", ...f.designModels.map(nodeId.design)];
+        f.stage = "design";
+        this.d.db.update(t.features).set({ iteration: f.iteration }).where(eq(t.features.id, f.id)).run();
+        await this.runDesign();
+    }
+
+    private async reset(): Promise<void> {
+        const f = this.feature;
+        this.abort.abort();
+        if (f) {
+            this.d.broker.cancelFeature(f.id);
+            this.d.db.update(t.features).set({ status: f.passed ? "merged" : "abandoned", updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
+            for (const task of f.tasks) await this.removeTaskWorktrees(f, task).catch(() => undefined);
+        }
+        if (this.specGap) this.specGap.resolve("");
+        this.specGap = null;
+        this.d.hub.clear();
+        this.d.emitFlow({ kind: "reset" });
+        this.showIdea();
+    }
+
+    private setStageModels(stage: keyof StageConfigs, models: string[]): void {
+        if (models.length === 0 || models.some((m) => !MODELS.some((x) => x.key === m))) return;
+        this.stageConfigs = { ...this.stageConfigs, [stage]: models };
+        this.setSetting("stageConfigs", this.stageConfigs);
+        this.push();
+    }
+
+    // ── resume after restart ─────────────────────────────────────────────────
+
+    private async resume(): Promise<void> {
+        const f = this.need();
+        this.abort = new AbortController();
+        if (f.step === "waiting") {
+            this.moving = false;
+            if (f.stage === "design") return this.showDesign();
+            if (f.stage === "spec") return this.showSpec();
+            if (f.stage === "review") return this.showReview();
+        }
+        // An agent step was interrupted: run that stage again (worktrees and branches are reused).
+        if (f.stage === "idea" || f.stage === "design") return this.runDesign();
+        if (f.stage === "spec") return f.decision && f.behaviorChoice ? this.lockBehavior(f.behaviorChoice, true) : this.runBehavior();
+        if (f.stage === "parallel") {
+            for (const task of f.tasks) if (task.status !== "done") task.status = "queued";
+            return f.tasks.length ? this.guard(() => this.continueTasks()) : this.runBuildAndTest();
+        }
+        if (f.stage === "verify") return this.guard(() => this.integrate());
+        this.showIdea();
+    }
+
+    private async continueTasks(): Promise<void> {
+        const f = this.need();
+        f.stage = "parallel";
+        this.working("parallel clean-room · resuming");
+        for (const task of f.tasks.filter((x) => x.status === "queued")) {
+            task.status = "running";
+            await this.runTask(f, task);
+        }
+        await this.integrate();
+    }
+
+    // ── helpers ──────────────────────────────────────────────────────────────
+
+    private parallelNodes(f: Checkpoint): TrackNode[] {
+        return f.tasks.flatMap((task) => [
+            { id: `p_test_${task.id}`, label: `${task.testModel} · test` },
+            { id: `p_code_${task.id}`, label: `${task.buildModel} · code` },
+        ]);
+    }
+
+    private picked(f: Checkpoint): Prototype {
+        const proto = f.prototypes.find((p) => p.id === f.pickedProtoId) ?? f.prototypes[0];
+        if (!proto) throw new Error("No prototype chosen.");
+        return proto;
+    }
+
+    private need(): Checkpoint {
+        if (!this.feature) throw new Error("No feature in progress.");
+        return this.feature;
+    }
+
+    private working(status: string): void {
+        this.moving = true;
+        this.status = status;
+        this.modal = null;
+        if (this.feature) this.feature.step = "working";
+        this.checkpoint();
+        this.push();
+    }
+
+    private waiting(status: string): void {
+        this.moving = false;
+        this.status = status;
+        if (this.feature) this.feature.step = "waiting";
+        this.checkpoint("waiting");
+    }
+
+    private light(pairs: Array<{ from: string; to: string }>, duration?: number): void {
+        const f = this.feature;
+        if (f) for (const p of pairs) if (!f.lit.includes(p.to)) f.lit.push(p.to);
+        this.d.emitFlow({ kind: "light", pairs, ...(duration ? { duration } : {}) });
+    }
+
+    private checkpoint(status: "running" | "waiting" = "running"): void {
+        const f = this.feature;
+        if (!f) return;
+        this.d.db
+            .update(t.features)
+            .set({ checkpoint: f, stage: f.stage, status: f.passed ? "merged" : status, updatedAt: new Date() })
+            .where(eq(t.features.id, f.id))
+            .run();
+    }
+
+    private decision(f: Checkpoint, stage: string, kind: string, data: unknown): void {
+        this.d.db.insert(t.decisions).values({ id: randomUUID(), featureId: f.id, stage, kind, data }).run();
+    }
+
+    private artifact(f: Checkpoint, kind: (typeof t.artifacts.$inferInsert)["kind"], data: unknown): void {
+        this.d.db.insert(t.artifacts).values({ id: randomUUID(), featureId: f.id, kind, data }).run();
+    }
+
+    private setSetting(key: string, value: unknown): void {
+        this.d.db.insert(t.settings).values({ key, value }).onConflictDoUpdate({ target: t.settings.key, set: { value } }).run();
+    }
+
+    private reserve(f: Checkpoint, task: TaskState): void {
+        const rows = [
+            ...task.files.map((pattern) => ({ mode: "write" as const, pattern })),
+            ...task.testFiles.map((pattern) => ({ mode: "write" as const, pattern })),
+        ].map((r) => ({ id: randomUUID(), projectId: f.projectId, taskId: `${f.id}-${task.id}`, ...r }));
+        if (rows.length) this.d.db.insert(t.fileReservations).values(rows).run();
+    }
+
+    private release(f: Checkpoint, task: TaskState): void {
+        this.d.db.update(t.fileReservations).set({ releasedAt: new Date() }).where(eq(t.fileReservations.taskId, `${f.id}-${task.id}`)).run();
+    }
+
+    private async removeTaskWorktrees(f: Checkpoint, task: TaskState, deleteBranches = false): Promise<void> {
+        for (const suffix of ["build", "test", "verify"]) {
+            await gitOps.removeWorktree(f.repo, path.join(gitOps.worktreeRoot(f.repo), `${f.id}-${task.id}-${suffix}`)).catch(() => undefined);
+        }
+        if (deleteBranches) {
+            for (const b of [task.buildBranch, task.testBranch, task.verifyBranch]) await gitOps.git(f.repo, ["branch", "-D", b]).catch(() => undefined);
+        }
+    }
+
+    private async scratch(f: Checkpoint, name: string): Promise<string> {
+        const dir = path.join(this.d.scratchRoot, f.id, name);
+        await rm(dir, { recursive: true, force: true });
+        await mkdir(dir, { recursive: true });
+        return dir;
+    }
+
+    private askSpecGap(question: string): Promise<string> {
+        return new Promise((resolve) => {
+            this.specGap = { id: randomUUID(), question, resolve };
+            this.push();
+        });
+    }
+
+    /**
+     * Runs on `key`; when its subscription is out of usage, reroutes through
+     * `fallbacks` (plan: reroute, else pause). A spent model is skipped until
+     * the reset time its CLI reported. The verifier passes no fallbacks: it waits for Opus.
+     */
+    private async routed<T>(key: string, fallbacks: string[], run: (key: string) => Promise<T>): Promise<T> {
+        const order = [...new Set([key, ...fallbacks])];
+        let last: QuotaError | undefined;
+        for (const k of order) {
+            const until = this.limited.get(k);
+            if (until && until > Date.now()) {
+                last ??= new QuotaError(k, `${k} is out of usage until ${new Date(until).toLocaleTimeString()}`);
+                continue;
+            }
+            try {
+                return await run(k);
+            } catch (err) {
+                if (!(err instanceof QuotaError)) throw err;
+                this.limited.set(k, Date.now() + resetMs(err.message));
+                this.d.log(`[orchestrator] ${k} out of usage; rerouting`);
+                last = err;
+            }
+        }
+        throw last ?? new QuotaError(key, `${key} is out of usage`);
+    }
+
+    /** Runs a stage step; failures become an error modal instead of a crash. */
+    private async guard(step: () => Promise<void>): Promise<void> {
+        try {
+            await step();
+        } catch (err) {
+            if (this.abort.signal.aborted) return;
+            const message = err instanceof QuotaError
+                ? `${err.message}\n\nThe run is paused. Start it again once the limit resets, or switch this stage to another model.`
+                : err instanceof Error ? err.message : String(err);
+            this.d.log(`[orchestrator] ${message}`);
+            if (this.feature) {
+                this.d.db.update(t.features).set({ status: "paused", checkpoint: this.feature, updatedAt: new Date() }).where(eq(t.features.id, this.feature.id)).run();
+            }
+            this.fail(message);
+        }
+    }
+
+    private fail(message: string): void {
+        this.moving = false;
+        this.status = "stopped · see message";
+        this.modal = { kind: "error", message, canRetry: this.feature !== null };
+        this.push();
+    }
+}
+
+/** Reroute order when `key` is out of usage: the other subscription first, then the rest. */
+export function fallbacksFor(key: string): string[] {
+    const provider = modelByKey(key)?.provider;
+    const others = MODELS.filter((m) => m.key !== key);
+    return [...others.filter((m) => m.provider !== provider), ...others.filter((m) => m.provider === provider)].map((m) => m.key);
+}
+
+/** "Resets in 48m59s" → ms; an hour when the CLI didn't say. */
+export function resetMs(message: string): number {
+    const m = /resets? in\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i.exec(message);
+    const ms = m ? ((Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60 + Number(m[3] ?? 0)) * 1000 : 0;
+    return ms > 0 ? ms : 60 * 60 * 1000;
+}

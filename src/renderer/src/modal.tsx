@@ -1,0 +1,349 @@
+import { useEffect, useRef, useState } from "react";
+import type { Action, ModalView, PermissionPrompt, SpecGapPrompt } from "#shared/contract.ts";
+
+/**
+ * v16's centered modal contents, as JSX. Markup and classes follow
+ * renderModal() / renderReviewControls() in docs/design/arbiter_wispy_v16.html;
+ * the hard-coded demo content (⌘K prototypes, the Escape simulators) is replaced
+ * by what the agents produced.
+ */
+
+type Act = (action: Action) => void;
+
+/** A model's HTML mockup, isolated: scripts run, but it can't reach Arbiter. */
+function Mockup({ html, className }: { html: string; className: string }) {
+    return <iframe title="prototype" sandbox="allow-scripts" srcDoc={html} className={`${className} block w-full border-0 rounded-md bg-transparent`} />;
+}
+
+export function ModalBody(props: {
+    modal: ModalView | null;
+    permission: PermissionPrompt | null;
+    specGap: SpecGapPrompt | null;
+    act: Act;
+}) {
+    const { modal, permission, specGap, act } = props;
+    if (permission) return <PermissionCard prompt={permission} act={act} />;
+    if (specGap) return <SpecGapCard prompt={specGap} act={act} />;
+    if (!modal) return null;
+    switch (modal.kind) {
+        case "idea":
+            return <IdeaCard modal={modal} act={act} />;
+        case "design":
+            return <DesignCard modal={modal} act={act} />;
+        case "spec":
+            return <SpecCard modal={modal} act={act} />;
+        case "review":
+            return <ReviewCard modal={modal} act={act} />;
+        case "error":
+            return <ErrorCard modal={modal} act={act} />;
+    }
+}
+
+export function isWide(modal: ModalView | null, interrupt: boolean): boolean {
+    return !interrupt && modal?.kind === "design";
+}
+
+// ── 01 · INTENT ──────────────────────────────────────────────────────────────
+
+function IdeaCard({ modal, act }: { modal: Extract<ModalView, { kind: "idea" }>; act: Act }) {
+    const [prompt, setPrompt] = useState(modal.prompt);
+    const input = useRef<HTMLInputElement>(null);
+    useEffect(() => input.current?.focus(), []);
+    const start = () => prompt.trim() && act({ type: "start", prompt });
+    return (
+        <div className="space-y-5">
+            <div className="flex items-center justify-between text-xs font-mono text-[var(--muted-foreground)]">
+                <span>01 · INTENT</span>
+                <span>click backdrop anytime to peek at canvas</span>
+            </div>
+            <input
+                ref={input}
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && start()}
+                placeholder="Describe what you want crafted..."
+                className="w-full bg-transparent text-base sm:text-lg font-normal pb-3 hairline-b focus:outline-none placeholder:text-[var(--muted-foreground)]"
+            />
+            <div className="flex items-center justify-between">
+                <button
+                    type="button"
+                    onClick={() => act({ type: "chooseProject" })}
+                    className="text-xs font-mono text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition"
+                >
+                    {modal.project ? `project · ${modal.project}` : "choose project…"}
+                </button>
+                <button type="button" onClick={start} className="px-5 py-2 rounded-full selected-fill text-xs font-mono font-medium hover:opacity-90 transition">
+                    Start ↵
+                </button>
+            </div>
+        </div>
+    );
+}
+
+// ── Design Arena ─────────────────────────────────────────────────────────────
+
+function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design" }>; act: Act }) {
+    const count = modal.modelCount;
+    return (
+        <div className="space-y-4">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <p className="text-xs font-mono text-[var(--muted-foreground)]">
+                    {count === 1 ? "1 model × 3 prototypes" : `${count} models × 3 prototypes (${modal.prototypes.length} options)`} — choose a direction:
+                </p>
+                {modal.revisionFeedback ? (
+                    <span className="text-xs font-mono px-2.5 py-1 rounded-full quiet-box text-[var(--foreground)]">revision: "{modal.revisionFeedback}"</span>
+                ) : null}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                {modal.prototypes.map((p) => (
+                    <div key={p.id} className="rounded-xl p-4 quiet-box flex flex-col justify-between space-y-3.5">
+                        <div className="space-y-2.5">
+                            <div className="flex items-center justify-between text-xs">
+                                <span className="font-medium">{p.name}</span>
+                                <span className="font-mono text-[var(--muted-foreground)]">{p.tag}</span>
+                            </div>
+                            <p className="text-xs text-[var(--muted-foreground)]">{p.pitch}</p>
+                            <div className="rounded-lg subtle-fill p-3 min-h-[116px] flex flex-col justify-center">
+                                <Mockup html={p.html} className="h-[140px]" />
+                            </div>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => act({ type: "pickPrototype", id: p.id })}
+                            className="w-full py-1.5 rounded-lg quiet-box text-xs font-mono hover:bg-[var(--foreground)] hover:text-[var(--background)] transition"
+                        >
+                            Select {p.tag} →
+                        </button>
+                    </div>
+                ))}
+            </div>
+        </div>
+    );
+}
+
+// ── Behavior ─────────────────────────────────────────────────────────────────
+
+function SpecCard({ modal, act }: { modal: Extract<ModalView, { kind: "spec" }>; act: Act }) {
+    const [chosen, setChosen] = useState(modal.decision.options[0]?.id ?? "");
+    return (
+        <div className="space-y-5">
+            <p className="text-xs font-mono text-[var(--muted-foreground)]">
+                <strong className="text-[var(--foreground)]">{modal.specModel}</strong> generated behavior previews for{" "}
+                <strong className="text-[var(--foreground)]">{modal.protoName}</strong> — {modal.decision.question.replace(/[.:?]\s*$/, "")}:
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+                {modal.decision.options.map((o) => (
+                    // biome-ignore lint/a11y/useKeyWithClickEvents: mirrors v16's clickable cards
+                    <div
+                        key={o.id}
+                        onClick={() => setChosen(o.id)}
+                        className={`rounded-xl p-4 quiet-box cursor-pointer space-y-3 ${chosen === o.id ? "ring-1 ring-[var(--foreground)]" : "opacity-75 hover:opacity-100"}`}
+                    >
+                        <div className="flex justify-between">
+                            <span className="font-medium">{o.label}</span>
+                            <span className="font-mono">{chosen === o.id ? "●" : "○"}</span>
+                        </div>
+                        {/* biome-ignore lint/a11y/useKeyWithClickEvents: keeps clicks inside the preview from selecting the card */}
+                        <div onClick={(e) => e.stopPropagation()} className="rounded-lg subtle-fill p-2.5 space-y-2 font-mono">
+                            <Mockup html={o.html} className="h-[120px]" />
+                            <div className="text-[var(--muted-foreground)]">{o.summary}</div>
+                        </div>
+                    </div>
+                ))}
+            </div>
+            <div className="flex justify-end">
+                <button type="button" onClick={() => act({ type: "lockBehavior", optionId: chosen })} className="px-5 py-2 rounded-full selected-fill text-xs font-mono font-medium">
+                    Lock &amp; Synthesize →
+                </button>
+            </div>
+        </div>
+    );
+}
+
+// ── Review ───────────────────────────────────────────────────────────────────
+
+function ReviewCard({ modal, act }: { modal: Extract<ModalView, { kind: "review" }>; act: Act }) {
+    return (
+        <div className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[var(--muted-foreground)]">
+                <span>
+                    {modal.protoName} ({modal.designer}) · verified by <strong className="text-[var(--foreground)]">{modal.verifier}</strong>
+                </span>
+                <span>v{modal.iteration}</span>
+            </div>
+            <div className="rounded-xl p-5 quiet-box space-y-3">
+                <Mockup html={modal.protoHtml} className="h-[300px]" />
+                {modal.summary ? <p className="text-xs font-mono text-[var(--muted-foreground)] whitespace-pre-line">{modal.summary}</p> : null}
+            </div>
+            <ReviewControls modal={modal} act={act} />
+        </div>
+    );
+}
+
+function ReviewControls({ modal, act }: { modal: Extract<ModalView, { kind: "review" }>; act: Act }) {
+    const [askingFeedback, setAskingFeedback] = useState(false);
+    const [chips, setChips] = useState<string[]>([]);
+    const [text, setText] = useState("");
+    const [picked, setPicked] = useState(0);
+
+    if (modal.passed) {
+        if (modal.reflection) {
+            return (
+                <div className="flex items-center justify-between text-xs font-mono text-[var(--muted-foreground)] pt-1">
+                    <span>passed ✓ · {modal.reflection === "saved" ? "preference saved" : "no profile changes"}</span>
+                    <button type="button" onClick={() => act({ type: "reset" })} className="text-[var(--foreground)]">
+                        new idea →
+                    </button>
+                </div>
+            );
+        }
+        return (
+            <div className="space-y-3 pt-3 hairline-t text-xs">
+                <div className="flex items-center justify-between font-mono">
+                    <span>Passed ✓ — optional reflection?</span>
+                    <button type="button" onClick={() => act({ type: "reflect", choice: null })} className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                        Skip
+                    </button>
+                </div>
+                <div className="space-y-2">
+                    {modal.suggestions.map((s, i) => (
+                        <button key={s} type="button" onClick={() => setPicked(i)} className={`w-full p-3 rounded-xl text-left quiet-box ${picked === i ? "selected-fill font-medium" : ""}`}>
+                            {s}
+                        </button>
+                    ))}
+                </div>
+                <div className="flex items-center justify-between pt-1 font-mono">
+                    <button type="button" onClick={() => act({ type: "reflect", choice: null })} className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                        None
+                    </button>
+                    <button type="button" onClick={() => act({ type: "reflect", choice: picked })} className="px-4 py-1.5 rounded-full selected-fill font-medium">
+                        Save
+                    </button>
+                </div>
+            </div>
+        );
+    }
+
+    if (askingFeedback) {
+        const send = () => act({ type: "sendBack", chips, text });
+        return (
+            <div className="rounded-xl p-4 quiet-box space-y-3.5 text-xs">
+                <div className="flex items-center justify-between font-mono">
+                    <span>What do you want different?</span>
+                    <button type="button" onClick={() => setAskingFeedback(false)} className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                        Cancel
+                    </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                    {modal.chips.map((c) => (
+                        <button
+                            key={c}
+                            type="button"
+                            onClick={() => setChips(chips.includes(c) ? chips.filter((x) => x !== c) : [...chips, c])}
+                            className={`px-2.5 py-1 rounded-full quiet-box ${chips.includes(c) ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}
+                        >
+                            {c}
+                        </button>
+                    ))}
+                </div>
+                <input
+                    type="text"
+                    autoComplete="off"
+                    value={text}
+                    onChange={(e) => setText(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && send()}
+                    placeholder="Enter custom feedback for the Design Arena..."
+                    className="w-full bg-transparent py-2 px-3 rounded-lg quiet-box focus:outline-none placeholder:text-[var(--muted-foreground)]"
+                />
+                <div className="flex justify-end">
+                    <button type="button" onClick={send} className="px-4 py-2 rounded-full selected-fill font-mono font-medium">
+                        Send to Design Arena ↺
+                    </button>
+                </div>
+            </div>
+        );
+    }
+
+    return (
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs font-mono">
+            <button type="button" onClick={() => setAskingFeedback(true)} className="px-4 py-2 rounded-full quiet-box text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                Not quite right...
+            </button>
+            <button type="button" onClick={() => act({ type: "pass" })} className="px-5 py-2 rounded-full selected-fill font-medium">
+                Pass ✓
+            </button>
+        </div>
+    );
+}
+
+// ── Decisions any stage can raise (same card language) ──────────────────────
+
+function PermissionCard({ prompt, act }: { prompt: PermissionPrompt; act: Act }) {
+    return (
+        <div className="space-y-5">
+            <div className="flex items-center justify-between text-xs font-mono text-[var(--muted-foreground)]">
+                <span>{prompt.agent} · asks permission</span>
+                <span>outside the policy</span>
+            </div>
+            <p className="text-sm font-mono break-words">{prompt.title}</p>
+            {prompt.detail ? <p className="text-xs text-[var(--muted-foreground)] whitespace-pre-line">{prompt.detail}</p> : null}
+            <div className="flex items-center justify-between text-xs font-mono">
+                <button type="button" onClick={() => act({ type: "permission", id: prompt.id, allow: false })} className="px-4 py-2 rounded-full quiet-box text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                    Deny
+                </button>
+                <button type="button" onClick={() => act({ type: "permission", id: prompt.id, allow: true })} className="px-5 py-2 rounded-full selected-fill font-medium">
+                    Allow ✓
+                </button>
+            </div>
+        </div>
+    );
+}
+
+function SpecGapCard({ prompt, act }: { prompt: SpecGapPrompt; act: Act }) {
+    const [answer, setAnswer] = useState("");
+    const send = () => answer.trim() && act({ type: "specGap", id: prompt.id, answer });
+    return (
+        <div className="space-y-5">
+            <div className="flex items-center justify-between text-xs font-mono text-[var(--muted-foreground)]">
+                <span>VERIFY · needs your call</span>
+            </div>
+            <p className="text-sm whitespace-pre-line">{prompt.question}</p>
+            <input
+                type="text"
+                autoComplete="off"
+                value={answer}
+                onChange={(e) => setAnswer(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && send()}
+                placeholder="Your answer..."
+                className="w-full bg-transparent text-base font-normal pb-3 hairline-b focus:outline-none placeholder:text-[var(--muted-foreground)]"
+            />
+            <div className="flex justify-end">
+                <button type="button" onClick={send} className="px-5 py-2 rounded-full selected-fill text-xs font-mono font-medium">
+                    Send ↵
+                </button>
+            </div>
+        </div>
+    );
+}
+
+function ErrorCard({ modal, act }: { modal: Extract<ModalView, { kind: "error" }>; act: Act }) {
+    return (
+        <div className="space-y-5">
+            <div className="text-xs font-mono text-[var(--muted-foreground)]">stopped</div>
+            <p className="text-sm whitespace-pre-line break-words">{modal.message}</p>
+            <div className="flex items-center justify-between text-xs font-mono">
+                <button type="button" onClick={() => act({ type: "reset" })} className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                    ↺ new idea
+                </button>
+                {modal.canRetry ? (
+                    <button type="button" onClick={() => act({ type: "retry" })} className="px-5 py-2 rounded-full selected-fill font-medium">
+                        Retry →
+                    </button>
+                ) : null}
+            </div>
+        </div>
+    );
+}

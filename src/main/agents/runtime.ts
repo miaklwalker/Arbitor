@@ -1,0 +1,274 @@
+import { randomUUID } from "node:crypto";
+import { ndJsonStream } from "@agentclientprotocol/sdk";
+import { chat, type ModelMessage } from "@tanstack/ai";
+import {
+    type AcpHarnessContext,
+    type AcpPermissionOutcome,
+    type AcpPermissionRequest,
+    type AcpSessionTransport,
+    acpCompatibleText,
+    spawnHandleToAcpTransport,
+} from "@tanstack/ai-acp";
+import { claudeCodeText } from "@tanstack/ai-claude-code";
+import { defineSandbox, withApprovalContinuation, withSandbox } from "@tanstack/ai-sandbox";
+import { localProcessSandbox } from "@tanstack/ai-sandbox-local-process";
+import type { z } from "zod";
+import { type ModelInfo, modelByKey } from "#shared/models.ts";
+import type { PermissionBroker } from "./broker.ts";
+import { ARBITER_POLICY, classifyAcpRequest, commandOf } from "./policy.ts";
+import { nodeForRole } from "./nodes.ts";
+import type { RunHub } from "./run-hub.ts";
+import { withSessionModel } from "./session-model.ts";
+
+/** Claude Code's and Antigravity's usage-limit messages. */
+export const LIMIT = /usage limit|hit your limit|limit reached|quota|rate.?limit|resets? (at|in)|\b429\b|resource.?exhausted/i;
+
+export class QuotaError extends Error {
+    constructor(
+        readonly modelKey: string,
+        message: string,
+    ) {
+        super(message);
+    }
+}
+
+export interface AgentCall<S extends z.ZodType | undefined = undefined> {
+    featureId: string;
+    /** What this agent is for, e.g. "design", "build:task-1", "verify". */
+    role: string;
+    /** The label shown on the canvas and in devtools, e.g. "Opus · test". */
+    label: string;
+    modelKey: string;
+    /** The agent's working directory: a worktree or a scratch folder. */
+    cwd: string;
+    system: string;
+    prompt: string;
+    schema?: S;
+    /** Continue an earlier session of this agent (verify loops, restarts). */
+    resumeSessionId?: string;
+    signal?: AbortSignal;
+}
+
+export interface AgentResult<T> {
+    data: T;
+    text: string;
+    sessionId: string | undefined;
+    threadId: string;
+    usage: { inputTokens: number; outputTokens: number };
+}
+
+interface PendingApproval {
+    approvalId: string;
+    title: string;
+}
+
+const SCRUB = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+const PASS = [
+    "USER", "HOME", "PATH", "LANG", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "CLAUDE_CODE_OAUTH_TOKEN",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE",
+];
+
+/**
+ * Runs one agent to completion in `cwd`, with every stream chunk published to the
+ * run hub (for `useChat` and the devtools). Permission requests go to the broker:
+ * an ACP agent waits for the answer; a Claude Code run that paused on an `ask`
+ * resumes its session with the answer.
+ */
+export class AgentRuntime {
+    constructor(
+        private readonly hub: RunHub,
+        private readonly broker: PermissionBroker,
+        private readonly log: (msg: string) => void = console.log,
+    ) {}
+
+    async run<S extends z.ZodType | undefined = undefined>(
+        call: AgentCall<S>,
+    ): Promise<AgentResult<S extends z.ZodType ? z.infer<S> : undefined>> {
+        const model = modelByKey(call.modelKey);
+        const threadId = `${call.featureId}:${call.role}:${randomUUID().slice(0, 8)}`;
+        let sessionId = call.resumeSessionId;
+        let messages: Array<ModelMessage | Record<string, unknown>> = [{ role: "user", content: call.prompt }];
+        let text = "";
+        let data: unknown;
+        const usage = { inputTokens: 0, outputTokens: 0 };
+
+        // A Claude Code run that hits an `ask` ends with a pending approval; we ask
+        // you, then resume the same session with the decision. ACP never loops here.
+        for (let round = 0; round < 25; round++) {
+            const runId = randomUUID();
+            this.hub.start(runId, threadId, call.label, { featureId: call.featureId, nodeId: nodeForRole(call.role, model.key) });
+            const pending: PendingApproval[] = [];
+            let error: string | undefined;
+            try {
+                const stream = chat({
+                    adapter: this.adapterFor(model, call),
+                    systemPrompts: [call.system],
+                    messages: messages as ModelMessage[],
+                    threadId,
+                    runId,
+                    stream: true,
+                    ...(call.schema ? { outputSchema: call.schema } : {}),
+                    ...(sessionId ? { modelOptions: { sessionId } } : {}),
+                    ...(call.signal ? { abortController: abortFrom(call.signal) } : {}),
+                    middleware: [withSandbox(this.sandboxFor(call.cwd))],
+                } as unknown as Parameters<typeof chat>[0]) as unknown as AsyncIterable<Record<string, unknown>>;
+
+                for await (const chunk of stream) {
+                    this.hub.push(runId, chunk);
+                    const type = chunk.type;
+                    if (type === "TEXT_MESSAGE_CONTENT" && typeof chunk.delta === "string") text += chunk.delta;
+                    else if (type === "RUN_ERROR") {
+                        error = errorMessage(chunk.error ?? chunk);
+                        console.error(`[agent] ${call.label} RUN_ERROR`, JSON.stringify(chunk).slice(0, 2000));
+                    }
+                    else if (type === "RUN_FINISHED") addUsage(usage, chunk.usage);
+                    else if (type === "CUSTOM") {
+                        const name = String(chunk.name);
+                        const value = chunk.value as Record<string, unknown> | undefined;
+                        if (name.endsWith(".session-id")) sessionId = String(value?.sessionId ?? value ?? sessionId);
+                        else if (name === "structured-output.complete") data = value?.object;
+                        else if (name === "approval-requested" && value?.approvalId) {
+                            pushUnique(pending, { approvalId: String(value.approvalId), title: String(value.title ?? "Approve action") });
+                        }
+                    } else if (type === "ACTIVITY_SNAPSHOT" && chunk.activityType === "sandbox.approval") {
+                        const content = chunk.content as { approvalId?: string; title?: string; status?: string } | undefined;
+                        if (content?.approvalId && content.status === "pending") {
+                            pushUnique(pending, { approvalId: content.approvalId, title: content.title ?? "Approve action" });
+                        }
+                    }
+                }
+            } catch (err) {
+                error = errorMessage(err);
+                console.error(`[agent] ${call.label} threw`, err);
+            } finally {
+                this.hub.end(runId);
+            }
+
+            if (error) {
+                if (LIMIT.test(error)) throw new QuotaError(model.key, `${model.label} hit its usage limit: ${error}`);
+                throw new Error(`${call.label} failed: ${error}`);
+            }
+            if (pending.length === 0) {
+                if (call.schema && data === undefined) data = parseTrailingJson(text);
+                const parsed = call.schema ? call.schema.parse(data) : undefined;
+                return { data: parsed as never, text, sessionId, threadId, usage };
+            }
+
+            const decisions: Array<{ approvalId: string; title: string; allow: boolean }> = [];
+            for (const p of pending) {
+                const allow = await this.broker.request({ featureId: call.featureId, agent: call.label, key: p.approvalId, title: p.title });
+                decisions.push({ ...p, allow });
+            }
+            const approvals = new Map(decisions.map((d) => [d.approvalId, d.allow]));
+            const activity = decisions.map((d) => ({
+                role: "activity",
+                id: `sandbox.approval:${d.approvalId}`,
+                activityType: "sandbox.approval",
+                content: { approvalId: d.approvalId, title: d.title, status: d.allow ? "granted" : "denied" },
+            }));
+            messages = [...activity, ...withApprovalContinuation([{ role: "assistant", content: text || "…" }], approvals)];
+            this.log(`[${call.label}] resuming after ${decisions.length} decision(s)`);
+        }
+        throw new Error(`${call.label} kept asking for permission; stopped after 25 rounds.`);
+    }
+
+    private sandboxFor(dir: string) {
+        return defineSandbox({
+            id: "arbiter",
+            provider: localProcessSandbox({ dir, removeOnDestroy: false, scrubEnv: SCRUB, passEnv: PASS }),
+            workspace: { source: { type: "none" } },
+            lifecycle: { reuse: "none", destroyOnComplete: true },
+            policy: ARBITER_POLICY,
+            fileEvents: false,
+        } as Parameters<typeof defineSandbox>[0]);
+    }
+
+    private adapterFor(model: ModelInfo, call: AgentCall<z.ZodType | undefined>) {
+        if (model.provider === "claude-code") {
+            return claudeCodeText(model.modelId as never, {
+                authMode: "host",
+                permissionMode: "default",
+                settingSources: ["project", "local"],
+                streamPartials: true,
+                emitDiff: false,
+            });
+        }
+        return acpCompatibleText(model.modelId, {
+            name: "antigravity",
+            cwd: call.cwd,
+            authMode: "host",
+            emitDiff: false,
+            onPermissionRequest: (request) => this.decideAcp(request, call),
+            openTransport: (ctx) => openAgyTransport(ctx, model.modelId, this.log),
+        });
+    }
+
+    private async decideAcp(request: AcpPermissionRequest, call: AgentCall<z.ZodType | undefined>): Promise<AcpPermissionOutcome> {
+        const pick = (kinds: string[]): AcpPermissionOutcome => {
+            for (const kind of kinds) {
+                const option = request.options.find((o) => o.kind === kind);
+                if (option) return { outcome: "selected", optionId: option.optionId };
+            }
+            return { outcome: "cancelled" };
+        };
+        const toolCall = request.toolCall as Parameters<typeof classifyAcpRequest>[0];
+        const decision = classifyAcpRequest(toolCall, call.cwd);
+        if (decision === "allow") return pick(["allow_once", "allow_always"]);
+        if (decision === "deny") return pick(["reject_once", "reject_always"]);
+        const command = commandOf(toolCall);
+        const title = command ? `Run: ${command}` : (request.toolCall.title ?? "Approve action");
+        const allow = await this.broker.request({
+            featureId: call.featureId,
+            agent: call.label,
+            key: `${request.toolCall.kind ?? "tool"}:${command ?? request.toolCall.title ?? request.toolCall.toolCallId}`,
+            title,
+        });
+        return allow ? pick(["allow_once", "allow_always"]) : pick(["reject_once", "reject_always"]);
+    }
+}
+
+/** Launches `agy acp` in the sandbox and sets the session's model over ACP. */
+async function openAgyTransport(ctx: AcpHarnessContext, modelId: string, log: (m: string) => void): Promise<AcpSessionTransport> {
+    const handle = await ctx.sandbox.process.spawn("agy acp", { cwd: ctx.cwd, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+    const bytes = spawnHandleToAcpTransport(handle);
+    const stream = withSessionModel(ndJsonStream(bytes.writable, bytes.readable), modelId, (m) => log(`[agy] ${m}`));
+    return { kind: "stream", stream: stream as never, dispose: () => bytes.kill(), stderrTail: bytes.stderrTail };
+}
+
+function pushUnique(list: PendingApproval[], item: PendingApproval): void {
+    if (!list.some((p) => p.approvalId === item.approvalId)) list.push(item);
+}
+
+function addUsage(total: { inputTokens: number; outputTokens: number }, usage: unknown): void {
+    const u = usage as { promptTokens?: number; completionTokens?: number } | undefined;
+    total.inputTokens += u?.promptTokens ?? 0;
+    total.outputTokens += u?.completionTokens ?? 0;
+}
+
+function errorMessage(err: unknown): string {
+    if (err instanceof Error) return err.message;
+    if (err && typeof err === "object" && "message" in err) return String((err as { message: unknown }).message);
+    return String(err);
+}
+
+function abortFrom(signal: AbortSignal): AbortController {
+    const controller = new AbortController();
+    if (signal.aborted) controller.abort(signal.reason);
+    else signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true });
+    return controller;
+}
+
+/** Fallback when a harness answered in text: the last JSON object in it. */
+export function parseTrailingJson(text: string): unknown {
+    const fenced = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)].map((m) => m[1]).filter(Boolean);
+    for (const candidate of [...fenced.reverse(), text]) {
+        const start = candidate?.indexOf("{") ?? -1;
+        const end = candidate?.lastIndexOf("}") ?? -1;
+        if (candidate && start >= 0 && end > start) {
+            try {
+                return JSON.parse(candidate.slice(start, end + 1));
+            } catch {}
+        }
+    }
+    return undefined;
+}

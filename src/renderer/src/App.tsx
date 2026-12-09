@@ -1,0 +1,198 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { Action, ViewState } from "#shared/contract.ts";
+import type { StageConfigs } from "#shared/models.ts";
+import { AgentStreams } from "./agent-streams.tsx";
+import { StageCanvas } from "./canvas.ts";
+import { RunInspector } from "./inspector.tsx";
+import { isWide, ModalBody } from "./modal.tsx";
+
+const STAGE_TITLES: Record<keyof StageConfigs, string> = { design: "Design", spec: "Behavior", verify: "Verify" };
+
+export function App() {
+    const [view, setView] = useState<ViewState | null>(null);
+    const [editingStageKey, setEditingStageKey] = useState<keyof StageConfigs | null>(null);
+    const [peeking, setPeeking] = useState(false);
+    const [inspecting, setInspecting] = useState<string | null>(null);
+    const canvasRef = useRef<HTMLCanvasElement>(null);
+    const hostRef = useRef<HTMLDivElement>(null);
+    const stageCanvas = useRef<StageCanvas | null>(null);
+    const latest = useRef<{ view: ViewState | null; editing: string | null; inspecting: string | null }>({ view: null, editing: null, inspecting: null });
+    latest.current = { view, editing: editingStageKey, inspecting };
+
+    const act = useCallback((action: Action) => {
+        void window.arbiter.act(action);
+    }, []);
+
+    // State from the orchestrator.
+    useEffect(() => {
+        void window.arbiter.getState().then(setView);
+        return window.arbiter.onState(setView);
+    }, []);
+
+    // v16's canvas, driven by the orchestrator's flow events. Created once the
+    // first state has arrived (before that nothing is rendered, so no canvas).
+    const ready = view !== null;
+    useEffect(() => {
+        if (!ready) return;
+        const canvas = canvasRef.current;
+        const host = hostRef.current;
+        if (!canvas || !host) return;
+        const sc = new StageCanvas(
+            canvas,
+            host,
+            () => ({
+                stage: latest.current.view?.stage ?? "idea",
+                editingStageKey: latest.current.editing,
+                designModels: latest.current.view?.designModels ?? [],
+                selectedNodeId: latest.current.inspecting,
+            }),
+            (key) => setEditingStageKey((cur) => (cur === key ? null : (key as keyof StageConfigs))),
+            (node) => {
+                setEditingStageKey(null);
+                setInspecting((cur) => (cur === node ? null : node));
+            },
+        );
+        stageCanvas.current = sc;
+        const offFlow = window.arbiter.onFlow((event) => {
+            const v = latest.current.view;
+            if (event.kind === "light") {
+                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, v.lit);
+                sc.sendLight(event.pairs, null, event.duration);
+            } else if (event.kind === "return") {
+                sc.returnToDesign(v?.designModels ?? [], () => {});
+            } else {
+                sc.reset();
+                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, ["idea"]);
+            }
+        });
+        if (latest.current.view) sc.buildGraph(latest.current.view.stageConfigs, latest.current.view.parallelNodes, latest.current.view.lit);
+        return () => {
+            offFlow();
+            sc.destroy();
+        };
+    }, [ready]);
+
+    useEffect(() => {
+        if (view) stageCanvas.current?.buildGraph(view.stageConfigs, view.parallelNodes, view.lit);
+    }, [view]);
+
+    // A new modal always shows itself (v16 showCenteredModal resets peeking).
+    const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}` : "";
+    // biome-ignore lint/correctness/useExhaustiveDependencies: reset peeking whenever a different modal appears
+    useEffect(() => setPeeking(false), [modalKey]);
+    // A new feature has no runs behind the old selection.
+    const featureId = view?.featureId ?? null;
+    // biome-ignore lint/correctness/useExhaustiveDependencies: clear the inspector when the feature changes
+    useEffect(() => setInspecting(null), [featureId]);
+
+    if (!view) return null;
+    const interrupt = Boolean(view.permission || view.specGap);
+    const hasModal = Boolean(view.modal || interrupt);
+    const overlayHidden = !hasModal || peeking;
+
+    const togglePeek = () => {
+        if (view.moving && !interrupt) return;
+        setPeeking((p) => !p);
+    };
+
+    return (
+        <>
+            {/* v9 Constellation Logo & Monospace Header */}
+            <header className="relative z-30 max-w-6xl w-full mx-auto px-5 sm:px-8 pt-5 pb-2 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+                <div className="flex items-center gap-3">
+                    <button type="button" onClick={() => act({ type: "reset" })} className="flex items-center gap-2.5 text-left">
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="text-[var(--foreground)]" aria-hidden="true">
+                            <circle cx="2.2" cy="8" r="1.7" fill="currentColor" />
+                            <circle cx="6.2" cy="4.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
+                            <circle cx="6.2" cy="11.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
+                            <circle cx="10.4" cy="3.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
+                            <circle cx="10.4" cy="8" r="1.4" fill="currentColor" fillOpacity="0.88" />
+                            <circle cx="10.4" cy="12.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
+                            <circle cx="14" cy="8" r="1.7" fill="currentColor" />
+                        </svg>
+                        <span className="font-semibold tracking-[0.14em] uppercase">Arbiter</span>
+                    </button>
+                    <span className="text-[var(--muted-foreground)] opacity-35">/</span>
+                    <span className="font-mono text-[var(--muted-foreground)]">{view.status}</span>
+                </div>
+
+                <div className="flex items-center gap-4 font-mono text-xs text-[var(--muted-foreground)]">
+                    {view.iteration > 1 ? <span className="text-[var(--foreground)]">round {view.iteration}</span> : null}
+                    {hasModal ? (
+                        <button type="button" onClick={togglePeek} className="hover:text-[var(--foreground)] transition">
+                            {peeking ? "show modal" : "peek canvas"}
+                        </button>
+                    ) : null}
+                    {view.featureId ? (
+                        <button type="button" onClick={() => act({ type: "reset" })} className="hover:text-[var(--foreground)] transition">
+                            ↺ new idea
+                        </button>
+                    ) : null}
+                </div>
+            </header>
+
+            {/* Full-Viewport Neural Stage Canvas */}
+            <div ref={hostRef} className="relative flex-1 w-full min-h-[480px]">
+                <canvas ref={canvasRef} className="w-full h-full block" />
+                {inspecting && view.featureId ? <RunInspector nodeId={inspecting} liveRuns={view.agentRuns} close={() => setInspecting(null)} /> : null}
+                {editingStageKey ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
+            </div>
+
+            {/* Gently Darkened Full-Screen Centered Modal Overlay */}
+            {/* biome-ignore lint/a11y/useKeyWithClickEvents: v16 backdrop click peeks at the canvas */}
+            <div
+                className={`fixed inset-0 z-20 modal-scrim flex items-center justify-center p-4 sm:p-6 overflow-y-auto ${overlayHidden ? "scrim-hidden" : ""}`}
+                onClick={(e) => {
+                    if (e.target === e.currentTarget) togglePeek();
+                }}
+            >
+                <div className={`modal-card rounded-2xl w-full ${isWide(view.modal, interrupt) ? "max-w-4xl" : "max-w-xl"} p-5 sm:p-6 max-h-[84vh] overflow-y-auto`}>
+                    <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} act={act} />
+                </div>
+            </div>
+
+            <AgentStreams runs={view.agentRuns} />
+        </>
+    );
+}
+
+/** v16 `renderStageEditor`: click a stage title on the canvas to choose its models. */
+function StageEditor({ stage, view, act, close }: { stage: keyof StageConfigs; view: ViewState; act: (a: Action) => void; close: () => void }) {
+    const models = view.stageConfigs[stage];
+    const set = (next: string[]) => act({ type: "setStageModels", stage, models: next });
+    const toggle = (m: string) => {
+        if (models.includes(m)) {
+            if (models.length <= 1) return;
+            set(models.filter((x) => x !== m));
+        } else set([...models, m]);
+    };
+    return (
+        <div className="absolute top-11 left-1/2 -translate-x-1/2 w-full max-w-lg rounded-2xl modal-card px-4 py-3 text-xs space-y-2.5 z-20">
+            <div className="flex items-center justify-between font-mono">
+                <span>
+                    <strong>{STAGE_TITLES[stage]}</strong> · {models.length === 1 ? `pinned to ${models[0]}` : `${models.length} candidate routes`}
+                </span>
+                <button type="button" onClick={close} className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                    ✕
+                </button>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono">
+                <div className="flex flex-wrap gap-1.5">
+                    {view.modelKeys.map((m) => (
+                        <button key={m} type="button" onClick={() => toggle(m)} className={`px-3 py-1 rounded-full quiet-box ${models.includes(m) ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}>
+                            {m}
+                        </button>
+                    ))}
+                </div>
+                <div className="text-[var(--muted-foreground)]">
+                    pin 1:{" "}
+                    {view.modelKeys.map((m) => (
+                        <button key={m} type="button" onClick={() => set([m])} className="underline hover:text-[var(--foreground)] mx-0.5">
+                            {m}
+                        </button>
+                    ))}
+                </div>
+            </div>
+        </div>
+    );
+}

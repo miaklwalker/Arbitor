@@ -1,0 +1,217 @@
+import { useChat } from "@tanstack/ai-react";
+import { useEffect, useRef, useState } from "react";
+import type { AgentRunRef, RunSummary } from "#shared/contract.ts";
+import { inspectConnection } from "./agent-streams.tsx";
+
+/**
+ * Click a lit node on the canvas → its agent runs, live or past: the model's
+ * thinking, its tool calls with their results, and what it answered. Each run is
+ * replayed through a TanStack AI `useChat`, so this is exactly what devtools sees.
+ */
+
+const STAGE_OF: Record<string, string> = { d: "Design", s: "Behavior", p: "Build & Test", v: "Verify" };
+
+export function RunInspector({ nodeId, liveRuns, close }: { nodeId: string; liveRuns: AgentRunRef[]; close: () => void }) {
+    const [runs, setRuns] = useState<RunSummary[]>([]);
+    const [picked, setPicked] = useState<string | null>(null);
+    // Refetch whenever the set of live runs changes (a run started or ended).
+    const liveKey = liveRuns.map((r) => `${r.runId}:${r.active}`).join(",");
+    // biome-ignore lint/correctness/useExhaustiveDependencies: liveKey is the refresh signal
+    useEffect(() => {
+        let alive = true;
+        void window.arbiter.listRuns(nodeId).then((r) => alive && setRuns(r));
+        return () => {
+            alive = false;
+        };
+    }, [nodeId, liveKey]);
+    useEffect(() => setPicked(null), [nodeId]);
+
+    const own = runs.filter((r) => r.nodeId === nodeId);
+    const run = runs.find((r) => r.runId === picked) ?? own[own.length - 1] ?? runs[runs.length - 1];
+    const stage = STAGE_OF[nodeId.split("_")[0] ?? ""] ?? "Agent";
+    const model = run?.label.split(" · ")[0] ?? "";
+
+    return (
+        <aside className="absolute top-12 right-4 sm:right-6 bottom-4 w-[min(460px,calc(100%-2rem))] modal-card rounded-2xl flex flex-col z-10 overflow-hidden">
+            <div className="flex items-center justify-between px-4 pt-3.5 pb-2.5 text-xs font-mono border-b border-[var(--border)]">
+                <span>
+                    <strong>{stage}</strong>
+                    {model ? <span className="text-[var(--muted-foreground)]"> · {model}</span> : null}
+                </span>
+                <button type="button" onClick={close} className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                    ✕
+                </button>
+            </div>
+            {runs.length > 1 ? (
+                <div className="flex flex-wrap gap-1.5 px-4 py-2.5 border-b border-[var(--border)] font-mono text-[11px]">
+                    {runs.map((r, i) => (
+                        <button
+                            key={r.runId}
+                            type="button"
+                            onClick={() => setPicked(r.runId)}
+                            className={`px-2.5 py-0.5 rounded-full quiet-box ${r.runId === run?.runId ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}
+                        >
+                            {r.active ? <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--foreground)] mr-1.5 align-middle animate-pulse" /> : null}
+                            {r.label.split(" · ")[1] ?? r.label} {roundOf(runs, i)}
+                        </button>
+                    ))}
+                </div>
+            ) : null}
+            {run ? (
+                <RunTranscript key={run.runId} run={run} />
+            ) : (
+                <p className="px-4 py-6 text-xs font-mono text-[var(--muted-foreground)]">no agent runs on this node yet</p>
+            )}
+        </aside>
+    );
+}
+
+/** "#2" when the same agent ran more than once (approval resumes, verify loops). */
+function roundOf(runs: RunSummary[], i: number): string {
+    const label = runs[i]?.label;
+    const n = runs.slice(0, i + 1).filter((r) => r.label === label).length;
+    return n > 1 ? `#${n}` : "";
+}
+
+type Part = { type: string; [k: string]: unknown };
+
+function RunTranscript({ run }: { run: RunSummary }) {
+    const { messages } = useChat({ threadId: `${run.threadId}#${run.runId}`, persistence: true, connection: inspectConnection });
+    const scroller = useRef<HTMLDivElement>(null);
+    const stick = useRef(true);
+    const parts = messages.filter((m) => m.role !== "user").flatMap((m) => m.parts as Part[]);
+    const results = new Map(parts.filter((p) => p.type === "tool-result").map((p) => [String(p.toolCallId), p]));
+
+    // Follow a live run unless the reader scrolled up.
+    // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on every new part
+    useEffect(() => {
+        const el = scroller.current;
+        if (el && stick.current) el.scrollTop = el.scrollHeight;
+    }, [messages]);
+
+    return (
+        <div
+            ref={scroller}
+            onScroll={(e) => {
+                const el = e.currentTarget;
+                stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+            }}
+            className="flex-1 overflow-y-auto px-4 py-3 space-y-2.5 text-xs"
+        >
+            <div className="font-mono text-[11px] text-[var(--muted-foreground)]">
+                {run.label} · {new Date(run.startedAt).toLocaleTimeString()}
+                {run.active ? " · live" : run.endedAt ? ` · ${duration(run.endedAt - run.startedAt)}` : " · interrupted"}
+            </div>
+            {parts.length === 0 ? <p className="font-mono text-[var(--muted-foreground)]">{run.active ? "waiting for the model…" : "nothing was recorded"}</p> : null}
+            {parts.map((p, i) => {
+                const key = `${p.type}-${i}`;
+                switch (p.type) {
+                    case "thinking":
+                        return <Thinking key={key} text={String(p.content ?? "")} />;
+                    case "text":
+                        return String(p.content ?? "").trim() ? <Collapsible key={key} text={String(p.content)} className="leading-relaxed" /> : null;
+                    case "tool-call":
+                        return <ToolCall key={key} call={p} result={results.get(String(p.id))} />;
+                    case "activity":
+                        return <Activity key={key} part={p} />;
+                    default:
+                        return null;
+                }
+            })}
+        </div>
+    );
+}
+
+function Thinking({ text }: { text: string }) {
+    if (!text.trim()) return null;
+    return (
+        <div className="border-l border-[var(--border)] pl-3">
+            <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted-foreground)] mb-1">thinking</div>
+            <Collapsible text={text} className="italic text-[var(--muted-foreground)] leading-relaxed" />
+        </div>
+    );
+}
+
+function ToolCall({ call, result }: { call: Part; result: Part | undefined }) {
+    const [open, setOpen] = useState(false);
+    const input = (call.input as Record<string, unknown> | undefined) ?? parseArgs(String(call.arguments ?? ""));
+    const output = result ? contentText(result.content) : call.output !== undefined ? contentText(call.output) : "";
+    const failed = result?.state === "error" || Boolean(result?.error);
+    const state = String(call.state ?? "");
+    return (
+        <div className="rounded-xl quiet-box px-3 py-2 font-mono text-[11px]">
+            <button type="button" onClick={() => setOpen((o) => !o)} className="w-full flex items-baseline justify-between gap-2 text-left">
+                <span className="truncate">
+                    <span className="text-[var(--foreground)]">{String(call.name ?? "tool")}</span>
+                    <span className="text-[var(--muted-foreground)]"> {summarize(input)}</span>
+                </span>
+                <span className={`shrink-0 ${failed ? "text-[var(--foreground)]" : "text-[var(--muted-foreground)]"}`}>
+                    {failed ? "failed" : result || call.output !== undefined ? "done" : state.includes("approval") ? "awaiting approval" : "running…"}
+                </span>
+            </button>
+            {open ? (
+                <div className="mt-2 space-y-2">
+                    <pre className="whitespace-pre-wrap break-words text-[var(--muted-foreground)] max-h-60 overflow-y-auto">{JSON.stringify(input, null, 2)}</pre>
+                    {output ? <pre className="whitespace-pre-wrap break-words max-h-72 overflow-y-auto border-t border-[var(--border)] pt-2">{output}</pre> : null}
+                    {result?.error ? <pre className="whitespace-pre-wrap break-words">{String(result.error)}</pre> : null}
+                </div>
+            ) : null}
+        </div>
+    );
+}
+
+function Activity({ part }: { part: Part }) {
+    const content = (part.content ?? {}) as { title?: string; status?: string };
+    if (!content.title) return null;
+    return (
+        <div className="font-mono text-[11px] text-[var(--muted-foreground)]">
+            permission · {content.title} · {content.status ?? "pending"}
+        </div>
+    );
+}
+
+/** Long text folds to a few lines with "show all" (structured answers can be whole HTML pages). */
+function Collapsible({ text, className }: { text: string; className?: string }) {
+    const [open, setOpen] = useState(false);
+    const long = text.length > 900;
+    return (
+        <div>
+            <p className={`whitespace-pre-wrap break-words ${className ?? ""}`}>{long && !open ? `${text.slice(0, 900)}…` : text}</p>
+            {long ? (
+                <button type="button" onClick={() => setOpen((o) => !o)} className="mt-1 font-mono text-[11px] text-[var(--muted-foreground)] underline hover:text-[var(--foreground)]">
+                    {open ? "show less" : "show all"}
+                </button>
+            ) : null}
+        </div>
+    );
+}
+
+function parseArgs(raw: string): Record<string, unknown> {
+    try {
+        const v = JSON.parse(raw) as unknown;
+        return v && typeof v === "object" ? (v as Record<string, unknown>) : { value: v };
+    } catch {
+        return raw ? { arguments: raw } : {};
+    }
+}
+
+/** The one argument that says what a tool call did: a command, a path, a pattern. */
+function summarize(input: Record<string, unknown>): string {
+    for (const k of ["command", "file_path", "path", "pattern", "url", "query", "description"]) {
+        const v = input[k];
+        if (typeof v === "string" && v) return v.length > 80 ? `${v.slice(0, 80)}…` : v;
+    }
+    const first = Object.values(input).find((v) => typeof v === "string") as string | undefined;
+    return first ? (first.length > 80 ? `${first.slice(0, 80)}…` : first) : "";
+}
+
+function contentText(content: unknown): string {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) return content.map((c) => (typeof c === "object" && c && "text" in c ? String((c as { text: unknown }).text) : JSON.stringify(c))).join("\n");
+    return content === undefined ? "" : JSON.stringify(content, null, 2);
+}
+
+function duration(ms: number): string {
+    const s = Math.round(ms / 1000);
+    return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+}

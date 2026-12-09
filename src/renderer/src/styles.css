@@ -1,0 +1,72 @@
+@import "tailwindcss";
+
+/*
+ * Theme tokens. v16 was drawn on a design canvas that supplied these; the values
+ * below are v16's own fallbacks (see getPalette in docs/design/arbiter_wispy_v16.html)
+ * plus a card and border derived from them. Change them here and nowhere else.
+ */
+:root {
+  --background: #0d0e12;
+  --foreground: #f5f6fa;
+  --muted-foreground: #888888;
+  --card: #15171d;
+  --border: #2c2f38;
+  color-scheme: dark;
+}
+
+/* ── Everything below is v16's <style> block, unchanged. ── */
+
+/* v9 Clean Micro-Dot Background */
+.dot-field {
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--foreground) 9%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 24px 24px;
+}
+
+/* Gentle Screen Darkening Scrim for Centered Modals */
+.modal-scrim {
+  background-color: rgba(0, 0, 0, 0.54);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  transition: opacity 340ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.scrim-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.modal-card {
+  background-color: color-mix(in srgb, var(--card) 94%, var(--background) 6%);
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  box-shadow: 0 24px 64px -16px rgba(0, 0, 0, 0.48);
+  transition: transform 340ms cubic-bezier(0.16, 1, 0.3, 1),
+              opacity 340ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.scrim-hidden .modal-card {
+  transform: translateY(10px) scale(0.985);
+  opacity: 0;
+}
+
+.hairline-b { border-bottom: 1px solid color-mix(in srgb, var(--border) 52%, transparent); }
+.hairline-t { border-top: 1px solid color-mix(in srgb, var(--border) 52%, transparent); }
+.quiet-box {
+  border: 1px solid color-mix(in srgb, var(--border) 62%, transparent);
+  background-color: color-mix(in srgb, var(--background) 75%, var(--card) 25%);
+  transition: border-color 180ms ease, background-color 180ms ease;
+}
+.quiet-box:hover {
+  border-color: color-mix(in srgb, var(--foreground) 52%, transparent);
+}
+.selected-fill {
+  background-color: var(--foreground);
+  color: var(--background);
+  border-color: var(--foreground);
+}
+.subtle-fill {
+  background-color: color-mix(in srgb, var(--foreground) 5.5%, transparent);
+}
+
+/* Tailwind v4 resets buttons to the default cursor; v16 (Tailwind v3) used a pointer. */
+button { cursor: pointer; }

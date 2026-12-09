@@ -1,0 +1,550 @@
+/**
+ * v16's neural stage canvas, ported as-is. The drawing code (wispy lines, motes,
+ * travelling wisp heads, frosted nodes, stage titles) is v16's, line for line.
+ * What changed is only where its inputs come from: the graph is built from the
+ * orchestrator's stage configs and tasks, and lights are sent when real work moves.
+ */
+import type { StageKey, TrackNode } from "#shared/contract.ts";
+import type { StageConfigs } from "#shared/models.ts";
+
+export const STAGES: Array<{ key: StageKey; title: string; x: number; configurable: boolean }> = [
+    { key: "idea", title: "Idea", x: 0.06, configurable: false },
+    { key: "design", title: "Design", x: 0.22, configurable: true },
+    { key: "spec", title: "Behavior", x: 0.4, configurable: true },
+    { key: "parallel", title: "Build & Test", x: 0.6, configurable: false },
+    { key: "verify", title: "Verify", x: 0.79, configurable: true },
+    { key: "review", title: "Review", x: 0.94, configurable: false },
+];
+
+const ASYM_Y: Record<number, number[]> = {
+    1: [0.47],
+    2: [0.3, 0.68],
+    3: [0.22, 0.5, 0.79],
+    4: [0.19, 0.4, 0.62, 0.83],
+};
+
+/** Spread for columns with more nodes than v16 designed for (several tasks). */
+function columnY(count: number, i: number): number {
+    const preset = ASYM_Y[count];
+    if (preset?.[i] !== undefined) return preset[i];
+    return 0.16 + (0.7 * i) / Math.max(1, count - 1);
+}
+
+interface Mote { u: number; offset: number; phase: number; speed: number; r: number }
+interface WispMeta { phaseA: number; phaseB: number; motes: Mote[] }
+interface GraphNode { id: string; stage: StageKey; x: number; y: number; model: string; lit: boolean; current: boolean; pinned: boolean; revealAlpha: number }
+interface Edge { from: string; to: string; progress: number; meta: WispMeta }
+interface Light { edge: Edge; startTime: number; duration: number; pos: { x: number; y: number } | null; wake: Array<{ x: number; y: number; vx: number; vy: number; r: number; a: number }>; onDone: (() => void) | null }
+type Palette = { fg: number[]; muted: number[]; isDark: boolean; silk: number[]; orb: number[]; core: number[] };
+
+export interface CanvasInputs {
+    stage: StageKey;
+    editingStageKey: string | null;
+    designModels: string[];
+    /** The node whose agent runs the inspector is showing. */
+    selectedNodeId: string | null;
+}
+
+// Strictly ONE cohesive line per connection — zero splitting vine strands!
+// Uses concentric soft-focus mist passes along the EXACT same gently breathing centerline,
+// plus tiny delicate white dust specks hugging close to that single fuzzy line.
+function createSingleWispyLineMeta(seedIdx = 0): WispMeta {
+    const motes: Mote[] = [];
+    for (let m = 0; m < 10; m++) {
+        motes.push({
+            u: 0.1 + Math.random() * 0.8,
+            // Tightly hugging the single fuzzy line (±6px max) so it reads as one dusty wisp, never vines
+            offset: (Math.random() - 0.5) * 11,
+            phase: Math.random() * Math.PI * 2,
+            speed: 0.012 + Math.random() * 0.014,
+            r: 0.55 + Math.random() * 0.8,
+        });
+    }
+    return {
+        phaseA: seedIdx * 1.3 + Math.random() * Math.PI,
+        phaseB: seedIdx * 0.7 + Math.random() * Math.PI,
+        motes,
+    };
+}
+
+function easeInOutCubic(x: number): number {
+    return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+}
+
+function rgb(arr: number[], a: number): string {
+    return `rgba(${arr[0]}, ${arr[1]}, ${arr[2]}, ${Math.max(0, Math.min(1, a))})`;
+}
+
+export class StageCanvas {
+    private readonly ctx: CanvasRenderingContext2D;
+    private cw = 1000;
+    private ch = 540;
+    private frameTick = 0;
+    private nodes: GraphNode[] = [];
+    private edges: Edge[] = [];
+    private activeLights: Light[] = [];
+    private returnArcLight: { startTime: number; duration: number; onDone: (() => void) | null } | null = null;
+    private returnArcMeta = createSingleWispyLineMeta(99);
+    private persistentReturnArcs = 0;
+    private cachedPal: Palette | null = null;
+    private readonly swatch: CanvasRenderingContext2D;
+    private raf = 0;
+    private readonly resizeObserver: ResizeObserver;
+    private iteration = 1;
+    hoveredStageKey: string | null = null;
+    hoveredNodeId: string | null = null;
+
+    constructor(
+        private readonly canvas: HTMLCanvasElement,
+        host: HTMLElement,
+        private readonly inputs: () => CanvasInputs,
+        private readonly onStageClick: (key: string) => void,
+        private readonly onNodeClick: (nodeId: string) => void = () => {},
+    ) {
+        const ctx = canvas.getContext("2d");
+        const swatch = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+        if (!ctx || !swatch) throw new Error("Canvas 2D is unavailable.");
+        this.ctx = ctx;
+        this.swatch = swatch;
+        swatch.canvas.width = 1;
+        swatch.canvas.height = 1;
+        this.resizeObserver = new ResizeObserver(() => this.resize());
+        this.resizeObserver.observe(host);
+        canvas.addEventListener("mousemove", this.onMouseMove);
+        canvas.addEventListener("click", this.onClick);
+        window.addEventListener("themechange", this.onTheme);
+        this.resize();
+        this.raf = requestAnimationFrame(this.animationLoop);
+    }
+
+    destroy(): void {
+        cancelAnimationFrame(this.raf);
+        this.resizeObserver.disconnect();
+        this.canvas.removeEventListener("mousemove", this.onMouseMove);
+        this.canvas.removeEventListener("click", this.onClick);
+        window.removeEventListener("themechange", this.onTheme);
+    }
+
+    // ── graph ────────────────────────────────────────────────────────────────
+
+    /** v16 `buildGraph`, with the Build & Test column built from the real tasks. */
+    buildGraph(configs: StageConfigs, parallel: TrackNode[], lit: string[]): void {
+        const keep = new Map(this.nodes.map((n) => [n.id, n]));
+        const nodes: GraphNode[] = [];
+        const node = (id: string, stage: StageKey, x: number, y: number, model: string, pinned: boolean) => {
+            const prev = keep.get(id);
+            const isLit = prev?.lit ?? lit.includes(id);
+            nodes.push({ id, stage, x, y, model, lit: isLit, current: prev?.current ?? false, pinned, revealAlpha: prev?.revealAlpha ?? (isLit ? 1 : 0) });
+        };
+
+        node("idea", "idea", 0.06, 0.51, "", true);
+        if (nodes[0]) nodes[0].lit = true;
+        configs.design.forEach((m, i) => node(`d_${m.toLowerCase()}`, "design", 0.22, columnY(configs.design.length, i), m, configs.design.length === 1));
+        configs.spec.forEach((m, i) => node(`s_${m.toLowerCase()}`, "spec", 0.4, columnY(configs.spec.length, i), m, configs.spec.length === 1));
+        parallel.forEach((p, i) => node(p.id, "parallel", 0.6, columnY(parallel.length, i), p.label, false));
+        configs.verify.forEach((m, i) => node(`v_${m.toLowerCase()}`, "verify", 0.79, columnY(configs.verify.length, i), `${m} · verify`, configs.verify.length === 1));
+        node("review", "review", 0.94, 0.5, "", false);
+
+        const oldEdges = new Map(this.edges.map((e) => [`${e.from}>${e.to}`, e]));
+        const edges: Edge[] = [];
+        const inStage = (k: StageKey) => nodes.filter((n) => n.stage === k);
+        let idxCounter = 0;
+        for (let i = 0; i < STAGES.length - 1; i++) {
+            const a = STAGES[i];
+            const b = STAGES[i + 1];
+            if (!a || !b) continue;
+            let fromNodes = inStage(a.key);
+            // With no tasks yet, Behavior connects straight through to Verify (unlit guides only).
+            if (b.key === "verify" && fromNodes.length === 0) fromNodes = inStage("spec");
+            for (const from of fromNodes) {
+                for (const to of inStage(b.key)) {
+                    const prev = oldEdges.get(`${from.id}>${to.id}`);
+                    edges.push(prev ?? { from: from.id, to: to.id, progress: 0, meta: createSingleWispyLineMeta(idxCounter) });
+                    idxCounter++;
+                }
+            }
+        }
+        this.nodes = nodes;
+        this.edges = edges;
+        // Repaint lines already travelled (after a reload).
+        for (const e of this.edges) {
+            const to = this.find(e.to);
+            const from = this.find(e.from);
+            if (to?.lit && from?.lit && e.progress === 0 && lit.includes(e.to) && lit.includes(e.from)) e.progress = 1;
+        }
+    }
+
+    /** v16 `sendLight`: one travelling wisp per pair; `onComplete` after the last. */
+    sendLight(pairs: Array<{ from: string; to: string }>, onComplete: (() => void) | null = null, duration = 880): void {
+        this.nodes.forEach((n) => { n.current = false; });
+        pairs.forEach((pair, idx) => {
+            const edge = this.findEdge(pair.from, pair.to);
+            if (!edge) return;
+            this.activeLights.push({ edge, startTime: 0, duration, pos: null, wake: [], onDone: idx === pairs.length - 1 ? onComplete : null });
+        });
+    }
+
+    /** v16 `sendBackToDesignArena` canvas half: clear downstream, send the return arc. */
+    returnToDesign(designModels: string[], onDone: () => void): void {
+        this.edges.forEach((e) => { if (e.from !== "idea") e.progress = 0; });
+        this.nodes.forEach((n) => {
+            if (n.stage !== "idea" && n.stage !== "design") {
+                n.lit = false;
+                n.current = false;
+                n.revealAlpha = 0;
+            }
+        });
+        this.iteration += 1;
+        this.returnArcMeta = createSingleWispyLineMeta(this.iteration + 50);
+        this.returnArcLight = {
+            startTime: 0,
+            duration: 1020,
+            onDone: () => {
+                this.nodes.forEach((n) => { n.current = n.stage === "design" && designModels.includes(n.id); });
+                onDone();
+            },
+        };
+    }
+
+    reset(): void {
+        this.activeLights = [];
+        this.returnArcLight = null;
+        this.persistentReturnArcs = 0;
+        this.iteration = 1;
+        this.nodes = [];
+        this.edges = [];
+    }
+
+    // ── v16 drawing ──────────────────────────────────────────────────────────
+
+    private resolveRgb(cssCol: string): number[] {
+        this.swatch.clearRect(0, 0, 1, 1);
+        this.swatch.fillStyle = cssCol;
+        this.swatch.fillRect(0, 0, 1, 1);
+        const d = this.swatch.getImageData(0, 0, 1, 1).data;
+        return [d[0] ?? 0, d[1] ?? 0, d[2] ?? 0];
+    }
+
+    private getPalette(): Palette {
+        if (this.cachedPal) return this.cachedPal;
+        const s = getComputedStyle(document.documentElement);
+        const fg = this.resolveRgb(s.getPropertyValue("--foreground").trim() || "#f5f6fa");
+        const bg = this.resolveRgb(s.getPropertyValue("--background").trim() || "#0d0e12");
+        const muted = this.resolveRgb(s.getPropertyValue("--muted-foreground").trim() || "#888");
+        const bgLum = (0.299 * (bg[0] ?? 0) + 0.587 * (bg[1] ?? 0) + 0.114 * (bg[2] ?? 0)) / 255;
+        const isDark = bgLum < 0.5;
+        this.cachedPal = {
+            fg, muted, isDark,
+            silk: isDark ? [236, 240, 252] : [36, 40, 52],
+            orb: isDark ? [214, 224, 245] : [48, 54, 70],
+            core: isDark ? [255, 255, 255] : [16, 18, 24],
+        };
+        return this.cachedPal;
+    }
+
+    private readonly onTheme = () => { this.cachedPal = null; };
+
+    private resize(): void {
+        const r = this.canvas.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        this.cw = r.width || 1000;
+        this.ch = r.height || 540;
+        this.canvas.width = Math.round(this.cw * dpr);
+        this.canvas.height = Math.round(this.ch * dpr);
+        this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    private find(id: string) { return this.nodes.find((n) => n.id === id); }
+    private findEdge(from: string, to: string) { return this.edges.find((e) => e.from === from && e.to === to); }
+    private ptOf(n: GraphNode) { return { x: n.x * this.cw, y: n.y * this.ch }; }
+
+    // Computes ONE single smooth horizontal-tangent curve with gentle slow-breathing wispy wave
+    private singleWispPoint(p0: { x: number; y: number }, p3: { x: number; y: number }, u: number, meta: WispMeta) {
+        const spanX = p3.x - p0.x;
+        const p1x = p0.x + spanX * 0.5;
+        const p2x = p3.x - spanX * 0.5;
+        const inv = 1 - u;
+        const x = inv * inv * inv * p0.x + 3 * inv * inv * u * p1x + 3 * inv * u * u * p2x + u * u * u * p3.x;
+        const baseY = inv * inv * inv * p0.y + 3 * inv * inv * u * p0.y + 3 * inv * u * u * p3.y + u * u * u * p3.y;
+        // Subtle slow fluid wave (±4.5px max, pinned strictly to 0 at both nodes so it crests smoothly through orbs)
+        const envelope = Math.pow(Math.sin(Math.PI * u), 1.5);
+        const gentleWave =
+            Math.sin(u * Math.PI * 1.6 - this.frameTick * 0.014 + meta.phaseA) * 3.8 +
+            Math.cos(u * Math.PI * 2.4 + this.frameTick * 0.01 + meta.phaseB) * 1.8;
+        return { x, y: baseY + envelope * gentleWave };
+    }
+
+    private returnArcSinglePoint(pStart: { x: number; y: number }, pEnd: { x: number; y: number }, u: number, meta: WispMeta) {
+        const cp1 = { x: pStart.x - (pStart.x - pEnd.x) * 0.25, y: this.ch * 0.92 };
+        const cp2 = { x: pEnd.x + (pStart.x - pEnd.x) * 0.25, y: this.ch * 0.92 };
+        const inv = 1 - u;
+        const x = inv * inv * inv * pStart.x + 3 * inv * inv * u * cp1.x + 3 * inv * u * u * cp2.x + u * u * u * pEnd.x;
+        const y = inv * inv * inv * pStart.y + 3 * inv * inv * u * cp1.y + 3 * inv * u * u * cp2.y + u * u * u * pEnd.y;
+        const env = Math.sin(Math.PI * u);
+        const wave = Math.sin(u * Math.PI * 2.0 - this.frameTick * 0.015 + meta.phaseA) * 4.5;
+        return { x, y: y + env * wave };
+    }
+
+    // Draws ONE single fuzzy, wispy, softly glowing white line along `ptFn`
+    private drawSingleFuzzyWhiteLine(ptFn: (u: number) => { x: number; y: number }, meta: WispMeta, progress: number, pal: Palette, alphaScale = 1) {
+        if (progress <= 0) return;
+        const ctx = this.ctx;
+        const steps = 38;
+        // Sample the single shared centerline once so all fuzzy concentric layers align 100% as ONE line!
+        const pts: Array<{ x: number; y: number }> = [];
+        for (let i = 0; i <= steps; i++) pts.push(ptFn((i / steps) * progress));
+        const traceCenterline = () => {
+            ctx.beginPath();
+            ctx.moveTo(pts[0]?.x ?? 0, pts[0]?.y ?? 0);
+            for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i]?.x ?? 0, pts[i]?.y ?? 0);
+        };
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        // Concentric soft-focus fuzzy passes on the EXACT SAME single curve (creates soft smoky edge falloff, zero vines!)
+        const layers = [
+            { width: 18.0, alpha: 0.032, col: pal.silk },
+            { width: 11.0, alpha: 0.065, col: pal.silk },
+            { width: 6.2, alpha: 0.135, col: pal.silk },
+            { width: 3.2, alpha: 0.3, col: pal.silk },
+            { width: 1.45, alpha: 0.72, col: pal.core },
+        ];
+        for (const L of layers) {
+            traceCenterline();
+            ctx.strokeStyle = rgb(L.col, L.alpha * alphaScale);
+            ctx.lineWidth = L.width;
+            ctx.stroke();
+        }
+        // Delicate tiny stardust motes hovering right within the single line's fuzzy halo
+        for (const m of meta.motes) {
+            if (m.u > progress) continue;
+            const p = ptFn(m.u);
+            const env = Math.sin(Math.PI * m.u);
+            const mx = p.x + Math.cos(this.frameTick * m.speed + m.phase) * 2.2;
+            const my = p.y + env * (m.offset + Math.sin(this.frameTick * m.speed + m.phase) * 2.6);
+            const twinkle = 0.15 + 0.42 * (0.5 + 0.5 * Math.sin(this.frameTick * m.speed * 1.7 + m.phase));
+            ctx.fillStyle = rgb(pal.core, twinkle * alphaScale);
+            ctx.beginPath();
+            ctx.arc(mx, my, m.r, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        ctx.restore();
+    }
+
+    private drawTravellingWispHead(pos: { x: number; y: number }, wake: Light["wake"], pal: Palette) {
+        const ctx = this.ctx;
+        ctx.save();
+        if (pal.isDark) ctx.globalCompositeOperation = "lighter";
+        const aura = ctx.createRadialGradient(pos.x, pos.y, 0, pos.x, pos.y, 24);
+        aura.addColorStop(0, rgb(pal.core, 0.65));
+        aura.addColorStop(0.38, rgb(pal.silk, 0.22));
+        aura.addColorStop(1, rgb(pal.silk, 0));
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(pos.x, pos.y, 24, 0, Math.PI * 2);
+        ctx.fill();
+        for (const s of wake) {
+            ctx.fillStyle = rgb(pal.core, s.a);
+            ctx.beginPath();
+            ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        ctx.fillStyle = rgb(pal.core, 0.96);
+        ctx.beginPath();
+        ctx.arc(pos.x, pos.y, 2.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+    }
+
+    private readonly animationLoop = (now: number) => {
+        const ctx = this.ctx;
+        const { stage, editingStageKey, designModels, selectedNodeId } = this.inputs();
+        this.frameTick++;
+        const pal = this.getPalette();
+        ctx.clearRect(0, 0, this.cw, this.ch);
+
+        // 1. Stage Names across top
+        STAGES.forEach((st) => {
+            const active = stage === st.key || editingStageKey === st.key;
+            const hov = this.hoveredStageKey === st.key;
+            ctx.font = active ? "600 12px ui-monospace, SFMono-Regular, monospace" : "400 12px ui-monospace, SFMono-Regular, monospace";
+            ctx.textAlign = "center";
+            ctx.fillStyle = active || hov ? rgb(pal.fg, 0.94) : rgb(pal.muted, 0.48);
+            ctx.fillText(st.title, st.x * this.cw, 24);
+        });
+
+        // 2. Unlit routes stay virtually invisible (subtle 2.5% guide) so only the chosen single line shines
+        this.edges.forEach((e) => {
+            if (e.progress > 0) return;
+            const a = this.find(e.from);
+            const b = this.find(e.to);
+            if (!a || !b) return;
+            const p0 = this.ptOf(a);
+            const p3 = this.ptOf(b);
+            const dx = (p3.x - p0.x) * 0.5;
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.bezierCurveTo(p0.x + dx, p0.y, p3.x - dx, p3.y, p3.x, p3.y);
+            ctx.strokeStyle = rgb(pal.silk, 0.025);
+            ctx.lineWidth = 0.7;
+            ctx.stroke();
+        });
+
+        // Faint return arc trace if user looped back from Review -> Design
+        const review = this.find("review");
+        const firstDesign = this.find(designModels[0] ?? "") ?? this.nodes.find((n) => n.stage === "design");
+        if (this.persistentReturnArcs > 0 && !this.returnArcLight && review && firstDesign) {
+            const pRev = this.ptOf(review);
+            const pDes = this.ptOf(firstDesign);
+            this.drawSingleFuzzyWhiteLine((u) => this.returnArcSinglePoint(pRev, pDes, u, this.returnArcMeta), this.returnArcMeta, 1, pal, 0.25);
+        }
+
+        // 3. Advance Single Forward Travelling Light(s)
+        for (let i = this.activeLights.length - 1; i >= 0; i--) {
+            const L = this.activeLights[i];
+            if (!L) continue;
+            if (!L.startTime) L.startTime = now;
+            const raw = Math.min(1, (now - L.startTime) / L.duration);
+            const eased = easeInOutCubic(raw);
+            L.edge.progress = eased;
+            const a = this.find(L.edge.from);
+            const b = this.find(L.edge.to);
+            if (!a || !b) {
+                this.activeLights.splice(i, 1);
+                continue;
+            }
+            L.pos = this.singleWispPoint(this.ptOf(a), this.ptOf(b), eased, L.edge.meta);
+            if (Math.random() < 0.6) {
+                L.wake.push({ x: L.pos.x + (Math.random() - 0.5) * 9, y: L.pos.y + (Math.random() - 0.5) * 9, vx: (Math.random() - 0.5) * 0.2, vy: (Math.random() - 0.5) * 0.2, r: 0.55 + Math.random() * 0.85, a: 0.65 });
+            }
+            L.wake.forEach((w) => { w.x += w.vx; w.y += w.vy; w.a *= 0.92; });
+            L.wake = L.wake.filter((w) => w.a > 0.04);
+            if (raw >= 1) {
+                L.edge.progress = 1;
+                b.lit = true;
+                b.current = true;
+                const done = L.onDone;
+                this.activeLights.splice(i, 1);
+                if (done) done();
+            }
+        }
+
+        // 3b. Advance Return Feedback Single Wispy Line (Review -> Design Arena)
+        if (this.returnArcLight && review && firstDesign) {
+            const arc = this.returnArcLight;
+            if (!arc.startTime) arc.startTime = now;
+            const raw = Math.min(1, (now - arc.startTime) / arc.duration);
+            const eased = easeInOutCubic(raw);
+            const pRev = this.ptOf(review);
+            const pDes = this.ptOf(firstDesign);
+            this.drawSingleFuzzyWhiteLine((u) => this.returnArcSinglePoint(pRev, pDes, u, this.returnArcMeta), this.returnArcMeta, eased, pal, 0.9);
+            const pos = this.returnArcSinglePoint(pRev, pDes, eased, this.returnArcMeta);
+            this.drawTravellingWispHead(pos, [], pal);
+            if (raw >= 1) {
+                const cb = arc.onDone;
+                this.returnArcLight = null;
+                this.persistentReturnArcs++;
+                if (cb) cb();
+            }
+        }
+
+        // 4. Draw Each Chosen Connection as ONE Single Fuzzy Wispy White Line!
+        this.edges.forEach((e) => {
+            if (e.progress <= 0) return;
+            const a = this.find(e.from);
+            const b = this.find(e.to);
+            if (!a || !b) return;
+            const p0 = this.ptOf(a);
+            const p3 = this.ptOf(b);
+            this.drawSingleFuzzyWhiteLine((u) => this.singleWispPoint(p0, p3, u, e.meta), e.meta, e.progress, pal, 1);
+        });
+
+        // 5. Draw Active Travelling Light Head
+        this.activeLights.forEach((L) => { if (L.pos) this.drawTravellingWispHead(L.pos, L.wake, pal); });
+
+        // 6. Translucent Frosted Nodes + Centered Monospace Model Labels Underneath
+        this.nodes.forEach((n) => {
+            const p = this.ptOf(n);
+            const r = n.lit ? 9.0 : n.pinned ? 6.0 : 4.8;
+            if (n.lit && n.revealAlpha < 1) n.revealAlpha = Math.min(1, n.revealAlpha + 0.06);
+            if (n.lit) {
+                const halo = ctx.createRadialGradient(p.x, p.y, r * 0.4, p.x, p.y, r * 2.3);
+                halo.addColorStop(0, rgb(pal.orb, 0.24));
+                halo.addColorStop(1, rgb(pal.orb, 0));
+                ctx.fillStyle = halo;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, r * 2.3, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+            ctx.fillStyle = n.lit ? rgb(pal.orb, 0.54) : rgb(pal.orb, n.pinned ? 0.2 : 0.12);
+            ctx.fill();
+            if (n.lit) {
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, 1.9, 0, Math.PI * 2);
+                ctx.fillStyle = rgb(pal.core, 0.8);
+                ctx.fill();
+            }
+            // Inspector affordance: a hairline ring on the hovered / selected node.
+            const ring = n.id === selectedNodeId ? 0.42 : n.id === this.hoveredNodeId ? 0.2 : 0;
+            if (ring > 0) {
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, r + 6, 0, Math.PI * 2);
+                ctx.strokeStyle = rgb(pal.fg, ring);
+                ctx.lineWidth = 1;
+                ctx.stroke();
+            }
+            if (n.lit && n.model) {
+                let text = n.model;
+                if (n.stage === "design" && stage === "design") text = "3 options";
+                ctx.font = "400 13px ui-monospace, SFMono-Regular, Menlo, monospace";
+                ctx.textAlign = "center";
+                ctx.fillStyle = rgb(pal.fg, 0.78 * n.revealAlpha);
+                ctx.fillText(text, p.x, p.y + r + 20);
+            }
+        });
+
+        this.raf = requestAnimationFrame(this.animationLoop);
+    };
+
+    // Canvas Stage Header Click -> Pin or Edit Stage Models
+    private readonly onMouseMove = (e: MouseEvent) => {
+        const rect = this.canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        let hit: string | null = null;
+        if (my <= 38) {
+            for (const st of STAGES) {
+                if (st.configurable && Math.abs(mx - st.x * this.cw) < 44) {
+                    hit = st.key;
+                    break;
+                }
+            }
+        }
+        // Lit model nodes (not Idea / Review) open the run inspector.
+        let node: string | null = null;
+        if (!hit) {
+            let best = 18 * 18;
+            for (const n of this.nodes) {
+                if (!n.lit || !n.model || n.stage === "idea" || n.stage === "review") continue;
+                const p = this.ptOf(n);
+                const d = (p.x - mx) ** 2 + (p.y - my) ** 2;
+                if (d < best) {
+                    best = d;
+                    node = n.id;
+                }
+            }
+        }
+        if (hit !== this.hoveredStageKey || node !== this.hoveredNodeId) {
+            this.hoveredStageKey = hit;
+            this.hoveredNodeId = node;
+            this.canvas.style.cursor = hit || node ? "pointer" : "default";
+        }
+    };
+
+    private readonly onClick = () => {
+        if (this.hoveredStageKey) this.onStageClick(this.hoveredStageKey);
+        else if (this.hoveredNodeId) this.onNodeClick(this.hoveredNodeId);
+    };
+}

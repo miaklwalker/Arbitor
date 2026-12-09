@@ -1,0 +1,148 @@
+import type { StageConfigs } from "./models.ts";
+
+/** v16's six visible stages. */
+export type StageKey = "idea" | "design" | "spec" | "parallel" | "verify" | "review";
+
+/** One Design Arena option: a real, rendered HTML mockup from one model. */
+export interface Prototype {
+    id: string;
+    tag: string;
+    name: string;
+    pitch: string;
+    /** A self-contained HTML document, shown in a sandboxed iframe. */
+    html: string;
+    modelKey: string;
+}
+
+/** One interaction rule the Behavior stage asks you to pick, like v16's Escape rule. */
+export interface BehaviorDecision {
+    id: string;
+    question: string;
+    options: Array<{ id: string; label: string; summary: string; html: string }>;
+}
+
+/** A node in the Build & Test column: one track of one task. */
+export interface TrackNode {
+    id: string;
+    label: string;
+}
+
+export interface PermissionPrompt {
+    id: string;
+    agent: string;
+    title: string;
+    detail?: string;
+}
+
+export interface SpecGapPrompt {
+    id: string;
+    question: string;
+}
+
+/** What the centered v16 modal is showing. `null` hides it (work is in flight). */
+export type ModalView =
+    | { kind: "idea"; prompt: string; project: string | null }
+    | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string }
+    | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
+    | {
+          kind: "review";
+          protoName: string;
+          protoHtml: string;
+          designer: string;
+          verifier: string;
+          iteration: number;
+          summary: string;
+          branch: string;
+          suggestions: string[];
+          chips: string[];
+          /** Pass merged the branch; the reflection panel shows next (v16). */
+          passed: boolean;
+          merged: string;
+          reflection: "saved" | "none" | null;
+      }
+    | { kind: "error"; message: string; canRetry: boolean };
+
+export interface ViewState {
+    featureId: string | null;
+    stage: StageKey;
+    status: string;
+    iteration: number;
+    moving: boolean;
+    modal: ModalView | null;
+    stageConfigs: StageConfigs;
+    modelKeys: string[];
+    /** Design nodes taking part in this run (v16 `state.designModels`). */
+    designModels: string[];
+    parallelNodes: TrackNode[];
+    /** Node ids lit so far, so a reload repaints the canvas. */
+    lit: string[];
+    /** Permission and spec-gap prompts sit on top of whatever the stage shows. */
+    permission: PermissionPrompt | null;
+    specGap: SpecGapPrompt | null;
+    /** Agent runs whose streams the renderer joins through useChat. */
+    agentRuns: AgentRunRef[];
+}
+
+export interface AgentRunRef {
+    runId: string;
+    threadId: string;
+    label: string;
+    active: boolean;
+}
+
+/** Ask the canvas to send wisps along edges (v16 `sendLight`), or loop back (return arc). */
+export type FlowEvent =
+    | { kind: "light"; pairs: Array<{ from: string; to: string }>; duration?: number }
+    | { kind: "return" }
+    | { kind: "reset" };
+
+/** Everything the renderer can ask the orchestrator to do. */
+export type Action =
+    | { type: "start"; prompt: string }
+    | { type: "chooseProject" }
+    | { type: "pickPrototype"; id: string }
+    | { type: "lockBehavior"; optionId: string }
+    | { type: "pass" }
+    | { type: "reflect"; choice: number | null }
+    | { type: "sendBack"; chips: string[]; text: string }
+    | { type: "reset" }
+    | { type: "retry" }
+    | { type: "setStageModels"; stage: keyof StageConfigs; models: string[] }
+    | { type: "permission"; id: string; allow: boolean }
+    | { type: "specGap"; id: string; answer: string };
+
+/** The bridge the preload script exposes as `window.arbiter`. */
+export interface ArbiterBridge {
+    getState(): Promise<ViewState>;
+    act(action: Action): Promise<void>;
+    onState(listener: (state: ViewState) => void): () => void;
+    onFlow(listener: (event: FlowEvent) => void): () => void;
+    /** Replay then tail one agent run's TanStack AI stream chunks. */
+    joinRun(runId: string, onChunk: (chunk: unknown) => void, onEnd: () => void): () => void;
+    hydrateThread(threadId: string): Promise<{ messages: unknown[]; activeRunId: string | null }>;
+    /** Every run (live or past) behind a canvas node of the current feature, oldest first. */
+    listRuns(nodeId: string): Promise<RunSummary[]>;
+}
+
+export interface RunSummary {
+    runId: string;
+    threadId: string;
+    nodeId: string;
+    label: string;
+    active: boolean;
+    startedAt: number;
+    endedAt: number | null;
+}
+
+export const IPC = {
+    getState: "arbiter:get-state",
+    act: "arbiter:act",
+    state: "arbiter:state",
+    flow: "arbiter:flow",
+    join: "arbiter:join",
+    leave: "arbiter:leave",
+    chunk: "arbiter:chunk",
+    end: "arbiter:end",
+    hydrate: "arbiter:hydrate",
+    listRuns: "arbiter:list-runs",
+} as const;

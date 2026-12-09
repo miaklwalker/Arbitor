@@ -1,0 +1,35 @@
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { addWorktree, commitAll, git } from "./git.ts";
+
+async function repo(): Promise<string> {
+    const dir = await realpath(await mkdtemp(path.join(tmpdir(), "arbiter-git-")));
+    await git(dir, ["init", "-q", "-b", "main"]);
+    await writeFile(path.join(dir, "a.txt"), "a\n");
+    await writeFile(path.join(dir, ".gitignore"), "node_modules/\n");
+    await git(dir, ["add", "-A"]);
+    await git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    return dir;
+}
+
+describe("addWorktree dependency sharing", () => {
+    it("links node_modules into the worktree and never commits the link", async () => {
+        const dir = await repo();
+        await mkdir(path.join(dir, "node_modules", "pkg"), { recursive: true });
+        const wt = await addWorktree(dir, "t1", "arbiter/x/t1", "main");
+        expect(await realpath(path.join(wt, "node_modules"))).toBe(path.join(dir, "node_modules"));
+        await writeFile(path.join(wt, "b.txt"), "b\n");
+        await commitAll(wt, "change");
+        const files = await git(wt, ["show", "--name-only", "--format=", "HEAD"]);
+        expect(files.split("\n")).toEqual(["b.txt"]);
+        expect(await readFile(path.join(dir, ".git", "info", "exclude"), "utf8")).toContain("/node_modules\n");
+    });
+
+    it("does nothing when the project has no node_modules", async () => {
+        const dir = await repo();
+        const wt = await addWorktree(dir, "t1", "arbiter/x/t1", "main");
+        await expect(realpath(path.join(wt, "node_modules"))).rejects.toThrow();
+    });
+});

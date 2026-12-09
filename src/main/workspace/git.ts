@@ -1,0 +1,114 @@
+import { execFile } from "node:child_process";
+import { appendFile, lstat, mkdir, readFile, rm, symlink } from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+
+const run = promisify(execFile);
+
+export async function git(cwd: string, args: string[]): Promise<string> {
+    const { stdout } = await run("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 });
+    return stdout.trim();
+}
+
+export async function isRepo(dir: string): Promise<boolean> {
+    try {
+        return (await git(dir, ["rev-parse", "--is-inside-work-tree"])) === "true";
+    } catch {
+        return false;
+    }
+}
+
+export async function currentBranch(repo: string): Promise<string> {
+    return git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
+}
+
+export async function isClean(dir: string): Promise<boolean> {
+    return (await git(dir, ["status", "--porcelain"])) === "";
+}
+
+/** Where Arbiter keeps a project's worktrees: beside the repo's .git, never inside the working tree. */
+export function worktreeRoot(repo: string): string {
+    return path.join(repo, ".git", "arbiter-worktrees");
+}
+
+/**
+ * Creates `branch` from `base` in its own worktree. If the branch already exists
+ * (a resumed run), the worktree is re-attached to it instead.
+ */
+export async function addWorktree(repo: string, name: string, branch: string, base: string): Promise<string> {
+    const dir = path.join(worktreeRoot(repo), name);
+    await mkdir(worktreeRoot(repo), { recursive: true });
+    const existing = await listWorktrees(repo);
+    if (existing.includes(dir)) return dir;
+    const branchExists = await git(repo, ["branch", "--list", branch]);
+    await git(repo, branchExists ? ["worktree", "add", dir, branch] : ["worktree", "add", "-b", branch, dir, base]);
+    await shareDependencies(repo, dir);
+    return dir;
+}
+
+/**
+ * A fresh worktree has no installed dependencies, so agents couldn't run the
+ * project's tests or typecheck. Link the main checkout's node_modules in, and
+ * exclude the link (in .git/info/exclude, shared by every worktree) so it is
+ * never committed even where .gitignore only ignores the directory form.
+ */
+export async function shareDependencies(repo: string, dir: string): Promise<void> {
+    const source = path.join(repo, "node_modules");
+    const target = path.join(dir, "node_modules");
+    if (!(await exists(source)) || (await exists(target))) return;
+    await symlink(source, target, "dir");
+    const exclude = path.join(repo, ".git", "info", "exclude");
+    const current = await readFile(exclude, "utf8").catch(() => "");
+    if (!current.split("\n").includes("/node_modules")) {
+        await mkdir(path.dirname(exclude), { recursive: true });
+        await appendFile(exclude, `${current && !current.endsWith("\n") ? "\n" : ""}/node_modules\n`);
+    }
+}
+
+async function exists(p: string): Promise<boolean> {
+    try {
+        await lstat(p);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export async function removeWorktree(repo: string, dir: string): Promise<void> {
+    try {
+        await git(repo, ["worktree", "remove", "--force", dir]);
+    } catch {
+        await rm(dir, { recursive: true, force: true });
+        await git(repo, ["worktree", "prune"]);
+    }
+}
+
+export async function listWorktrees(repo: string): Promise<string[]> {
+    const out = await git(repo, ["worktree", "list", "--porcelain"]);
+    return out
+        .split("\n")
+        .filter((line) => line.startsWith("worktree "))
+        .map((line) => line.slice("worktree ".length));
+}
+
+/** Commits everything in a worktree. Returns false when there was nothing to commit. */
+export async function commitAll(dir: string, message: string): Promise<boolean> {
+    await git(dir, ["add", "-A"]);
+    if (await isClean(dir)) return false;
+    await git(dir, ["-c", "user.name=Arbiter", "-c", "user.email=arbiter@localhost", "commit", "-q", "-m", message]);
+    return true;
+}
+
+/** Merges `branch` into whatever `dir` has checked out. Throws (and aborts) on conflict. */
+export async function mergeInto(dir: string, branch: string, message: string): Promise<void> {
+    try {
+        await git(dir, ["-c", "user.name=Arbiter", "-c", "user.email=arbiter@localhost", "merge", "--no-ff", "-q", "-m", message, branch]);
+    } catch (err) {
+        await git(dir, ["merge", "--abort"]).catch(() => undefined);
+        throw err;
+    }
+}
+
+export async function diffStat(dir: string, base: string): Promise<string> {
+    return git(dir, ["diff", "--stat", `${base}...HEAD`]);
+}

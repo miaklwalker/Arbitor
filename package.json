@@ -1,0 +1,58 @@
+{
+  "name": "arbiter",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Personal orchestrator for coding agents across Claude Code and Antigravity.",
+  "type": "module",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "db:generate": "drizzle-kit generate",
+    "postinstall": "electron-rebuild -f -w better-sqlite3"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "1.8.0",
+    "@tanstack/ai": "1.12.0",
+    "@tanstack/ai-acp": "1.2.1",
+    "@tanstack/ai-claude-code": "1.2.0",
+    "@tanstack/ai-client": "1.5.0",
+    "@tanstack/ai-react": "1.4.0",
+    "@tanstack/ai-sandbox": "1.7.2",
+    "@tanstack/ai-sandbox-local-process": "1.0.1",
+    "better-sqlite3": "13.2.0",
+    "drizzle-orm": "0.45.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@electron/rebuild": "4.2.1",
+    "@tailwindcss/vite": "4.3.5",
+    "@tanstack/devtools-event-bus": "0.4.3",
+    "@tanstack/react-ai-devtools": "1.0.1",
+    "@tanstack/react-devtools": "0.10.15",
+    "@types/better-sqlite3": "9.6.0",
+    "@types/node": "24.19.4",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "drizzle-kit": "0.31.11",
+    "electron": "45.6.2",
+    "electron-vite": "6.0.0",
+    "tailwindcss": "4.3.5",
+    "typescript": "6.0.3",
+    "vite": "8.4.2",
+    "vitest": "4.1.12"
+  },
+  "allowScripts": {
+    "esbuild@0.18.20": true,
+    "esbuild@0.25.12": true,
+    "esbuild@0.28.2": true,
+    "better-sqlite3@13.2.0": true,
+    "electron@45.6.2": true
+  }
+}
