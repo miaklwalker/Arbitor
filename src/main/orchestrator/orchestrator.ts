@@ -238,6 +238,11 @@ export class Orchestrator {
                 if (dir && this.onboarding?.step === "scan") this.startScan(dir);
                 return;
             }
+            case "onboarding.scan": {
+                const { scan, step } = this.onboarding;
+                if (step === "scan" && (scan.kind === "done" || scan.kind === "error")) this.startScan(scan.path);
+                return;
+            }
             default:
                 return this.dispatch(action);
         }

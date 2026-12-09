@@ -13,19 +13,71 @@ export interface ProbeResult {
 }
 export type Probe = (provider: Provider, signal: AbortSignal) => Promise<ProbeResult>;
 
-const LAUNCH: Record<Provider, { command: string; args: string[]; missing: string }> = {
-    "claude-code": { command: "claude", args: ["--version"], missing: "claude not found" },
-    antigravity: { command: "agy", args: ["--version"], missing: "agy not found" },
-};
+const MISSING = { "claude-code": "claude not found", antigravity: "agy not found" } as const;
 
-/** Default probe: the provider's CLI (which hosts its ACP agent) must launch and exit cleanly. */
-export const cliProbe: Probe = (provider, signal) =>
-    new Promise((resolve) => {
-        const { command, args, missing } = LAUNCH[provider];
-        const child = spawn(command, args, { stdio: "ignore", signal });
-        child.once("error", () => resolve({ connected: false, reason: missing }));
-        child.once("exit", (code) => resolve(code === 0 ? { connected: true } : { connected: false, reason: `${command} exited with ${code}` }));
+/** Claude Code: `claude auth status` must report a signed-in account. */
+function probeClaude(signal: AbortSignal): Promise<ProbeResult> {
+    return new Promise((resolve) => {
+        const child = spawn("claude", ["auth", "status"], { stdio: ["ignore", "pipe", "ignore"], signal });
+        let out = "";
+        child.stdout?.on("data", (d: Buffer) => {
+            out += d.toString();
+        });
+        child.once("error", () => resolve({ connected: false, reason: MISSING["claude-code"] }));
+        child.once("close", (code) => {
+            try {
+                const status = JSON.parse(out) as { loggedIn?: boolean };
+                if (status.loggedIn === false) return resolve({ connected: false, reason: "not signed in" });
+                if (status.loggedIn === true) return resolve({ connected: true });
+            } catch {
+                // not JSON: fall back to the exit code
+            }
+            resolve(code === 0 ? { connected: true } : { connected: false, reason: "not signed in" });
+        });
     });
+}
+
+/** Antigravity: `agy acp` must answer ACP `initialize` and open a session (which fails when signed out). */
+function probeAgy(signal: AbortSignal): Promise<ProbeResult> {
+    return new Promise((resolve) => {
+        const child = spawn("agy", ["acp"], { stdio: ["pipe", "pipe", "ignore"], signal });
+        let buffer = "";
+        let done = false;
+        const finish = (result: ProbeResult) => {
+            if (done) return;
+            done = true;
+            child.kill();
+            resolve(result);
+        };
+        const send = (msg: unknown) => child.stdin?.write(`${JSON.stringify(msg)}\n`);
+        child.stdin?.on("error", () => {});
+        child.once("error", () => finish({ connected: false, reason: MISSING.antigravity }));
+        child.once("close", () => finish({ connected: false, reason: "agy exited before answering" }));
+        child.stdout?.on("data", (d: Buffer) => {
+            buffer += d.toString();
+            for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+                const line = buffer.slice(0, nl).trim();
+                buffer = buffer.slice(nl + 1);
+                let msg: { id?: number; result?: { sessionId?: string }; error?: { message?: string } };
+                try {
+                    msg = JSON.parse(line);
+                } catch {
+                    continue;
+                }
+                if (msg.id === 1) {
+                    if (msg.error) return finish({ connected: false, reason: msg.error.message ?? "ACP initialize failed" });
+                    send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: process.cwd(), mcpServers: [] } });
+                } else if (msg.id === 2) {
+                    finish(msg.error || !msg.result?.sessionId ? { connected: false, reason: msg.error?.message ?? "not signed in" } : { connected: true });
+                }
+            }
+        });
+        send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
+    });
+}
+
+/** Default probe: asks each provider itself, so an installed but signed-out CLI is `missing`. */
+export const cliProbe: Probe = (provider, signal) => (provider === "claude-code" ? probeClaude(signal) : probeAgy(signal));
 
 function account(provider: Provider, result: ProbeResult): AccountStatus {
     const base = detectingAccounts().find((a) => a.provider === provider) as AccountStatus;
