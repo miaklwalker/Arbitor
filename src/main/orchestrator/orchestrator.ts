@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { desc, eq, inArray } from "drizzle-orm";
-import type { Action, FlowEvent, ModalView, Prototype, StageKey, TrackNode, ViewState } from "#shared/contract.ts";
+import type { AccountStatus, Action, FlowEvent, ModalView, Prototype, ScanState, StageKey, TrackNode, ViewState } from "#shared/contract.ts";
 import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, MODELS, modelByKey, type StageConfigs } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
 import type { RunHub } from "../agents/run-hub.ts";
@@ -11,6 +11,8 @@ import type { Db } from "../db/client.ts";
 import * as t from "../db/schema.ts";
 import * as gitOps from "../workspace/git.ts";
 import { matches, schedulable } from "../workspace/reservations.ts";
+import { detectAccounts as defaultDetect, scanRepo as defaultScan } from "../onboarding/index.ts";
+import { CALIBRATION_QUESTIONS, initialOnboarding, type OnboardingEvent, type OnboardingState, reduceOnboarding, restoreOnboarding, serializeDraft } from "../onboarding/onboarding.ts";
 import * as P from "./prompts.ts";
 
 const V16_CHIPS = ["Lighter spacing", "Simpler layout", "Show status badges", "More keyboard-driven"];
@@ -70,6 +72,11 @@ export interface OrchestratorDeps {
     emitState: (state: ViewState) => void;
     emitFlow: (event: FlowEvent) => void;
     pickProject: () => Promise<string | null>;
+    /** Folder dialog for onboarding's scan step; falls back to `pickProject`. */
+    pickRepo?: () => Promise<string | null>;
+    /** ACP account detection; `onUpdate` reports each provider as it settles. */
+    detectAccounts?: (onUpdate: (accounts: AccountStatus[]) => void) => Promise<AccountStatus[]>;
+    scanRepo?: (path: string) => Promise<Extract<ScanState, { kind: "done" | "error" }>>;
     scratchRoot: string;
     log: (msg: string) => void;
 }
@@ -91,6 +98,12 @@ export class Orchestrator {
     private specGap: { id: string; question: string; resolve: (answer: string) => void } | null = null;
     private abort = new AbortController();
     private lastPrompt = "";
+    private onboarding: OnboardingState | null = null;
+    private onboardingError: string | undefined;
+    private detectGen = 0;
+    private scanGen = 0;
+    /** The last draft JSON written, so unchanged slices aren't rewritten. */
+    private lastDraft: string | null = null;
 
     constructor(private readonly d: OrchestratorDeps) {}
 
@@ -102,6 +115,7 @@ export class Orchestrator {
     async init(): Promise<void> {
         const saved = this.d.db.select().from(t.settings).where(eq(t.settings.key, "stageConfigs")).get();
         if (saved) this.stageConfigs = saved.value as StageConfigs;
+        const completed = this.getSetting("onboarding.completedAt");
         const open = this.d.db
             .select()
             .from(t.features)
@@ -117,6 +131,12 @@ export class Orchestrator {
             }
             this.d.log(`Resuming feature ${open.id} at ${this.feature.stage}/${this.feature.step}`);
             void this.resume();
+        } else if (completed === undefined) {
+            const draft = this.getSetting("onboarding.draft");
+            this.lastDraft = draft === undefined ? null : JSON.stringify(draft);
+            this.onboarding = draft === undefined ? initialOnboarding() : restoreOnboarding(draft);
+            this.showOnboarding();
+            this.startDetection();
         } else {
             this.showIdea();
         }
@@ -147,6 +167,9 @@ export class Orchestrator {
     }
 
     async act(action: Action): Promise<void> {
+        if (action.type.startsWith("onboarding.")) return this.onboardingAct(action as Extract<Action, { type: `onboarding.${string}` }>);
+        // The card's own buttons are the only way out of onboarding.
+        if (this.onboarding && !["permission", "specGap"].includes(action.type)) return;
         switch (action.type) {
             case "start":
                 return this.start(action.prompt);
@@ -181,6 +204,170 @@ export class Orchestrator {
                     this.push();
                 }
                 return;
+        }
+    }
+
+    // ── onboarding (PLAN §9) ─────────────────────────────────────────────────
+
+    /** The menu item is disabled while a feature is running or waiting. */
+    canRestartOnboarding(): boolean {
+        const f = this.feature;
+        return !f || Boolean(f.passed) || this.modal?.kind === "error";
+    }
+
+    private showOnboarding(): void {
+        const s = this.onboarding;
+        if (!s) return;
+        this.status = "onboarding";
+        this.moving = false;
+        this.modal = this.onboardingError ? { ...s, error: this.onboardingError } : s;
+        this.push();
+    }
+
+    private async onboardingAct(action: Extract<Action, { type: `onboarding.${string}` }>): Promise<void> {
+        if (!this.onboarding) {
+            if (action.type !== "onboarding.restart" || !this.canRestartOnboarding()) return;
+            this.onboarding = initialOnboarding();
+        }
+        switch (action.type) {
+            case "onboarding.finish":
+                return this.finishOnboarding();
+            case "onboarding.chooseRepo": {
+                if (this.onboarding.step !== "scan") return;
+                const dir = await (this.d.pickRepo ?? this.d.pickProject)();
+                if (dir && this.onboarding?.step === "scan") this.startScan(dir);
+                return;
+            }
+            default:
+                return this.dispatch(action);
+        }
+    }
+
+    private dispatch(event: OnboardingEvent): void {
+        const prev = this.onboarding;
+        if (!prev) return;
+        const next = reduceOnboarding(prev, event);
+        if (next === prev && event.type !== "onboarding.restart") return;
+        this.onboarding = next;
+        this.onboardingError = undefined;
+        if (event.type === "onboarding.skipScan") this.scanGen++;
+        if (event.type === "onboarding.restart") {
+            this.scanGen++;
+            this.deleteSetting("onboarding.draft");
+            this.lastDraft = null;
+        }
+        this.persistDraft();
+        this.showOnboarding();
+        if (event.type === "onboarding.restart" || event.type === "onboarding.retryDetect") this.startDetection();
+        // Opening scan pre-fills the current project and scans it.
+        if (prev.step === "connect" && next.step === "scan" && next.scan.kind === "idle") {
+            const project = this.currentProject();
+            if (project) this.startScan(project.path);
+        }
+    }
+
+    /** Draft = the persisted slice; transient state (scanning, detecting) isn't in it, and connect never has one. */
+    private persistDraft(): void {
+        const s = this.onboarding;
+        if (!s || s.step === "connect") return;
+        const json = JSON.stringify(serializeDraft(s));
+        if (json === this.lastDraft) return;
+        this.lastDraft = json;
+        this.setSetting("onboarding.draft", JSON.parse(json));
+    }
+
+    private startDetection(): void {
+        const gen = ++this.detectGen;
+        const feed = (accounts: AccountStatus[]) => {
+            if (gen === this.detectGen) this.dispatch({ type: "detected", accounts });
+        };
+        const detect = this.d.detectAccounts ?? ((onUpdate) => defaultDetect({ onUpdate }));
+        detect(feed).then(feed, (err: unknown) => {
+            this.d.log(`[onboarding] detection failed: ${err instanceof Error ? err.message : String(err)}`);
+            const reason = "detection failed";
+            feed([
+                { provider: "claude-code", label: "Claude Code", state: "missing", models: [], reason },
+                { provider: "antigravity", label: "Antigravity", state: "missing", models: [], reason },
+            ]);
+        });
+    }
+
+    private startScan(dir: string): void {
+        const gen = ++this.scanGen;
+        this.dispatch({ type: "scanStarted", path: dir });
+        (this.d.scanRepo ?? defaultScan)(dir).then(
+            (result) => {
+                if (gen !== this.scanGen) return;
+                this.dispatch(result.kind === "done" ? { type: "scanned", path: dir, name: result.name, chips: result.chips } : { type: "scanFailed", path: dir, message: result.message });
+            },
+            () => gen === this.scanGen && this.dispatch({ type: "scanFailed", path: dir, message: "Couldn't read that folder." }),
+        );
+    }
+
+    /** Commits everything in one transaction; live stageConfigs change only after it succeeds. */
+    private async finishOnboarding(): Promise<void> {
+        const s = this.onboarding;
+        if (!s || s.step !== "ready") return;
+        try {
+            let repo: { path: string; name: string; baseBranch: string } | null = null;
+            if (s.scan.kind === "done") {
+                // Same registration as chooseProject: resolve the repo root and base branch first.
+                const toplevel = await gitOps.git(s.scan.path, ["rev-parse", "--show-toplevel"]).catch(() => s.scan.kind === "done" ? s.scan.path : "");
+                const baseBranch = await gitOps.currentBranch(toplevel).catch(() => "main");
+                repo = { path: toplevel, name: path.basename(toplevel), baseBranch };
+            }
+            const configs = structuredClone(s.stageConfigs);
+            const now = Date.now();
+            const project = this.d.db.transaction((tx) => {
+                const put = (key: string, value: unknown) => tx.insert(t.settings).values({ key, value, updatedAt: now }).onConflictDoUpdate({ target: t.settings.key, set: { value, updatedAt: now } }).run();
+                let registered: typeof t.projects.$inferSelect | undefined;
+                if (repo) {
+                    registered = tx.select().from(t.projects).where(eq(t.projects.path, repo.path)).get();
+                    if (!registered) {
+                        registered = { id: randomUUID(), path: repo.path, name: repo.name, baseBranch: repo.baseBranch, overrides: null, createdAt: new Date() };
+                        tx.insert(t.projects).values(registered).run();
+                    }
+                    put("currentProject", registered.id);
+                }
+                tx.insert(t.workflowVersions)
+                    .values({
+                        id: randomUUID(),
+                        parentId: null,
+                        createdBy: "onboarding",
+                        graph: {
+                            stages: ["idea", "design", "spec", "parallel", "verify", "review"],
+                            stageConfigs: configs,
+                            tracks: DEFAULT_TRACKS,
+                            locked: ["parallel", "verify"],
+                            stack: s.scan.kind === "done" ? s.scan.chips : [],
+                        },
+                    })
+                    .run();
+                for (const q of CALIBRATION_QUESTIONS) {
+                    const choice = s.calibration.picks[q.id];
+                    if (!choice) continue;
+                    tx.insert(t.decisions).values({ id: randomUUID(), featureId: null, stage: "onboarding", kind: "calibration", data: { questionId: q.id, choice, label: choice === "a" ? q.a : q.b } }).run();
+                }
+                put("onboarding.completedAt", now);
+                tx.delete(t.settings).where(eq(t.settings.key, "onboarding.draft")).run();
+                return registered;
+            });
+            this.stageConfigs = configs;
+            this.setSetting("stageConfigs", configs);
+            this.onboarding = null;
+            this.onboardingError = undefined;
+            this.lastDraft = null;
+            this.detectGen++;
+            this.scanGen++;
+            this.lastPrompt = "";
+            this.feature = null;
+            this.status = "awaiting intent";
+            this.modal = { kind: "idea", prompt: "", project: project?.name ?? this.currentProject()?.name ?? null };
+            this.push();
+        } catch (err) {
+            this.d.log(`[onboarding] finish failed: ${err instanceof Error ? err.message : String(err)}`);
+            this.onboardingError = "Couldn't save. Try again.";
+            this.showOnboarding();
         }
     }
 
@@ -779,7 +966,16 @@ export class Orchestrator {
     }
 
     private setSetting(key: string, value: unknown): void {
-        this.d.db.insert(t.settings).values({ key, value }).onConflictDoUpdate({ target: t.settings.key, set: { value } }).run();
+        const updatedAt = Date.now();
+        this.d.db.insert(t.settings).values({ key, value, updatedAt }).onConflictDoUpdate({ target: t.settings.key, set: { value, updatedAt } }).run();
+    }
+
+    private getSetting(key: string): unknown {
+        return this.d.db.select().from(t.settings).where(eq(t.settings.key, key)).get()?.value;
+    }
+
+    private deleteSetting(key: string): void {
+        this.d.db.delete(t.settings).where(eq(t.settings.key, key)).run();
     }
 
     private reserve(f: Checkpoint, task: TaskState): void {
