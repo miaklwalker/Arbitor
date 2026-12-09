@@ -14,8 +14,37 @@ import { OnboardingCard } from "./onboarding.tsx";
 type Act = (action: Action) => void;
 
 /** A model's HTML mockup, isolated: scripts run, but it can't reach Arbiter. */
-function Mockup({ html, className }: { html: string; className: string }) {
-    return <iframe title="prototype" sandbox="allow-scripts" srcDoc={html} className={`${className} block w-full border-0 rounded-md bg-transparent`} />;
+function Mockup({ html, className, title = "Prototype" }: { html: string; className: string; title?: string }) {
+    const [open, setOpen] = useState(false);
+    const dialog = useRef<HTMLDialogElement>(null);
+    const expand = useRef<HTMLButtonElement>(null);
+    useEffect(() => {
+        if (open) dialog.current?.showModal();
+    }, [open]);
+    const close = () => {
+        dialog.current?.close();
+        setOpen(false);
+        expand.current?.focus();
+    };
+    const frame = "block w-full border-0 rounded-md bg-transparent";
+    return (
+        <div className="space-y-2">
+            <button ref={expand} type="button" onClick={() => setOpen(true)} className="rounded-full quiet-box px-3 py-1 text-xs font-mono">
+                Expand preview<span className="sr-only"> · {title}</span>
+            </button>
+            <iframe title={title} sandbox="allow-scripts" srcDoc={html} className={`${className} ${frame}`} />
+            {open && (
+                <dialog ref={dialog} aria-label={`${title} expanded preview`} onCancel={(event) => { event.preventDefault(); close(); }}
+                    className="modal-card m-auto max-h-[94dvh] w-[min(94vw,88rem)] max-w-none rounded-2xl p-4 text-[var(--foreground)] backdrop:bg-black/55">
+                    <div className="mb-3 flex items-center justify-between gap-3">
+                        <h3 className="font-medium">{title}</h3>
+                        <button type="button" onClick={close} className="rounded-full quiet-box px-3 py-1 text-xs font-mono">Close preview</button>
+                    </div>
+                    <iframe title={`${title} large preview`} sandbox="allow-scripts" srcDoc={html} className={`h-[min(78dvh,60rem)] ${frame}`} />
+                </dialog>
+            )}
+        </div>
+    );
 }
 
 export function ModalBody(props: {
@@ -55,13 +84,14 @@ export function ModalBody(props: {
 }
 
 export function isWide(modal: ModalView | null, interrupt: boolean): boolean {
-    return !interrupt && (modal?.kind === "design" || modal?.kind === "savedIdeas");
+    return !interrupt && (modal?.kind === "design" || modal?.kind === "spec" || modal?.kind === "review" || modal?.kind === "savedIdeas");
 }
 
 // ── 01 · INTENT ──────────────────────────────────────────────────────────────
 
 function IdeaCard({ modal, act }: { modal: Extract<ModalView, { kind: "idea" }>; act: Act }) {
     const [prompt, setPrompt] = useState(modal.prompt);
+    const [dismissedFollowUp, setDismissedFollowUp] = useState(false);
     const input = useRef<HTMLInputElement>(null);
     useEffect(() => input.current?.focus(), []);
     useEffect(() => {
@@ -87,6 +117,25 @@ function IdeaCard({ modal, act }: { modal: Extract<ModalView, { kind: "idea" }>;
                 placeholder="Describe what you want crafted..."
                 className="w-full bg-transparent text-base sm:text-lg font-normal pb-3 hairline-b focus:outline-none placeholder:text-[var(--muted-foreground)]"
             />
+            {(prompt || modal.completedReview) && (
+                <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+                    {prompt && <button type="button" onClick={() => { setPrompt(""); input.current?.focus(); }} className="underline">Clear idea</button>}
+                    {modal.completedReview && <span className="flex items-center gap-2">
+                        <span className="text-[var(--muted-foreground)]">Last run merged.</span>
+                        <button type="button" onClick={() => act({ type: "openCompletedReview" })} className="underline">{modal.reviewHasProposal ? "Previous review · suggestion available" : "Previous review"}</button>
+                    </span>}
+                </div>
+            )}
+            {modal.followUpIdea && !dismissedFollowUp && !prompt && (
+                <div className="space-y-2 rounded-xl quiet-box p-3 text-xs">
+                    <p className="font-medium">Suggested follow-up</p>
+                    <p>{modal.followUpIdea}</p>
+                    <div className="flex gap-3 font-mono">
+                        <button type="button" className="underline" onClick={() => { setPrompt(modal.followUpIdea ?? ""); setDismissedFollowUp(true); input.current?.focus(); }}>Use idea</button>
+                        <button type="button" className="text-[var(--muted-foreground)]" onClick={() => setDismissedFollowUp(true)}>Dismiss</button>
+                    </div>
+                </div>
+            )}
             <div className="flex items-center justify-between">
                 <button
                     type="button"
@@ -134,7 +183,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                             </div>
                             <p className="text-xs text-[var(--muted-foreground)]">{p.pitch}</p>
                             <div className="rounded-lg subtle-fill p-3 min-h-[116px] flex flex-col justify-center">
-                                <Mockup html={p.html} className="h-[140px]" />
+                                <Mockup html={p.html} title={p.name} className="h-[clamp(12rem,28vh,18rem)]" />
                             </div>
                         </div>
                         <button
@@ -176,7 +225,7 @@ function SpecCard({ modal, act }: { modal: Extract<ModalView, { kind: "spec" }>;
                         </div>
                         {/* biome-ignore lint/a11y/useKeyWithClickEvents: keeps clicks inside the preview from selecting the card */}
                         <div onClick={(e) => e.stopPropagation()} className="rounded-lg subtle-fill p-2.5 space-y-2 font-mono">
-                            <Mockup html={o.html} className="h-[120px]" />
+                            <Mockup html={o.html} title={o.label} className="h-[clamp(11rem,25vh,16rem)]" />
                             <div className="text-[var(--muted-foreground)]">{o.summary}</div>
                         </div>
                     </div>
@@ -242,11 +291,11 @@ function ReviewBody({ modal }: { modal: Extract<ModalView, { kind: "review" }> }
                 </span>
             </div>
             {view === "concept" ? (
-                <Mockup html={modal.protoHtml} className="h-[300px]" />
+                <Mockup html={modal.protoHtml} title={modal.protoName} className="h-[clamp(18rem,42vh,32rem)] group-data-[expanded=true]:h-[62dvh]" />
             ) : files.length === 0 ? (
                 <p className="text-xs font-mono text-[var(--muted-foreground)]">No recorded changes. Check branch {modal.branch} before passing.</p>
             ) : (
-                <div className="max-h-[300px] overflow-y-auto space-y-1 font-mono text-[11px]">
+                <div className="max-h-[42dvh] group-data-[expanded=true]:max-h-[65dvh] overflow-y-auto space-y-1 font-mono text-[11px]">
                     {files.map((f) => (
                         <div key={f.path}>
                             <button type="button" onClick={() => setOpenFile((o) => (o === f.path ? null : f.path))} className="w-full flex items-baseline justify-between gap-2 text-left px-2 py-1 rounded-md hover:bg-[var(--border)]/40">
@@ -329,8 +378,8 @@ function ReviewControls({ modal, act }: { modal: Extract<ModalView, { kind: "rev
             <div className="space-y-3 pt-3 hairline-t text-xs">
                 <div className="flex items-center justify-between font-mono">
                     <span>Passed ✓ — optional reflection?</span>
-                    <button type="button" onClick={() => act({ type: "reflect", choice: null })} className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
-                        Skip
+                    <button type="button" onClick={() => act({ type: "reset" })} className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                        Back to intent
                     </button>
                 </div>
                 <div className="space-y-2">
@@ -464,7 +513,7 @@ function SpecGapCard({ prompt, act }: { prompt: SpecGapPrompt; act: Act }) {
     return (
         <div className="space-y-5">
             <div className="flex items-center justify-between text-xs font-mono text-[var(--muted-foreground)]">
-                <span>VERIFY · needs your call</span>
+                <span>{prompt.source ?? "Verify"} · needs your input</span>
             </div>
             <p className="text-sm whitespace-pre-line">{prompt.question}</p>
             <input

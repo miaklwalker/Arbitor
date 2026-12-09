@@ -99,6 +99,7 @@ Return {"notes": [{"scope": {"kind": "project", "projectId": "..."} | {"kind": "
 // ── Per-Result Review Chips & Reflections ────────────────────────────────────
 
 export const reviewChipsSchema = z.object({
+    followUpIdea: z.string().trim().min(1).max(500).optional().describe("One concrete optional next idea, only if this result reveals a useful follow-up."),
     chips: z
         .array(z.string().min(1))
         .describe("Short tailored feedback chips for this result (empty array when none are needed)"),
@@ -113,6 +114,8 @@ You generate tailored review UI options for one completed feature result:
 1. "chips": short, clickable feedback chips (2-5 words each, e.g. "Lighter spacing", "Simpler layout", "Tighter naming") specific to this result so the developer can request quick adjustments if something feels off.
 2. "reflections": optional candidate preference statements phrased as concise choices the developer can confirm or skip to clarify an uncertain preference exposed by this result.
 
+3. "followUpIdea": an optional, distinct next feature or small improvement grounded in this result. Omit it if there is no useful follow-up.
+
 Rules:
 - Focus ONLY on areas where developer preference is uncertain or under-specified by existing guidance. As preferences become clear, ask less and allow empty lists ({"chips": [], "reflections": []}).
 - Keep both "chips" and "reflections" concise, specific to this result, and free of internal metadata.
@@ -122,7 +125,7 @@ Rules:
         system: withTasteGuidance(baseSystem, input.notes),
         prompt: `${formatReviewData(input)}
 
-Return {"chips": [...], "reflections": [...]} (either or both arrays may be empty []).`,
+Return {"chips": [...], "reflections": [...]} with optional "followUpIdea" (either or both arrays may be empty []).`,
     };
 }
 

@@ -17,6 +17,7 @@ export function App() {
     const [editingStageKey, setEditingStageKey] = useState<StageKey | null>(null);
     const [peeking, setPeeking] = useState(false);
     const [historyOpen, setHistoryOpen] = useState(false);
+    const [expandedPanel, setExpandedPanel] = useState<string>();
     const [inspecting, setInspecting] = useState<string | null>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const hostRef = useRef<HTMLDivElement>(null);
@@ -108,6 +109,8 @@ export function App() {
     if (!view) return null;
     const hasModal = Boolean(view.modal || interrupt);
     const overlayHidden = !hasModal || peeking;
+    const canExpand = !interrupt && (view.modal?.kind === "design" || view.modal?.kind === "spec" || view.modal?.kind === "review");
+    const expanded = canExpand && expandedPanel === modalKey;
 
     // Onboarding has no canvas peek: its card is the only way through.
     const onboarding = view.modal?.kind === "onboarding" && !interrupt;
@@ -198,7 +201,12 @@ export function App() {
                     if (e.target === e.currentTarget) togglePeek();
                 }}
             >
-                <div className={`modal-card rounded-2xl w-full ${isWide(view.modal, interrupt) ? "max-w-4xl" : "max-w-xl"} p-5 sm:p-6 max-h-[84vh] overflow-y-auto`}>
+                <div data-expanded={expanded} className={`group modal-card rounded-2xl w-full ${expanded ? "max-w-none max-h-[94dvh]" : `${isWide(view.modal, interrupt) ? "max-w-5xl" : "max-w-xl"} max-h-[88dvh]`} p-5 sm:p-6 overflow-y-auto`}>
+                    {canExpand && <div className="mb-3 flex justify-end">
+                        <button type="button" aria-pressed={expanded} className="rounded-full quiet-box px-3 py-1 text-xs font-mono" onClick={() => setExpandedPanel(expanded ? undefined : modalKey)}>
+                            {expanded ? "Restore panel size" : "Expand panel"}
+                        </button>
+                    </div>}
                     <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} act={act} />
                 </div>
             </div>

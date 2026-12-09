@@ -87,6 +87,7 @@ export interface PermissionPrompt {
 }
 
 export interface SpecGapPrompt {
+    source?: string;
     id: string;
     question: string;
 }
@@ -143,7 +144,7 @@ export interface SavedIdeaView {
 /** What the centered v16 modal is showing. `null` hides it (work is in flight). */
 export type ModalView =
     | OnboardingView
-    | { kind: "idea"; prompt: string; project: string | null; savedCount?: number; saved?: boolean; saveError?: string }
+    | { kind: "idea"; prompt: string; project: string | null; followUpIdea?: string; completedReview?: boolean; reviewHasProposal?: boolean; savedCount?: number; saved?: boolean; saveError?: string }
     | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; error?: string }
     | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string }
     | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
@@ -246,6 +247,7 @@ export type Action =
     | { type: "pickPrototype"; id: string }
     | { type: "lockBehavior"; optionId: string }
     | { type: "pass" }
+    | { type: "openCompletedReview" }
     | { type: "reflect"; choice: number | null }
     | { type: "resolveEvolution"; fingerprint: string; choice: "add" | "try-once" | "decline" }
     /** `nodes`: only these nodes of the target stage re-run (e.g. one design model). */

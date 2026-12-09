@@ -1,7 +1,7 @@
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { FlowEvent } from "#shared/contract.ts";
 import { PermissionBroker } from "../agents/broker.ts";
 import { RunHub } from "../agents/run-hub.ts";
@@ -21,6 +21,7 @@ it("routes feedback across stages and runs another revision in the same feature"
     const flows: FlowEvent[] = [];
     const observations: RoutingObservation[] = [];
     let failSpec = true;
+    let askBeforeSpec = false;
     const trialPatch: WorkflowPatch = { kind: "add-step", step: {
         id: "accessibility", label: "Accessibility review", stage: "review", placement: "before",
         handler: "advisory-review", advisory: true, readOnly: true,
@@ -32,7 +33,7 @@ it("routes feedback across stages and runs another revision in the same feature"
             calls.push({ role, prompt, modelKey });
             if (role === "workflow-advisory") return { text: "The implementation is consistent." };
             if (role === "taste-review") return { data: { summary: "The names fit the codebase.", findings: [] } };
-            if (role === "review-choices") return { data: { chips: ["Tighten spacing"], reflections: ["Prefer compact interfaces"] } };
+            if (role === "review-choices") return { data: { chips: ["Tighten spacing"], reflections: ["Prefer compact interfaces"], followUpIdea: "Add keyboard navigation." } };
             if (role === "distill-taste") {
                 const evidence = db.select().from(t.decisions).all().find(({ id, kind }) => kind === "pick-prototype" && prompt.includes(id));
                 return { data: { notes: evidence ? [
@@ -50,13 +51,23 @@ it("routes feedback across stages and runs another revision in the same feature"
             if (role.startsWith("design:")) {
                 data = { prototypes: [{ name: "Compact", pitch: "Short", html: "<p>Compact</p>" }] };
             } else if (role === "behavior") {
+                if (askBeforeSpec) {
+                    return { data: prompt.includes("Use the existing shortcut")
+                        ? { spec: "Use the existing shortcut." }
+                        : { question: "Which shortcut should the feature use?" } };
+                }
                 data = { spec: "A feature spec.", decision: { question: "Choose a rule", options: [{ label: "First", summary: "First rule", html: "" }] } };
             } else if (role === "split") {
                 data = { tasks: [{ title: "Main task", description: "Build it", files: ["feature.txt"], testFiles: ["feature.test.txt"] }], testCommand: "npm test" };
             } else if (role.startsWith("build:")) {
+                if (askBeforeSpec && !prompt.includes("Keep the default styling")) {
+                    return { text: "ASK_DEVELOPER: Which styling should I use?" };
+                }
                 await writeFile(path.join(cwd, "feature.txt"), "implementation\n");
             } else if (role.startsWith("test:")) {
                 await writeFile(path.join(cwd, "feature.test.txt"), "tests\n");
+            } else if (askBeforeSpec && role.startsWith("verify:") && !prompt.includes("Check only the locked behavior")) {
+                return { data: { question: "What belongs in the verification scope?", verdict: "fail", findings: [], summary: "Awaiting a decision." } };
             } else if (failSpec) {
                 data = { verdict: "fail", findings: [{ fault: "spec", note: "Specify the empty state." }], summary: "Ambiguous spec." };
             } else {
@@ -180,6 +191,11 @@ it("routes feedback across stages and runs another revision in the same feature"
         expect(flows).toContainEqual(expect.objectContaining({ kind: "sendBack", rewindTo: "spec" }));
 
         await reopened.act({ type: "pass" });
+        expect(reopened.view()).toMatchObject({
+            stage: "idea", featureId: null,
+            modal: { kind: "idea", prompt: "", followUpIdea: "Add keyboard navigation.", completedReview: true },
+        });
+        await reopened.act({ type: "openCompletedReview" });
         const review = reopened.view().modal;
         if (review?.kind !== "review" || !review.evolution) throw new Error(JSON.stringify(review));
         expect(review.evolution.title).toBe("Review keyboard access");
@@ -187,13 +203,30 @@ it("routes feedback across stages and runs another revision in the same feature"
 
         const afterRestart = new Orchestrator(deps);
         await afterRestart.init();
+        expect(afterRestart.view().modal).toMatchObject({ kind: "idea", prompt: "", completedReview: true });
+        await afterRestart.act({ type: "openCompletedReview" });
         expect(afterRestart.view().modal).toMatchObject({ kind: "review", evolution: { fingerprint: review.evolution.fingerprint } });
         await afterRestart.act({ type: "resolveEvolution", choice: "try-once", fingerprint: review.evolution.fingerprint });
         await afterRestart.act({ type: "start", prompt: "Add a follow-up feature" });
         const design = afterRestart.view().modal;
         if (design?.kind !== "design") throw new Error(JSON.stringify(design));
-        await afterRestart.act({ type: "pickPrototype", id: design.prototypes[0]!.id });
-        await afterRestart.act({ type: "lockBehavior", optionId: "opt0" });
+        askBeforeSpec = true;
+        const followUp = afterRestart.act({ type: "pickPrototype", id: design.prototypes[0]!.id });
+        await vi.waitFor(() => expect(afterRestart.view().specGap).toMatchObject({
+            question: "Which shortcut should the feature use?", source: expect.stringContaining("behavior"),
+        }));
+        await afterRestart.act({ type: "specGap", id: afterRestart.view().specGap!.id, answer: "Use the existing shortcut" });
+        await vi.waitFor(() => expect(afterRestart.view().specGap).toMatchObject({
+            question: "Which styling should I use?", source: expect.stringContaining("code"),
+        }));
+        await afterRestart.act({ type: "specGap", id: afterRestart.view().specGap!.id, answer: "Keep the default styling" });
+        await vi.waitFor(() => expect(afterRestart.view().specGap).toMatchObject({
+            question: "What belongs in the verification scope?", source: expect.stringContaining("verify"),
+        }));
+        await afterRestart.act({ type: "specGap", id: afterRestart.view().specGap!.id, answer: "Check only the locked behavior" });
+        await followUp;
+        expect(calls.some(({ role, prompt }) => role.startsWith("test:") && prompt.includes("Keep the default styling"))).toBe(false);
+        expect(calls.some(({ role, prompt }) => role === "behavior" && prompt.includes("Use the existing shortcut"))).toBe(true);
         expect(afterRestart.view().modal).toMatchObject({
             kind: "review",
             advisories: expect.arrayContaining([{ stepId: "accessibility", title: "Accessibility review", summary: "The implementation is consistent." }]),

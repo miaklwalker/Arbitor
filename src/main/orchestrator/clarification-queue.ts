@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 export interface Clarification {
     id: string;
     question: string;
+    source?: string;
 }
 
 interface Entry extends Clarification {
@@ -22,12 +23,13 @@ export class ClarificationQueue {
     constructor(private readonly onChange: () => void = () => {}) {}
 
     /** Waits for the answer. An aborted `signal` withdraws just this question. */
-    ask(question: string, signal?: AbortSignal): Promise<string> {
+    ask(question: string, signal?: AbortSignal, source?: string): Promise<string> {
         if (signal?.aborted) return Promise.resolve("");
         return new Promise((resolve) => {
             const entry: Entry = {
                 id: randomUUID(),
                 question,
+                source,
                 resolve,
                 cleanup: () => signal?.removeEventListener("abort", onAbort),
             };
@@ -41,7 +43,7 @@ export class ClarificationQueue {
     /** The one question on screen. */
     current(): Clarification | null {
         const head = this.entries[0];
-        return head ? { id: head.id, question: head.question } : null;
+        return head ? { id: head.id, question: head.question, ...(head.source ? { source: head.source } : {}) } : null;
     }
 
     get size(): number {

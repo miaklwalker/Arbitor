@@ -115,7 +115,8 @@ interface Checkpoint {
     workflowRouting?: WorkflowRouting;
     workflowAdvisories?: AdvisoryResult[];
     tasteReview?: AdvisoryResult;
-    reviewChoices?: { chips: string[]; reflections: string[] };
+    reviewChoices?: { chips: string[]; reflections: string[]; followUpIdea?: string };
+    clarificationAnswers?: Record<string, { question: string; answer: string }[]>;
     reflection?: "saved" | "none";
     evolutionProposal?: SuggestionCandidate;
     evolutionPending?: boolean;
@@ -273,10 +274,8 @@ export class Orchestrator {
         } else if (this.d.enableEvolution && completed !== undefined) {
             const project = this.currentProject();
             const review = project ? lastPendingReview(this.d.db, project.id) as Checkpoint | undefined : undefined;
-            if (review?.passed && (review.evolutionProposal || review.evolutionPending)) {
-                this.feature = review;
-                this.status = "review · merged";
-                this.showReview();
+            if (review?.passed) {
+                this.showIdea(undefined, review);
                 if (review.evolutionPending) void this.proposeEvolution(review);
                 return;
             }
@@ -293,7 +292,7 @@ export class Orchestrator {
     }
 
     view(): ViewState {
-        const f = this.feature;
+        const f = this.feature?.passed && (this.modal?.kind === "idea" || this.modal?.kind === "savedIdeas") ? null : this.feature;
         return {
             featureId: f?.id ?? null,
             stage: f?.stage ?? "idea",
@@ -342,6 +341,12 @@ export class Orchestrator {
                 return this.lockBehavior(action.optionId);
             case "pass":
                 return this.pass();
+            case "openCompletedReview":
+                if (this.feature?.passed && this.modal?.kind === "idea") {
+                    this.status = "review · merged";
+                    this.showReview();
+                }
+                return;
             case "resolveEvolution":
                 return this.decideEvolution(action.fingerprint, action.choice);
             case "reflect":
@@ -559,13 +564,14 @@ export class Orchestrator {
 
     // ── 01 · intent ──────────────────────────────────────────────────────────
 
-    private showIdea(feedback?: { saved?: boolean; saveError?: string }): void {
-        this.feature = null;
+    private showIdea(feedback?: { saved?: boolean; saveError?: string }, completed?: Checkpoint): void {
+        this.feature = completed ?? null;
         this.moving = false;
         this.status = "awaiting intent";
         const project = this.currentProject();
         const savedCount = this.d.db.select({ total: count() }).from(t.savedIdeas).where(eq(t.savedIdeas.status, "saved")).get()?.total ?? 0;
-        this.modal = { kind: "idea", prompt: this.lastPrompt, project: project?.name ?? null, ...(savedCount ? { savedCount } : {}), ...feedback };
+        this.modal = { kind: "idea", prompt: this.lastPrompt, project: project?.name ?? null, ...(savedCount ? { savedCount } : {}),
+            ...(completed ? { completedReview: true, reviewHasProposal: Boolean(completed.evolutionProposal), followUpIdea: completed.reviewChoices?.followUpIdea } : {}), ...feedback };
         this.push();
     }
 
@@ -586,9 +592,9 @@ export class Orchestrator {
             try {
                 this.savedIdeas.create({ prompt: action.prompt, projectId: this.currentProject()?.id ?? null, flowId: "feature-ui" });
                 this.lastPrompt = "";
-                this.showIdea({ saved: true });
+                this.showIdea({ saved: true }, this.feature?.passed ? this.feature : undefined);
             } catch (error) {
-                this.showIdea({ saveError: error instanceof Error ? error.message : String(error) });
+                this.showIdea({ saveError: error instanceof Error ? error.message : String(error) }, this.feature?.passed ? this.feature : undefined);
             }
             return;
         }
@@ -601,7 +607,7 @@ export class Orchestrator {
         try {
             switch (action.type) {
                 case "savedIdeas.close":
-                    return this.showIdea();
+                    return this.showIdea(undefined, this.feature?.passed ? this.feature : undefined);
                 case "savedIdeas.edit":
                     // Both changes must succeed so a failed reassignment keeps the previous draft.
                     this.d.db.transaction(() => {
@@ -890,18 +896,22 @@ export class Orchestrator {
                     return this.requestReturn(f, `${f.specModel ?? specModel} asks for another design pass:\n${result.data.sendBack.reason}`, ["design"], { target: "design", nodes: [target.nodeId] });
                 }
             }
-            if (!result.data.spec || !result.data.decision) throw new Error("Behavior agent returned no spec or decision.");
+            if (!result.data.spec) throw new Error("Behavior agent returned no spec.");
             f.fixingNodes = undefined;
             f.spec = result.data.spec;
-            f.decision = {
+            f.decision = result.data.decision ? {
                 id: randomUUID().slice(0, 8),
                 question: result.data.decision.question,
                 options: result.data.decision.options.map((o, i) => ({ id: `opt${i}`, ...o })),
-            };
+            } : undefined;
             this.artifact(f, "behavior", { spec: f.spec, decision: f.decision });
             await this.runWorkflowAdvisories(f, "", "spec");
             if (this.abort.signal.aborted) return;
             f.stage = "spec";
+            if (!f.decision) {
+                delete f.behaviorChoice;
+                return this.runBuildAndTest();
+            }
             // A Review → Design revision carries the locked interaction rule forward.
             if (f.iteration > 1 && f.behaviorChoice) {
                 await this.lockBehavior(f.behaviorChoice, true);
@@ -1304,7 +1314,7 @@ export class Orchestrator {
         const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: `Task "${task.title}": ${task.description}`, targets, changedFiles: [...task.files, ...task.testFiles] });
         this.requireEnabled(verifier);
         this.spendVerify(f);
-        const result = await this.d.runtime.run({ featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal });
+        const result = await this.runWithClarifications(f, { featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal });
         // The verifier reports; it never changes the code it judges.
         await gitOps.git(dir, ["reset", "-q", "--hard"]);
         await gitOps.git(dir, ["clean", "-q", "-fd"]);
@@ -1385,7 +1395,7 @@ export class Orchestrator {
             const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets, ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}) });
             this.requireEnabled(verifier);
             this.spendVerify(f);
-            const result = await this.d.runtime.run({ featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
+            const result = await this.runWithClarifications(f, { featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
             await gitOps.git(dir, ["reset", "-q", "--hard"]);
             const roundNum = (f.featureRounds?.length ?? 0) + 1;
             f.featureRounds = [...(f.featureRounds ?? []), this.round("feature", "Whole feature", roundNum, result.data)];
@@ -1508,8 +1518,39 @@ export class Orchestrator {
         }
     }
 
+    private async runWithClarifications<S extends z.ZodType | undefined>(f: Checkpoint, call: AgentCall<S>) {
+        const signal = call.signal ?? this.abort.signal;
+        const history = f.clarificationAnswers ??= {};
+        const key = `${f.iteration}:${call.role}`;
+        const answers = history[key] ??= [];
+        let sessionId = call.resumeSessionId;
+        while (!signal.aborted) {
+            const shared = Object.entries(history).filter(([role]) =>
+                role === key || role === `${f.iteration}:behavior` || role === `${f.iteration}:split` ||
+                (call.role.startsWith("verify:") && role.startsWith(`${f.iteration}:`)),
+            ).flatMap(([, items]) => items);
+            const prompt = shared.length ? `${call.prompt}\n\nDeveloper clarifications for this revision:\n${JSON.stringify(shared)}` : call.prompt;
+            const result = await this.d.runtime.run({ ...call, prompt, signal, ...(sessionId ? { resumeSessionId: sessionId } : {}) });
+            if (signal.aborted) break;
+            const data = result.data as { question?: unknown } | undefined;
+            const question = (typeof data?.question === "string" ? data.question
+                : !call.schema ? result.text?.trim().match(/^ASK_DEVELOPER:\s*([\s\S]+)$/)?.[1] : undefined)?.trim().slice(0, 1200);
+            if (!question) return result;
+            const answer = (await this.clarifications.ask(question, signal, call.label)).trim();
+            if (signal.aborted || !answer) break;
+            answers.push({ question, answer });
+            this.decision(f, f.stage, "clarification", { role: call.role, question, answer });
+            this.checkpoint();
+            sessionId = result.sessionId ?? sessionId;
+        }
+        throw signal.reason ?? new Error("The clarification was cancelled.");
+    }
+
     private async runHandoff<S extends z.ZodType | undefined = undefined>(f: Checkpoint, stage: TunableStage, call: AgentCall<S>) {
-        if (!this.d.enableEvolution) return this.d.runtime.run(call);
+        const run = (input: AgentCall<S>) => stage === "design"
+            ? this.d.runtime.run(input)
+            : this.runWithClarifications(f, input);
+        if (!this.d.enableEvolution) return run(call);
         const trials = f.promptTrials ??= {};
         let trial = trials[stage];
         if (!trial) {
@@ -1517,7 +1558,7 @@ export class Orchestrator {
             trials[stage] = trial;
             this.checkpoint();
         }
-        const result = await this.d.runtime.run({ ...call, system: withPromptExperiment(call.system, trial.variant) });
+        const result = await run({ ...call, system: withPromptExperiment(call.system, trial.variant) });
         if (!trial.models.includes(call.modelKey)) trial.models.push(call.modelKey);
         if (result.threadId) this.d.db.insert(t.stageRuns).values({
             id: randomUUID(), featureId: f.id, stage, role: call.role, modelKey: call.modelKey,
@@ -1803,9 +1844,9 @@ export class Orchestrator {
             this.observe(f, "test", `review-pass-${task.id}`, [{ modelKey: task.testModel, outcome: "win" }]);
         }
         this.d.db.update(t.features).set({ status: "merged", stage: "review", checkpoint: f, updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
-        this.moving = false;
-        this.status = "review · merged";
-        this.showReview();
+        this.lastPrompt = "";
+        this.d.emitFlow({ kind: "reset" });
+        this.showIdea(undefined, f);
         await this.distillTaste(f, "pass");
         await this.proposeEvolution(f);
         await this.tendPrompts(f);
@@ -1824,7 +1865,11 @@ export class Orchestrator {
             if (!candidate || !supportsProposal(candidate, context)) return;
             f.evolutionProposal = candidate;
             this.checkpoint();
-            this.showReview();
+            if (this.modal?.kind === "review") this.showReview();
+            if (this.modal?.kind === "idea") {
+                this.modal = { ...this.modal, reviewHasProposal: true };
+                this.push();
+            }
         } catch (error) {
             this.d.log(`[orchestrator] Workflow suggestion unavailable: ${String(error)}`);
         } finally {
@@ -2025,7 +2070,8 @@ export class Orchestrator {
         this.clearQuotaPause();
         this.d.hub.clear();
         this.d.emitFlow({ kind: "reset" });
-        this.showIdea();
+        if (f?.passed) this.lastPrompt = "";
+        this.showIdea(undefined, f?.passed ? f : undefined);
     }
 
     private setStageModels(stage: keyof StageConfigs, models: string[]): void {

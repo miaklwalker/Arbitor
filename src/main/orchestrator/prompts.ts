@@ -27,7 +27,7 @@ export function designPrompt(input: { idea: string; repo: string; feedback: stri
     return {
         system: `${SHARED}
 You are a product designer in a Design Arena. Produce three genuinely different UI directions for the feature, each as a small, self-contained HTML mockup.
-Mockup rules: one HTML document per direction; inline CSS only, no external resources, no network; it must look right at about 320×200 px and scale up.
+Mockup rules: one HTML document per direction; inline CSS only, no external resources, no network; use responsive layouts that can be inspected in a card or a large preview. Prefer a comfortable desktop layout when the concept needs space.
 Use a quiet dark theme by default (background #0d0e12, text #f5f6fa) unless the project's own style says otherwise. Make it interactive with a little inline JS where interaction is the point.
 Do not create or edit any files. Answer with the JSON object only.`,
         prompt: `Feature idea:
@@ -44,6 +44,7 @@ Return {"prototypes":[{name,pitch,html} ×3]}.`,
 // ── Behavior ─────────────────────────────────────────────────────────────────
 
 export const behaviorSchema = z.object({
+    question: z.string().trim().min(1).max(1200).optional().describe("Ask the developer a blocking question before drafting the spec."),
     spec: z.string().optional().describe("Markdown behaviour spec: what the feature does, states, inputs, edge cases, acceptance criteria"),
     decision: z
         .object({
@@ -74,7 +75,7 @@ export function behaviorPrompt(input: { idea: string; repo: string; protoName: s
         system: `${SHARED}
 You are the behaviour specialist. Turn the chosen design into a precise behaviour spec that two separate agents will use: one writes the code, the other writes the tests, without seeing each other's work.
 The spec must be testable: concrete acceptance criteria, named inputs and outputs, edge cases. Keep it to the requested change; prototype details may illustrate the change without turning incidental styling or extra controls into requirements.
-Find the single most consequential interaction rule that is genuinely a matter of taste (for example how Escape behaves, when something saves, what happens on empty input) and offer two options with small interactive HTML previews (inline CSS/JS only, no network).
+If a real preference decision would materially change the result, offer two options with responsive interactive HTML previews (inline CSS/JS only, no network). If the request already resolves the important choices, write the spec and omit decision. For a blocking ambiguity that requires a free-text answer, return only {"question": "..."} before drafting the spec.
 If the chosen UI mockup itself is fundamentally broken or cannot satisfy the feature, you may instead return work to a single upstream design node via sendBack: {nodeId, reason}.
 Do not create or edit any files. Answer with the JSON object only.`,
         prompt: `Feature idea:
@@ -90,13 +91,14 @@ Project (read-only): ${input.repo}
 ${input.feedback ? `\nFeedback so far: ${input.feedback}` : ""}
 ${targetList ? `\nUpstream nodes you can return work to if needed:\n${targetList}` : ""}
 
-Return {"spec": "...markdown...", "decision": {"question": "...", "options": [{label, summary, html} ×2]}} (or {"sendBack": {"nodeId": "...", "reason": "..."}} to send back to a single upstream node).`,
+Return {"spec": "...markdown..."} with an optional "decision": {"question": "...", "options": [{label, summary, html} ×2]}, or return {"question": "..."} for clarification or {"sendBack": {"nodeId": "...", "reason": "..."}} to return upstream.`,
     };
 }
 
 // ── Split ────────────────────────────────────────────────────────────────────
 
 export const splitSchema = z.object({
+    question: z.string().trim().min(1).max(1200).optional().describe("A blocking question for the developer; use an empty tasks array while awaiting the answer."),
     tasks: z
         .array(
             z.object({
@@ -129,7 +131,7 @@ Each task reserves the files its build track may edit and, separately, the test 
 Inspect the current committed checkout in this working directory. It is the same baseline the independent tracks will receive; stay here and report anything the spec assumes but this snapshot lacks.
 Use the smallest change and test that satisfy the request. Reuse the existing framework, installed dependencies, scripts, and test conventions. For a small change, prefer one focused regression test. Reserve manifests, lockfiles, or runner configuration only when changing them is part of the approved request. If the project has no suitable test setup and needs one, ask for a decision instead of allocating an installation.
 If the test needs an export, module path, signature, or visible label, put the exact contract in testContract so both independent tracks use the same surface. Give the test track a focused existing test command when practical and keep testCommand as the project's normal verification command.
-If the spec or UI design is unbuildable as written, you may return work to a single upstream node via sendBack: {nodeId, reason} with tasks: [].
+If only the developer can resolve an ambiguity, return a question with tasks: [] and the normal test command. If the spec or UI design is unbuildable as written, you may return work to a single upstream node via sendBack: {nodeId, reason} with tasks: [].
 Do not create or edit any files. Answer with the JSON object only.`,
         prompt: `Committed project snapshot: ${input.repo}
 
@@ -159,7 +161,7 @@ ${input.spec}
 ${input.task.testContract ? `\nShared test contract: ${input.task.testContract}\n` : ""}
 ${input.feedback ? `\nRevision feedback for the implementation:\n${input.feedback}` : ""}
 
-When done, reply with a short summary of what you built.`,
+If you need a decision only the developer can make, stop before making speculative changes and reply with only ASK_DEVELOPER: followed by one concrete question. Otherwise reply with a short summary of what you built.`,
     };
 }
 
@@ -178,13 +180,14 @@ ${input.spec}
 ${input.task.testContract ? `\nShared test contract: ${input.task.testContract}\n` : ""}
 ${input.feedback ? `\nRevision feedback for the tests:\n${input.feedback}` : ""}
 
-When done, reply with a short list of the behaviours your tests cover.`,
+If you need a decision only the developer can make, stop before writing speculative assertions and reply with only ASK_DEVELOPER: followed by one concrete question. Otherwise reply with the behaviours your tests cover.`,
     };
 }
 
 // ── Verify ───────────────────────────────────────────────────────────────────
 
 export const verdictSchema = z.object({
+    question: z.string().trim().min(1).max(1200).optional().describe("A blocking question for the developer. Include verdict fail, empty findings and a brief summary while waiting."),
     verdict: z.enum(["pass", "fail"]),
     findings: z
         .array(
@@ -215,7 +218,7 @@ You are the VERIFIER. Code and tests in this worktree were written independently
 1. Do the tests actually test the behaviour the spec asks for (not just that the code runs)? Missing or wrong tests are TEST faults (target the specific p_test_* node).
 2. Does the code pass them, and does it satisfy the spec and UI quality? Failures against correct tests or flawed UI implementation are CODE faults (target the specific p_code_* node).
 3. If the UI design direction itself isn't good enough and must be redesigned, report a DESIGN fault targeting the specific d_* nodeId.
-4. Anything only the developer can decide is a SPEC fault without a nodeId (ask it as a question in the note); if the behavior specialist agent should revise the spec instead, set fault: "spec" with the s_* nodeId.
+4. If correctness depends on a decision only the developer can make, ask one focused question in the question field and return verdict fail, empty findings and a short summary. Arbiter will relay the answer before counting a verdict. If Behavior should revise the spec instead, set fault: "spec" with the s_* nodeId.
 You can send work back to a single node in a stage even when there are multiple nodes in that stage—set nodeId on each finding so only the responsible node is re-run.
 Arbiter has already assembled both tracks into this Verify worktree. Stay here and check the scoped changes, then run the supplied verification command once (${input.testCommand}). Report missing dependencies, commands, or baseline files as blockers instead of installing software, inspecting sibling worktrees, or re-running equivalent commands. Only review the requested change and the checks needed to judge it. Do not fix or edit files.
 Pass only when the tests meaningfully cover the spec and all of them pass. Answer with the JSON object only.`,
