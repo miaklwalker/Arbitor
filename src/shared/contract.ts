@@ -141,6 +141,21 @@ export interface SavedIdeaView {
     status: "saved" | "promoted" | "archived";
 }
 
+export interface BehaviorItem {
+    id: string;
+    title: string;
+    description: string;
+    category?: string;
+}
+
+export type BehaviorVerdict = "unreviewed" | "important" | "notNeeded" | "wrong";
+
+export interface BehaviorAnswer {
+    id: string;
+    verdict: BehaviorVerdict;
+    note?: string;
+}
+
 /** What the centered v16 modal is showing. `null` hides it (work is in flight). */
 export type ModalView =
     | OnboardingView
@@ -148,6 +163,7 @@ export type ModalView =
     | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; error?: string }
     | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string }
     | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
+    | { kind: "behaviorAnswers"; specModel: string; protoName: string; items: BehaviorItem[] }
     | {
           kind: "review";
           /** What Pass would merge: the real changes on the feature branch, not the Stage-2 sketch. */
@@ -258,6 +274,7 @@ export type Action =
     | { type: "chooseProject" }
     | { type: "pickPrototype"; id: string }
     | { type: "lockBehavior"; optionId: string }
+    | { type: "submitBehaviorAnswers"; answers: BehaviorAnswer[] }
     | { type: "pass" }
     | { type: "openCompletedReview" }
     | { type: "reflect"; choice: number | null }

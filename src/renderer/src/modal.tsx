@@ -3,6 +3,7 @@ import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type LoopBackTarget, 
 import { splitPatch } from "./diff-view.ts";
 import { SavedIdeasCard } from "./saved-ideas.tsx";
 import { OnboardingCard } from "./onboarding.tsx";
+import { BehaviorAnswersCard } from "./behavior-answers-card.tsx";
 
 /**
  * v16's centered modal contents, as JSX. Markup and classes follow
@@ -11,7 +12,7 @@ import { OnboardingCard } from "./onboarding.tsx";
  * by what the agents produced.
  */
 
-type Act = (action: Action) => void;
+type Act = (action: Action) => void | Promise<void>;
 
 /** A model's HTML mockup, isolated: scripts run, but it can't reach Arbiter. */
 function Mockup({ html, className, title = "Prototype" }: { html: string; className: string; title?: string }) {
@@ -69,6 +70,8 @@ export function ModalBody(props: {
             return <DesignCard modal={modal} act={act} />;
         case "spec":
             return <SpecCard modal={modal} act={act} />;
+        case "behaviorAnswers":
+            return <BehaviorAnswersCard modal={modal} act={act} />;
         case "review":
             return <ReviewCard modal={modal} act={act} />;
         case "verifyFailed":
@@ -85,7 +88,7 @@ export function ModalBody(props: {
 }
 
 export function isWide(modal: ModalView | null, interrupt: boolean): boolean {
-    return !interrupt && (modal?.kind === "design" || modal?.kind === "spec" || modal?.kind === "review" || modal?.kind === "savedIdeas");
+    return !interrupt && (modal?.kind === "design" || modal?.kind === "spec" || modal?.kind === "behaviorAnswers" || modal?.kind === "review" || modal?.kind === "savedIdeas");
 }
 
 // ── 01 · INTENT ──────────────────────────────────────────────────────────────
