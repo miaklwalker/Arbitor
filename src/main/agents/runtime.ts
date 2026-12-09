@@ -76,6 +76,8 @@ interface PendingApproval {
     title: string;
 }
 
+const BEHAVIOR_TOOLS = ["Read", "Glob", "Grep", "LS", "NotebookRead", "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Task", "Agent", "WebFetch", "WebSearch"];
+
 const SCRUB = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"];
 const PASS = [
     "USER", "HOME", "PATH", "LANG", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME",
@@ -176,7 +178,7 @@ export class AgentRuntime {
 
             const decisions: Array<{ approvalId: string; title: string; allow: boolean }> = [];
             for (const p of pending) {
-                const allow = await this.broker.request({
+                const allow = call.role !== "behavior" && await this.broker.request({
                     featureId: call.featureId,
                     nodeId: nodeForRole(call.role, model.key),
                     agent: call.label,
@@ -225,7 +227,7 @@ export class AgentRuntime {
             // resolves its cwd inside that root.
             return codexText(model.modelId, {
                 authMode: "host",
-                sandboxMode: "workspace-write",
+                sandboxMode: call.role === "behavior" ? "read-only" : "workspace-write",
                 approvalPolicy: "never",
                 skipGitRepoCheck: true,
             });
@@ -239,6 +241,7 @@ export class AgentRuntime {
                 authMode: "host",
                 permissionMode: "default",
                 settingSources: ["project", "local"],
+                ...(call.role === "behavior" ? { disallowedTools: BEHAVIOR_TOOLS } : {}),
                 streamPartials: true,
                 emitDiff: false,
             });
@@ -287,6 +290,7 @@ export class AgentRuntime {
     }
 
     private async decideClaude(request: ClaudePermissionRequest, call: AgentCall<z.ZodType | undefined>, model: ModelInfo): Promise<ClaudePermissionAnswer> {
+        if (call.role === "behavior") return { behavior: "deny", message: "Use the supplied prototype and requirements to write the behavior spec." };
         const toolName = request.tool_name ?? "tool";
         const input = (request.input ?? {}) as Record<string, unknown>;
         const decision = classifyClaudeRequest(toolName, input, call.cwd, ARBITER_POLICY, call.writeScope);
@@ -316,6 +320,7 @@ export class AgentRuntime {
             }
             return { outcome: "cancelled" };
         };
+        if (call.role === "behavior") return pick(["reject_once", "reject_always"]);
         const toolCall = request.toolCall as Parameters<typeof classifyAcpRequest>[0];
         const decision = classifyAcpRequest(toolCall, call.cwd, ARBITER_POLICY, call.writeScope);
         if (decision === "allow") return pick(["allow_once", "allow_always"]);

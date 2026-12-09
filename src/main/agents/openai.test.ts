@@ -98,7 +98,7 @@ it("runs a stage through the Codex CLI on the host login and validates its struc
     const call = JSON.parse(readFileSync(log, "utf8")) as { argv: string[]; input: string; apiKey: string | null };
     const args = call.argv.join(" ");
     expect(args).toContain("--model gpt-6.2-sol");
-    expect(args).toContain("--sandbox workspace-write");
+    expect(args).toContain("--sandbox read-only");
     expect(args).toContain("--output-schema");
     expect(call.input).toContain("Specify an Escape key interaction.");
     expect(call.apiKey).toBeNull();

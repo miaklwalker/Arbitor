@@ -17,7 +17,7 @@ import { createTasteStore } from "../taste/store.ts";
 it("routes feedback across stages and runs another revision in the same feature", async () => {
     const repo = await realpath(await mkdtemp(path.join(tmpdir(), "arbiter-loop-back-")));
     const db = openDb(":memory:", path.resolve("drizzle"));
-    const calls: Array<{ role: string; prompt: string; modelKey: string }> = [];
+    const calls: Array<{ role: string; prompt: string; system: string; modelKey: string }> = [];
     const flows: FlowEvent[] = [];
     const observations: RoutingObservation[] = [];
     let failSpec = true;
@@ -29,8 +29,8 @@ it("routes feedback across stages and runs another revision in the same feature"
     } };
 
     const runtime = {
-        async run({ role, prompt, cwd, modelKey }: { role: string; prompt: string; cwd: string; modelKey: string }) {
-            calls.push({ role, prompt, modelKey });
+        async run({ role, prompt, system, cwd, modelKey }: { role: string; prompt: string; system: string; cwd: string; modelKey: string }) {
+            calls.push({ role, prompt, system, modelKey });
             if (role.startsWith("workflow-advisory:")) return { text: "The implementation is consistent." };
             if (role === "taste-review") return { data: { summary: "The names fit the codebase.", findings: [] } };
             if (role === "review-choices") return { data: { chips: ["Tighten spacing"], reflections: ["Prefer compact interfaces"], followUpIdea: "Add keyboard navigation." } };
@@ -186,6 +186,13 @@ it("routes feedback across stages and runs another revision in the same feature"
             expect.objectContaining({ stage: "test", outcome: "win", modelKey: "Sonnet" }),
         ]));
         expect(observations.some(({ stage, outcome }) => (stage === "build" || stage === "test") && outcome === "loss")).toBe(false);
+        const behavior = calls.find(({ role }) => role === "behavior");
+        expect(behavior?.prompt).toContain("Chosen design direction");
+        expect(behavior?.prompt).not.toContain(repo);
+        expect(behavior?.system).toContain("Split will inspect the committed code");
+        expect(calls.find(({ role }) => role.startsWith("build:"))?.system).toContain("Do not run tests");
+        expect(calls.find(({ role }) => role.startsWith("test:"))?.system).toContain("Do not search for the implementation");
+        expect(calls.find(({ role }) => role.startsWith("verify:"))?.system).toContain("Run the supplied verification command once");
         expect(db.select().from(t.features).all()).toHaveLength(1);
         expect(db.select().from(t.tasks).all()).toHaveLength(3);
         expect(flows).toContainEqual(expect.objectContaining({ kind: "sendBack", rewindTo: "spec" }));

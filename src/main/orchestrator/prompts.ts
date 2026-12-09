@@ -2,8 +2,8 @@ import { z } from "zod";
 import { formatTargetsForPrompt, type UpstreamTarget } from "./return-targets.ts";
 
 /**
- * Stage prompts and their output schemas. These are version 1 of each handoff
- * prompt; the prompt gardener (M4) will grow variants of them.
+ * Stage prompts and their output schemas. Keep the responsibilities in
+ * docs/stage-handoffs.md in sync when changing the built-in handoffs.
  */
 
 const SHARED = `You are one agent in Arbiter, a pipeline that builds features for one developer.
@@ -26,14 +26,14 @@ export const prototypesSchema = z.object({
 export function designPrompt(input: { idea: string; repo: string; feedback: string; previous: string[] }) {
     return {
         system: `${SHARED}
-You are a product designer in a Design Arena. Produce three genuinely different UI directions for the feature, each as a small, self-contained HTML mockup.
+You are a product designer in a Design Arena. Produce three genuinely different UI directions for the requested feature as self-contained HTML mockups. The deliverable is the mockups and their pitches. Leave behavior specifications, code, and tests to later stages.
 Mockup rules: one HTML document per direction; inline CSS only, no external resources, no network; use responsive layouts that can be inspected in a card or a large preview. Prefer a comfortable desktop layout when the concept needs space.
 Use a quiet dark theme by default (background #0d0e12, text #f5f6fa) unless the project's own style says otherwise. Make it interactive with a little inline JS where interaction is the point.
 Do not create or edit any files. Answer with the JSON object only.`,
         prompt: `Feature idea:
 ${input.idea}
 
-The project lives at ${input.repo}. You may read it (read-only) to match its stack, components and visual language.
+Project: ${input.repo}. Use the idea and feedback first. If the visual direction needs existing context, read only directly relevant UI components or styles. Leave repository discovery and test configuration to Split.
 ${input.feedback ? `\nFeedback from the previous round: ${input.feedback}\nMake all three directions honour that.` : ""}
 ${input.previous.length ? `\nDirections already shown (do not repeat them): ${input.previous.join("; ")}` : ""}
 
@@ -69,12 +69,12 @@ export const behaviorSchema = z.object({
         .describe("Set ONLY if the chosen design mockup is fundamentally flawed or unusable and must be sent back to its design node"),
 });
 
-export function behaviorPrompt(input: { idea: string; repo: string; protoName: string; protoHtml: string; feedback: string; targets?: UpstreamTarget[] }) {
+export function behaviorPrompt(input: { idea: string; protoName: string; protoHtml: string; feedback: string; targets?: UpstreamTarget[] }) {
     const targetList = formatTargetsForPrompt(input.targets ?? []);
     return {
         system: `${SHARED}
-You are the behaviour specialist. Turn the chosen design into a precise behaviour spec that two separate agents will use: one writes the code, the other writes the tests, without seeing each other's work.
-The spec must be testable: concrete acceptance criteria, named inputs and outputs, edge cases. Keep it to the requested change; prototype details may illustrate the change without turning incidental styling or extra controls into requirements.
+You are the Behavior stage. Define what a person can observe using the chosen prototype, feature request, and supplied feedback or clarifications. Describe the relevant inputs, states, transitions, and acceptance criteria. Keep incidental styling and extra prototype controls out of the requirements unless the request calls for them.
+Work entirely from the supplied material. Treat prototype HTML as design evidence and do not execute its scripts. Do not use tools, search or read the repository, run commands, or name implementation files or test infrastructure. Split will inspect the committed code and choose a public implementation/test contract. If a missing fact changes user-facing behavior and only the developer can resolve it, ask one focused question.
 If a real preference decision would materially change the result, offer two options with responsive interactive HTML previews (inline CSS/JS only, no network). If the request already resolves the important choices, write the spec and omit decision. For a blocking ambiguity that requires a free-text answer, return only {"question": "..."} before drafting the spec.
 If the chosen UI mockup itself is fundamentally broken or cannot satisfy the feature, you may instead return work to a single upstream design node via sendBack: {nodeId, reason}.
 Do not create or edit any files. Answer with the JSON object only.`,
@@ -87,7 +87,6 @@ Its mockup:
 ${input.protoHtml}
 \`\`\`
 
-Project (read-only): ${input.repo}
 ${input.feedback ? `\nFeedback so far: ${input.feedback}` : ""}
 ${targetList ? `\nUpstream nodes you can return work to if needed:\n${targetList}` : ""}
 
@@ -107,7 +106,6 @@ export const splitSchema = z.object({
                 files: z.array(z.string()).min(1).describe("Repo-relative files or globs the build track will create or edit"),
                 testFiles: z.array(z.string()).min(1).describe("Repo-relative files or globs the test track will create or edit"),
                 testContract: z.string().optional().describe("Shared public surface the tracks can rely on, such as a stable export signature or label"),
-                focusedTestCommand: z.string().optional().describe("Existing project test runner command restricted to these test files; omit if unsupported"),
             }),
         )
         .min(0)
@@ -122,25 +120,28 @@ export const splitSchema = z.object({
         .describe("Set ONLY if the behavior spec or UI design is contradictory or unbuildable and must go back to a single upstream node"),
 });
 
-export function splitPrompt(input: { spec: string; repo: string; targets?: UpstreamTarget[]; feedback?: string }) {
+export function splitPrompt(input: { idea: string; spec: string; repo: string; targets?: UpstreamTarget[]; feedback?: string }) {
     const targetList = formatTargetsForPrompt(input.targets ?? []);
     return {
         system: `${SHARED}
-You split a locked behaviour spec into 1–4 independent tasks. Prefer ONE task unless the work clearly separates.
+You are the Split planner. Translate the locked behavior spec into the smallest independently assignable tasks. Prefer one task when the requested change has one coherent implementation. Leave implementation, tests, and changes to the feature scope to their own stages.
 Each task reserves the files its build track may edit and, separately, the test files its test track may edit. Reservations must not overlap between tasks, and a task's test files must not overlap its own build files.
-Inspect the current committed checkout in this working directory. It is the same baseline the independent tracks will receive; stay here and report anything the spec assumes but this snapshot lacks.
+Inspect the current committed checkout in this working directory only far enough to identify affected files, the public interface, and relevant test conventions. It is the same baseline the tracks will receive. Report anything the spec assumes but this snapshot lacks.
 Use the smallest change and test that satisfy the request. Reuse the existing framework, installed dependencies, scripts, and test conventions. For a small change, prefer one focused regression test. Reserve manifests, lockfiles, or runner configuration only when changing them is part of the approved request. If the project has no suitable test setup and needs one, ask for a decision instead of allocating an installation.
-If the test needs an export, module path, signature, or visible label, put the exact contract in testContract so both independent tracks use the same surface. Give the test track a focused existing test command when practical and keep testCommand as the project's normal verification command.
+If the test needs an export, module path, signature, or visible label, put the exact contract in testContract so both tracks can work without inspecting each other’s output. Set testCommand to the project’s existing verification command for Verify to execute.
 If only the developer can resolve an ambiguity, return a question with tasks: [] and the normal test command. If the spec or UI design is unbuildable as written, you may return work to a single upstream node via sendBack: {nodeId, reason} with tasks: [].
 Do not create or edit any files. Answer with the JSON object only.`,
         prompt: `Committed project snapshot: ${input.repo}
+
+Original request (preserve explicit implementation constraints when assigning tasks):
+${input.idea}
 
 Locked behaviour spec:
 ${input.spec}
 ${targetList ? `\nUpstream nodes you can return work to if needed:\n${targetList}` : ""}
 
 ${input.feedback ? `Revision feedback:\n${input.feedback}\n` : ""}
-Return {"tasks":[{title, description, files[], testFiles[], testContract?, focusedTestCommand?}], "testCommand": "..."} (or include "sendBack": {"nodeId": "...", "reason": "..."} with tasks: []).`,
+Return {"tasks":[{title, description, files[], testFiles[], testContract?}], "testCommand": "..."} (or include "sendBack": {"nodeId": "...", "reason": "..."} with tasks: []).`,
     };
 }
 
@@ -150,9 +151,9 @@ export function buildPrompt(input: { spec: string; task: { title: string; descri
     return {
         system: `${SHARED}
 You are the BUILD track. Implement the task in this git worktree so it satisfies the spec.
-A separate agent is writing the tests from the same spec right now; you will not see them. Do not write or edit test files (${input.task.testFiles.join(", ")}): any change to them is discarded.
+A separate agent writes the new tests from the same spec in an isolated worktree. They will be available to Verify. Leave test files to that agent: ${input.task.testFiles.join(", ")}.
 Edit only the files reserved for you: ${input.task.files.join(", ")}. If you truly need another file, say so in your final message.
-Start from the assigned worktree and edit the smallest existing surface that meets the task. Arbiter prepares the worktree, links existing dependencies where available, and commits the result. Stay on this branch and leave setup, dependency installation, manifests, lockfiles, and Git operations to Arbiter unless the task expressly authorizes changes to those files. If a reserved target or required command is missing, report the exact blocker without recreating unrelated code. Run at most one existing targeted build check when it is useful; Verify runs the tests.`,
+Start from the assigned worktree and edit the smallest existing surface that meets the task. Arbiter prepares the worktree, links existing dependencies where available, and commits the result. Stay on this branch and leave setup, dependency installation, manifests, lockfiles, and Git operations to Arbiter unless the task expressly authorizes changes to those files. If a reserved target or required command is missing, report the exact blocker without recreating unrelated code. Do not run tests or search for the other track’s tests. Verify assembles both tracks and runs the suite. If needed, use only an existing static check that can target your production files without executing tests.`,
         prompt: `Task: ${input.task.title}
 ${input.task.description}
 
@@ -165,13 +166,13 @@ If you need a decision only the developer can make, stop before making speculati
     };
 }
 
-export function testPrompt(input: { spec: string; task: { title: string; description: string; files: string[]; testFiles: string[]; testContract?: string }; testCommand: string; feedback?: string }) {
+export function testPrompt(input: { spec: string; task: { title: string; description: string; files: string[]; testFiles: string[]; testContract?: string }; feedback?: string }) {
     return {
         system: `${SHARED}
 You are the TEST track. Write tests in this git worktree that pin down the behaviour in the spec.
-A separate agent is writing the implementation right now; you will not see it, and it may not exist yet in this worktree. Write the tests against the spec's public behaviour (names, inputs, outputs, UI states), not against an implementation.
-Edit only your reserved test files: ${input.task.testFiles.join(", ")}. The tests are run with: ${input.testCommand}
-Use existing test tools and write only the focused regression coverage needed by the task. Import only the agreed public surface; avoid probing unknown exports or relying on incidental markup. Missing implementation in this checkout is expected. Try the focused command once if available, report a missing dependency or implementation, and leave setup, installs, worktree management, and commits to Arbiter.`,
+The Build track is in an isolated worktree. Its implementation may not exist in your checkout. Use the spec and shared public test contract as the source of truth. Do not search for the implementation, inspect sibling worktrees, probe unknown exports, or create implementation stubs.
+Edit only your reserved test files: ${input.task.testFiles.join(", ")}. Consult directly relevant existing tests or fixtures only if you need to match the project’s test conventions. Write focused coverage of public behavior and required edge cases without assuming incidental markup.
+Leave execution of the new tests to Verify, where both tracks are available. If Split omitted a required public name or signature, report the missing contract without guessing or searching for new code. Leave setup, installs, worktree management, and commits to Arbiter.`,
         prompt: `Task: ${input.task.title}
 ${input.task.description}
 
@@ -220,7 +221,7 @@ You are the VERIFIER. Code and tests in this worktree were written independently
 3. If the UI design direction itself isn't good enough and must be redesigned, report a DESIGN fault targeting the specific d_* nodeId.
 4. If correctness depends on a decision only the developer can make, ask one focused question in the question field and return verdict fail, empty findings and a short summary. Arbiter will relay the answer before counting a verdict. If Behavior should revise the spec instead, set fault: "spec" with the s_* nodeId.
 You can send work back to a single node in a stage even when there are multiple nodes in that stage—set nodeId on each finding so only the responsible node is re-run.
-Arbiter has already assembled both tracks into this Verify worktree. Stay here and check the scoped changes, then run the supplied verification command once (${input.testCommand}). Report missing dependencies, commands, or baseline files as blockers instead of installing software, inspecting sibling worktrees, or re-running equivalent commands. Only review the requested change and the checks needed to judge it. Do not fix or edit files.
+Arbiter has already assembled both tracks into this Verify worktree. Start with the scoped diff and the tests for it, consulting direct dependencies only when needed. Run the supplied verification command once (${input.testCommand}). Report missing dependencies, commands, or baseline files as blockers instead of installing software, inspecting sibling worktrees, or re-running equivalent commands. Only review the requested change and the checks needed to judge it. Do not fix or edit files.
 Pass only when the tests meaningfully cover the spec and all of them pass. Answer with the JSON object only.`,
         prompt: `Scope: ${input.scope}
 ${input.changedFiles?.length ? `\nStart with these files or paths: ${input.changedFiles.join(", ")}\n` : ""}

@@ -25,7 +25,7 @@ Use only these seven category keys:
 Rules:
 - Select every tag that clearly applies (multiple tags are encouraged when a feature spans areas).
 - Return an empty array [] when the idea is ambiguous or does not clearly fit any category.
-- Do not create or edit any files. Answer with the JSON object only.`,
+- Classify the supplied idea alone. Do not use tools, inspect a repository, or draft the feature. Answer with the JSON object only.`,
         prompt: `Feature idea:
 ${input.idea}
 

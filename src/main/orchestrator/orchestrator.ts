@@ -84,7 +84,6 @@ interface TaskState {
     files: string[];
     testFiles: string[];
     testContract?: string;
-    focusedTestCommand?: string;
     buildModel: string;
     testModel: string;
     buildBranch: string;
@@ -889,7 +888,7 @@ export class Orchestrator {
             await this.runWorkflowAdvisories(f, `Selected prototype: ${proto.name}\n${proto.pitch}`, "design");
             if (signal.aborted) return;
             const targets = upstreamTargets(f, "spec");
-            const { system, prompt } = P.behaviorPrompt({ idea: f.idea, repo: f.repo, protoName: proto.name, protoHtml: proto.html, feedback: f.revisionFeedback, targets });
+            const { system, prompt } = P.behaviorPrompt({ idea: f.idea, protoName: proto.name, protoHtml: proto.html, feedback: f.revisionFeedback, targets });
             const result = await this.routed(specModel, this.rankModels(f, "spec", [...this.runStageConfigs(f).spec, ...fallbacksFor(specModel)]), (key) => {
                 f.specModel = key;
                 return this.runHandoff(f, "spec", { featureId: f.id, role: "behavior", label: `${key} · behavior`, modelKey: key, cwd: scratch, system: withTasteGuidance(system, this.tasteNotes(f)), prompt, schema: P.behaviorSchema, signal: this.abort.signal });
@@ -963,7 +962,7 @@ export class Orchestrator {
                 split = await this.routed(DEFAULT_TRACKS.split, fallbacksFor(DEFAULT_TRACKS.split), (key) =>
                     this.runHandoff(f, "split", {
                         featureId: f.id, role: "split", label: `${key} · split`, modelKey: key, cwd: planningDir,
-                        ...P.splitPrompt({ spec: f.spec ?? "", repo: planningDir, targets, ...(f.buildFeedback ? { feedback: f.buildFeedback } : {}) }),
+                        ...P.splitPrompt({ idea: f.idea, spec: f.spec ?? "", repo: planningDir, targets, ...(f.buildFeedback ? { feedback: f.buildFeedback } : {}) }),
                         schema: P.splitSchema, signal, writeScope: { patterns: [], outside: "deny" },
                     }),
                 );
@@ -983,7 +982,7 @@ export class Orchestrator {
                 const tid = f.iteration === 1 ? `t${i + 1}` : `r${f.iteration}-t${i + 1}`;
                 return {
                     id: tid, title: task.title, description: task.description, files: task.files, testFiles: task.testFiles,
-                    testContract: task.testContract, focusedTestCommand: task.focusedTestCommand,
+                    testContract: task.testContract,
                     buildModel: this.runWorkerModels(f).build?.[0] ?? DEFAULT_TRACKS.build,
                     testModel: this.runWorkerModels(f).test?.[0] ?? DEFAULT_TRACKS.test,
                     ...taskBranches(f.id, tid), status: "queued",
@@ -1255,7 +1254,7 @@ export class Orchestrator {
     }
 
     private async runTests(f: Checkpoint, task: TaskState, dir: string, feedback?: string, signal: AbortSignal = this.abort.signal): Promise<void> {
-        const { system, prompt } = P.testPrompt({ spec: f.spec ?? "", task, testCommand: task.focusedTestCommand ?? f.testCommand ?? "npm test", ...(feedback ? { feedback } : {}) });
+        const { system, prompt } = P.testPrompt({ spec: f.spec ?? "", task, ...(feedback ? { feedback } : {}) });
         const [preferred, ...fallbacks] = this.workerRoutes(f, "test", task.testModel, Boolean(task.testSession));
         const result = await this.routed(preferred, fallbacks, (key) => {
             if (key !== task.testModel) {
@@ -1535,7 +1534,7 @@ export class Orchestrator {
                 this.working(`${STAGE_NAMES[step.stage]} · ${step.title}`);
                 const result = await this.d.runtime.run({
                     featureId: f.id, role: `workflow-advisory:${step.id}`, label: `${modelKey} · ${step.title}`, modelKey, cwd,
-                    system: "Perform an advisory review of the supplied patch and spec. Do not use tools or modify files. Report observations only. The review cannot change the correctness verdict.",
+                    system: "Perform the configured advisory review using only the supplied material. Keep findings within the given focus. Do not use tools, explore the repo, modify files, run tests, or issue a correctness verdict.",
                     prompt: `Review focus: ${step.instructions}\n\nSpec:\n${f.spec ?? ""}\n\nPatch:\n${patch.slice(0, 30_000)}`,
                     writeScope: { patterns: [], outside: "deny" }, signal,
                 });

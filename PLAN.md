@@ -49,10 +49,12 @@ Personal, single-user tool. It runs coding models across my Claude Code and Anti
 |---|---|---|
 | **Idea** | I describe the feature. Opus tags its work type(s) in the background. | me |
 | **Design** (Design Arena) | Each Design model makes 3 prototypes (about 6 total) as rendered HTML. | I pick one, or use chips and text to send it back |
-| **Behavior** | The spec model builds interactive behavior previews (e.g. Esc one-step vs two-step). Picking one locks the spec. | I pick |
-| **Build & Test** | **Split (internal):** the locked spec is broken into tasks, each reserving the files it expects to touch, and the canvas fans out one wisp per task. Each task then runs a build track and a test track in parallel from the same spec, in isolated sessions. | automatic, with permission pop-ups when needed |
+| **Behavior** | The spec model defines observable behavior using the request and chosen prototype. It asks only when a developer decision would materially change the result. Split owns repository discovery. | me when needed |
+| **Build & Test** | **Split (internal):** the locked spec is broken into tasks, each reserving the files it expects to touch, and the canvas fans out one wisp per task. Each task then runs an implementation track and a test-authoring track from the same spec and public contract, in isolated sessions. Verify runs the tests. | automatic, with permission pop-ups when needed |
 | **Verify** | **1. Correctness (Opus-class only):** checks that the tests really test the spec and the code passes them. **2. Taste review:** a second, bandit-picked model checks the code is written the way I like (naming, structure, fit). | automatic |
 | **Review** | Exactly as v16: Pass, or "Not quite right…" (chips + text → back to the Design Arena). On pass, the optional reflection cards: pick one, None, or Skip. Then a ready branch for me to merge. | me |
+
+The [stage handoff guide](docs/stage-handoffs.md) describes each stage’s inputs, output, and verification boundaries.
 
 ### Verify loop
 - Opus labels each failure as a **test fault**, **code fault** or **spec gap**.
