@@ -276,7 +276,15 @@ export class Orchestrator {
     /** Draft = the persisted slice; transient state (scanning, detecting) isn't in it, and connect never has one. */
     private persistDraft(): void {
         const s = this.onboarding;
-        if (!s || s.step === "connect") return;
+        if (!s) return;
+        if (s.step === "connect") {
+            // Fell back to connect (or restarted): a stale later-step draft must not survive.
+            if (this.lastDraft !== null) {
+                this.deleteSetting("onboarding.draft");
+                this.lastDraft = null;
+            }
+            return;
+        }
         const json = JSON.stringify(serializeDraft(s));
         if (json === this.lastDraft) return;
         this.lastDraft = json;
@@ -314,7 +322,7 @@ export class Orchestrator {
     /** Commits everything in one transaction; live stageConfigs change only after it succeeds. */
     private async finishOnboarding(): Promise<void> {
         const s = this.onboarding;
-        if (!s || s.step !== "ready") return;
+        if (!s || s.step !== "ready" || s.accounts.some((a) => a.state === "detecting")) return;
         try {
             let repo: { path: string; name: string; baseBranch: string } | null = null;
             if (s.scan.kind === "done") {

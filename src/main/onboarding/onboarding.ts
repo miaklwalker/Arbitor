@@ -251,6 +251,8 @@ export function reduceOnboarding(state: OnboardingState, event: OnboardingEvent)
                 const busy = state.accounts.some((a) => a.state === "detecting");
                 return busy || !state.accounts.some((a) => a.state === "connected") ? state : { ...state, step: "scan" };
             }
+            // A resumed draft waits for detection before moving on: it may still drop models.
+            if (state.step !== "connect" && state.accounts.some((a) => a.state === "detecting")) return state;
             if (state.step === "scan") {
                 if (state.scan.kind === "scanning") return state;
                 const scan = state.scan.kind === "done" ? state.scan : { kind: "idle" as const };
