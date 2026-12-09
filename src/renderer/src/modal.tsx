@@ -41,9 +41,9 @@ export function ModalBody(props: {
         case "verifyFailed":
             return (
                 <div className="space-y-4">
-                    <h2 className="font-medium">Verification failed</h2>
+                    <h2 className="font-medium">{modal.title}</h2>
                     <p className="text-sm whitespace-pre-line">{modal.findings}</p>
-                    <LoopBackForm targets={LOOP_BACK_TARGETS.verify} act={act} />
+                    <LoopBackForm targets={modal.targets} {...(modal.suggested ? { suggested: modal.suggested } : {})} act={act} />
                 </div>
             );
         case "error":
@@ -327,21 +327,25 @@ function ReviewControls({ modal, act }: { modal: Extract<ModalView, { kind: "rev
     );
 }
 
-function LoopBackForm({ targets, options = [], act, cancel }: {
+function LoopBackForm({ targets, options = [], suggested, act, cancel }: {
     targets: readonly LoopBackTarget[];
     options?: string[];
+    /** The agent's pick: preselected, and "only these nodes" is on until you untick it. */
+    suggested?: { target: LoopBackTarget; nodes: string[]; label: string };
     act: Act;
     cancel?: () => void;
 }) {
-    const [target, setTarget] = useState(targets[0]!);
+    const [target, setTarget] = useState(suggested && targets.includes(suggested.target) ? suggested.target : targets[0]!);
+    const [onlySuggested, setOnlySuggested] = useState(true);
     const [chips, setChips] = useState<string[]>([]);
     const [text, setText] = useState("");
+    const narrowed = suggested !== undefined && target === suggested.target;
     return (
         <form
             className="rounded-xl p-4 quiet-box space-y-3 text-xs"
             onSubmit={(event) => {
                 event.preventDefault();
-                act({ type: "sendBack", target, chips: target === "design" ? chips : [], text });
+                act({ type: "sendBack", target, ...(narrowed && onlySuggested ? { nodes: suggested.nodes } : {}), chips: target === "design" ? chips : [], text });
             }}
         >
             <label className="flex flex-wrap items-center gap-2 font-mono">
@@ -350,6 +354,12 @@ function LoopBackForm({ targets, options = [], act, cancel }: {
                     {targets.map((stage) => <option key={stage} value={stage}>{LOOP_BACK_LABELS[stage]}</option>)}
                 </select>
             </label>
+            {narrowed && (
+                <label className="flex items-center gap-2 font-mono">
+                    <input type="checkbox" checked={onlySuggested} onChange={(event) => setOnlySuggested(event.target.checked)} />
+                    Only {suggested.label} (suggested)
+                </label>
+            )}
             {target === "design" && options.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                     {options.map((chip) => (

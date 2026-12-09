@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { appendFile, lstat, mkdir, readFile, rm, symlink } from "node:fs/promises";
+import { appendFile, lstat, mkdir, readFile, realpath, rm, symlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -39,7 +39,8 @@ export async function addWorktree(repo: string, name: string, branch: string, ba
     const dir = path.join(worktreeRoot(repo), name);
     await mkdir(worktreeRoot(repo), { recursive: true });
     const existing = await listWorktrees(repo);
-    if (existing.includes(dir)) return dir;
+    const resolvedDir = await realpath(dir).catch(() => dir);
+    if (existing.includes(dir) || existing.includes(resolvedDir)) return dir;
     const branchExists = await git(repo, ["branch", "--list", branch]);
     await git(repo, branchExists ? ["worktree", "add", dir, branch] : ["worktree", "add", "-b", branch, dir, base]);
     await excludeLocal(repo);

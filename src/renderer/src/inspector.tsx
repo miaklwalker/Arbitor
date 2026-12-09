@@ -70,6 +70,7 @@ export function RunInspector({ nodeId, liveRuns, verify, close }: { nodeId: stri
 const FAULT_ROUTE: Record<Fault, string> = {
     code: "code → back to the builder",
     test: "test → back to the test writer",
+    design: "design → back to the designer",
     spec: "spec → asked you",
 };
 
@@ -100,7 +101,7 @@ function VerifyHistory({ verify }: { verify: VerifyState }) {
 }
 
 function RoundRow({ round, open, toggle }: { round: VerifyRound; open: boolean; toggle: () => void }) {
-    const byFault = (["code", "test", "spec"] as const).map((fault) => ({ fault, notes: round.findings.filter((f) => f.fault === fault) })).filter((g) => g.notes.length);
+    const byFault = (["code", "test", "design", "spec"] as const).map((fault) => ({ fault, notes: round.findings.filter((f) => f.fault === fault) })).filter((g) => g.notes.length);
     return (
         <div className="rounded-xl quiet-box px-3 py-2">
             <button type="button" onClick={toggle} className="w-full flex items-baseline justify-between gap-2 text-left font-mono text-[11px]">
@@ -121,7 +122,8 @@ function RoundRow({ round, open, toggle }: { round: VerifyRound; open: boolean; 
                             <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted-foreground)] mb-1">{FAULT_ROUTE[g.fault]}</div>
                             <ul className="space-y-1.5">
                                 {g.notes.map((n) => (
-                                    <li key={n.note} className="leading-relaxed">
+                                    <li key={`${n.nodeId ?? ""}:${n.note}`} className="leading-relaxed">
+                                        {n.nodeId ? <span className="font-mono text-[10px] text-[var(--muted-foreground)] mr-1.5">[{n.nodeId}]</span> : null}
                                         {n.note}
                                     </li>
                                 ))}

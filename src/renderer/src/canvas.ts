@@ -237,8 +237,14 @@ export class StageCanvas {
         this.activeLights.push({ edge, startTime: 0, duration, pos: null, wake: [], onDone });
     }
 
+    /**
+     * Work goes back from `from` to `to`: one arc per target node, which glows
+     * while it fixes. A return to an earlier stage (`rewindTo`) first clears
+     * everything after it. `from` may be the split planner (`p_split`), which
+     * has no node of its own.
+     */
     sendBack(from: string, to: string[], rewindTo?: StageKey): void {
-        const origin = this.find(from);
+        const origin = this.find(from) ?? this.splitOrigin(from);
         if (!origin) return;
         if (rewindTo) this.rewind(rewindTo);
         to.forEach((id, i) => {
@@ -348,6 +354,18 @@ export class StageCanvas {
     private find(id: string) { return this.nodes.find((n) => n.id === id); }
     private findEdge(from: string, to: string) { return this.edges.find((e) => e.from === from && e.to === to); }
     private ptOf(n: GraphNode) { return { x: n.x * this.cw, y: n.y * this.ch }; }
+    /** The split planner has no node; its arcs start where Build & Test fans out. */
+    private splitOrigin(id: string): GraphNode | undefined {
+        if (id !== "p_split") return undefined;
+        return { id, stage: "parallel", x: 0.6, y: 0.47, model: "", lit: false, current: false, pinned: false, revealAlpha: 1 };
+    }
+
+    private pointForId(id: string): { x: number; y: number } | null {
+        const n = this.find(id);
+        if (n) return this.ptOf(n);
+        if (id === "p_split") return { x: 0.6 * this.cw, y: 0.47 * this.ch };
+        return null;
+    }
 
     // Computes ONE single smooth horizontal-tangent curve with gentle slow-breathing wispy wave
     private singleWispPoint(p0: { x: number; y: number }, p3: { x: number; y: number }, u: number, meta: WispMeta) {
@@ -539,15 +557,13 @@ export class StageCanvas {
             }
         }
 
-        // 3c. Stage loop-backs curve below the original stage nodes.
+        // 3c. Loop-backs curve below their two nodes.
         const loopDepth = (a: { y: number }, b: { y: number }) => Math.min(this.ch * 0.95, Math.max(a.y, b.y) + this.ch * 0.22);
         for (const [key, trace] of this.sendBackTraces) {
             if (this.sendBackArcs.some((x) => `${x.from}>${x.to}` === key)) continue;
-            const a = this.find(trace.from);
-            const b = this.find(trace.to);
-            if (!a || !b) continue;
-            const pA = this.ptOf(a);
-            const pB = this.ptOf(b);
+            const pA = this.pointForId(trace.from);
+            const pB = this.pointForId(trace.to);
+            if (!pA || !pB) continue;
             this.drawSingleFuzzyWhiteLine((u) => this.returnArcSinglePoint(pA, pB, u, trace.meta, loopDepth(pA, pB)), trace.meta, 1, pal, 0.25);
         }
         for (let i = this.sendBackArcs.length - 1; i >= 0; i--) {
@@ -555,16 +571,16 @@ export class StageCanvas {
             if (!arc) continue;
             const a = this.find(arc.from) ?? arc.origin;
             const b = this.find(arc.to) ?? arc.destination;
+            const pA = this.ptOf(a);
             if (!arc.startTime) arc.startTime = now;
             const raw = Math.min(1, (now - arc.startTime) / arc.duration);
             const eased = easeInOutCubic(raw);
-            const pA = this.ptOf(a);
             const pB = this.ptOf(b);
             const depth = loopDepth(pA, pB);
             this.drawSingleFuzzyWhiteLine((u) => this.returnArcSinglePoint(pA, pB, u, arc.meta, depth), arc.meta, eased, pal, 0.9);
             this.drawTravellingWispHead(this.returnArcSinglePoint(pA, pB, eased, arc.meta, depth), [], pal);
             if (raw >= 1) {
-                // The rejected track glows while it fixes.
+                // The rejected node glows while it fixes.
                 b.lit = true;
                 b.current = true;
                 this.sendBackTraces.set(`${arc.from}>${arc.to}`, { from: arc.from, to: arc.to, meta: arc.meta });

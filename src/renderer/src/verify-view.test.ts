@@ -6,8 +6,9 @@ const task = (over: Partial<VerifyTaskState>): VerifyTaskState => ({ taskId: "t1
 const state = (...tasks: VerifyTaskState[]): VerifyState => ({ tasks, rounds: [] });
 
 describe("verify view", () => {
-    it("names the rejected track nodes", () => {
+    it("names the rejected track nodes and extra stage nodes", () => {
         expect(fixingNodeIds(state(task({ fixing: ["code", "test"] }), task({ taskId: "t2", fixing: ["test"] })))).toEqual(["p_code_t1", "p_test_t1", "p_test_t2"]);
+        expect(fixingNodeIds(state(), ["d_carbon"])).toEqual(["d_carbon"]);
         expect(fixingNodeIds(undefined)).toEqual([]);
     });
     it("labels the loop", () => {

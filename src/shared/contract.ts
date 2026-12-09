@@ -45,7 +45,7 @@ export interface TrackNode {
     label: string;
 }
 
-export type Fault = "test" | "code" | "spec";
+export type Fault = "test" | "code" | "spec" | "design";
 
 /** One verifier pass: over a task, or (taskId "feature") over the merged feature. */
 export interface VerifyRound {
@@ -56,7 +56,7 @@ export interface VerifyRound {
     verifier: string;
     verdict: "pass" | "fail";
     summary: string;
-    findings: Array<{ fault: Fault; note: string }>;
+    findings: Array<{ fault: Fault; nodeId?: string; note: string }>;
     at: number;
 }
 
@@ -152,7 +152,18 @@ export type ModalView =
           merged: string;
           reflection: "saved" | "none" | null;
       }
-    | { kind: "verifyFailed"; findings: string }
+    /**
+     * Findings that need you to pick where work goes: a failed verification, or
+     * an agent (Behavior, the split planner) asking to revisit an earlier stage.
+     * `suggested` is the agent's own pick, preselected; it never goes by itself.
+     */
+    | {
+          kind: "verifyFailed";
+          title: string;
+          findings: string;
+          targets: LoopBackTarget[];
+          suggested?: { target: LoopBackTarget; nodes: string[]; label: string };
+      }
     | { kind: "error"; message: string; canRetry: boolean };
 
 export interface ViewState {
@@ -172,6 +183,8 @@ export interface ViewState {
     verify: VerifyState;
     /** Node ids lit so far, so a reload repaints the canvas. */
     lit: string[];
+    /** Non-parallel node ids currently re-running work sent back to them (e.g. d_hydrogen, s_hydrogen). */
+    fixingNodes?: string[];
     /** Permission and spec-gap prompts sit on top of whatever the stage shows. */
     permission: PermissionPrompt | null;
     specGap: SpecGapPrompt | null;
@@ -209,7 +222,8 @@ export type Action =
     | { type: "lockBehavior"; optionId: string }
     | { type: "pass" }
     | { type: "reflect"; choice: number | null }
-    | { type: "sendBack"; target?: LoopBackTarget; chips: string[]; text: string }
+    /** `nodes`: only these nodes of the target stage re-run (e.g. one design model). */
+    | { type: "sendBack"; target?: LoopBackTarget; nodes?: string[]; chips: string[]; text: string }
     | { type: "reset" }
     /** Stop the agents now; the feature pauses where it is and Retry resumes it. */
     | { type: "stop" }

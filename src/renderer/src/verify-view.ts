@@ -1,8 +1,9 @@
 import type { VerifyState } from "#shared/contract.ts";
 
-/** Track nodes the verifier sent back that are fixing right now. */
-export function fixingNodeIds(verify: VerifyState | undefined): string[] {
-    return (verify?.tasks ?? []).flatMap((task) => task.fixing.map((track) => `p_${track}_${task.taskId}`));
+/** Nodes sent back (in parallel or earlier stages) that are fixing right now. */
+export function fixingNodeIds(verify: VerifyState | undefined, extra: string[] = []): string[] {
+    const parallel = (verify?.tasks ?? []).flatMap((task) => task.fixing.map((track) => `p_${track}_${task.taskId}`));
+    return [...new Set([...parallel, ...extra])];
 }
 
 /** The quiet line under the Verify node: where the loop stands. */
