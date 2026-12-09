@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Action, ModalView, SavedIdeaView } from "#shared/contract.ts";
+import { filterSavedIdeas, highlightMatches } from "./saved-ideas-filter.ts";
 
 type SavedModal = Extract<ModalView, { kind: "savedIdeas" }>;
 type Act = (action: Action) => void;
@@ -7,10 +8,20 @@ const quiet = "rounded-full quiet-box px-3 py-1 disabled:opacity-40";
 const field = "w-full rounded-lg quiet-box px-3 py-2";
 const muted = "text-[var(--muted-foreground)]";
 
+function highlighted(text: string, query: string) {
+    return highlightMatches(text, query).map((segment, index) => segment.match
+        ? <mark key={index} className="rounded-sm bg-[var(--foreground)]/15 text-[var(--foreground)]">{segment.text}</mark>
+        : segment.text,
+    );
+}
+
 export function SavedIdeasCard({ modal, act }: { modal: SavedModal; act: Act }) {
     const [showArchived, setShowArchived] = useState(false);
     const [editing, setEditing] = useState<string>();
+    const [query, setQuery] = useState("");
     const ideas = modal.ideas.filter(({ status }) => status === (showArchived ? "archived" : "saved"));
+    const matches = filterSavedIdeas(ideas, query);
+    const visibleIdeas = editing ? filterSavedIdeas(ideas, query, editing) : matches;
 
     return (
         <div className="space-y-4 text-sm">
@@ -22,10 +33,14 @@ export function SavedIdeasCard({ modal, act }: { modal: SavedModal; act: Act }) 
                 <button type="button" aria-pressed={!showArchived} className={`${quiet} ${!showArchived ? "selected-fill" : ""}`} onClick={() => { setShowArchived(false); setEditing(undefined); }}>Saved</button>
                 <button type="button" aria-pressed={showArchived} className={`${quiet} ${showArchived ? "selected-fill" : ""}`} onClick={() => { setShowArchived(true); setEditing(undefined); }}>Archived</button>
             </div>
+            <div className="flex items-center gap-3">
+                <input type="text" aria-label="Search ideas" placeholder="Search ideas…" className={`${field} min-w-0 flex-1`} value={query} onChange={(event) => setQuery(event.currentTarget.value)} />
+                {query.trim() && <span aria-live="polite" className={`shrink-0 text-xs ${muted}`}>{matches.length} of {ideas.length}</span>}
+            </div>
             {modal.error && <p role="alert" className="text-xs">{modal.error}</p>}
-            {ideas.length === 0 && <p className={muted}>{showArchived ? "No archived ideas." : "Saved ideas will appear here."}</p>}
+            {visibleIdeas.length === 0 && <p className={muted}>{ideas.length === 0 ? (showArchived ? "No archived ideas." : "Saved ideas will appear here.") : "No matching ideas."}</p>}
             <ul className="space-y-2">
-                {ideas.map((idea) => (
+                {visibleIdeas.map((idea) => (
                     <li key={idea.id} className="quiet-box rounded-xl p-3 sm:p-4">
                         {editing === idea.id ? <SavedIdeaEditor
                             idea={idea}
@@ -33,11 +48,11 @@ export function SavedIdeasCard({ modal, act }: { modal: SavedModal; act: Act }) 
                             act={act}
                             close={() => setEditing(undefined)}
                         /> : <div className="space-y-2">
-                            <h3 className="font-medium break-words">{idea.title}</h3>
+                            <h3 className="font-medium break-words">{highlighted(idea.title, query)}</h3>
                             <p className={`text-xs font-mono ${muted}`}>
                                 {modal.projects.find(({ id }) => id === idea.projectId)?.name ?? "No project assigned"} · {idea.flowId && idea.flowId !== "feature-ui" ? idea.flowId : "UI Build"}
                             </p>
-                            {idea.prompt !== idea.title && <p className={`line-clamp-3 whitespace-pre-wrap break-words ${muted}`}>{idea.prompt}</p>}
+                            {idea.prompt !== idea.title && <p className={`line-clamp-3 whitespace-pre-wrap break-words ${muted}`}>{highlighted(idea.prompt, query)}</p>}
                             <div className="flex flex-wrap gap-2 text-xs font-mono">
                                 {idea.status === "archived" ? (
                                     <button type="button" className={quiet} onClick={() => act({ type: "savedIdeas.restore", id: idea.id })}>Restore</button>
