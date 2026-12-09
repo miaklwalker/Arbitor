@@ -20,6 +20,7 @@ export class TopologyRecorder {
             stageConfigs: view.stageConfigs,
             designModels: view.designModels,
             parallelNodes: view.parallelNodes,
+            workerCandidates: view.workerCandidates,
             workflowSteps: view.workflowSteps,
             lit: view.lit,
             status: view.status,

@@ -291,7 +291,7 @@ function ReplayPlayer({ featureId }: { featureId: string }) {
         previous.current = index;
         if (!adjacent || event.kind === "snapshot" || event.data.kind === "reset") {
             instance.reset();
-            instance.buildGraph(snapshot.stageConfigs, snapshot.parallelNodes, event.kind === "flow" && event.data.kind === "reset" ? ["idea"] : snapshot.lit, snapshot.workflowSteps);
+            instance.buildGraph(snapshot.stageConfigs, snapshot.parallelNodes, event.kind === "flow" && event.data.kind === "reset" ? ["idea"] : snapshot.lit, snapshot.workflowSteps, snapshot.workerCandidates);
         }
         if (!adjacent || event.kind !== "flow") return;
         const movement = event.data;

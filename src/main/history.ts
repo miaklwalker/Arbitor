@@ -14,6 +14,7 @@ const snapshotSchema = z.object({
     stageConfigs: z.object({ design: strings, spec: strings, verify: strings }),
     designModels: strings,
     parallelNodes: z.array(z.object({ id: z.string(), label: z.string() })),
+    workerCandidates: z.object({ test: strings, build: strings }).optional(),
     workflowSteps: z.array(z.object({
         id: z.string(), label: z.string(), stage: stageSchema,
         placement: z.enum(["before", "after"]), status: z.enum(["planned", "active", "done"]), oneTime: z.boolean().optional(),

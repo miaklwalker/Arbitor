@@ -1,5 +1,5 @@
 import type { FlowEvent, StageKey, TrackNode, WorkflowStepView } from "./contract.ts";
-import type { StageConfigs } from "./models.ts";
+import type { StageConfigs, WorkerTrack } from "./models.ts";
 
 export type HistoryWindow = 7 | 30 | 90;
 
@@ -54,6 +54,7 @@ export interface ReplaySnapshot {
     stageConfigs: StageConfigs;
     designModels: string[];
     parallelNodes: TrackNode[];
+    workerCandidates?: Record<WorkerTrack, string[]>;
     workflowSteps?: WorkflowStepView[];
     lit: string[];
     status: string;

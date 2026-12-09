@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Action, ModalView, SavedIdeaView } from "#shared/contract.ts";
 import { filterSavedIdeas, highlightMatches } from "./saved-ideas-filter.ts";
 
@@ -117,5 +117,46 @@ function SavedIdeaEditor({ idea, projects, act, close }: {
                 <button type="submit" className={`${quiet} selected-fill`} disabled={!title.trim() || !prompt.trim()}>Save changes</button>
             </div>
         </form>
+    );
+}
+
+export function CaptureIdea({ prompt, setPrompt, close }: {
+    prompt: string;
+    setPrompt: (prompt: string) => void;
+    close: () => void;
+}) {
+    const dialog = useRef<HTMLDialogElement>(null);
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState("");
+    useEffect(() => { dialog.current?.showModal(); }, []);
+
+    return (
+        <dialog ref={dialog} aria-labelledby="capture-idea-title" onCancel={(event) => {
+            event.preventDefault();
+            if (!saving) close();
+        }} className="modal-card m-auto w-[min(32rem,94vw)] rounded-2xl p-5 text-[var(--foreground)] backdrop:bg-black/40">
+            <form className="space-y-3 text-sm" onSubmit={async (event) => {
+                event.preventDefault();
+                if (saving || !prompt.trim()) return;
+                setSaving(true);
+                setError("");
+                try {
+                    await window.arbiter.act({ type: "savedIdeas.capture", prompt });
+                    setPrompt("");
+                    close();
+                } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                    setSaving(false);
+                }
+            }}>
+                <h2 id="capture-idea-title" className="font-medium">Save an idea for later</h2>
+                <textarea aria-label="Idea" placeholder="What would you like to try?" className={field} rows={5} value={prompt} onChange={(event) => setPrompt(event.currentTarget.value)} disabled={saving} />
+                {error && <p role="alert">{error}</p>}
+                <div className="flex justify-end gap-2 text-xs font-mono">
+                    <button type="button" className={quiet} disabled={saving} onClick={close}>Close</button>
+                    <button type="submit" className={`${quiet} selected-fill`} disabled={saving || !prompt.trim()}>Save idea</button>
+                </div>
+            </form>
+        </dialog>
     );
 }

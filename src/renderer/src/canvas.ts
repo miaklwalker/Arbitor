@@ -5,7 +5,7 @@
  * orchestrator's stage configs and tasks, and lights are sent when real work moves.
  */
 import type { StageKey, TrackNode, WorkflowStepView } from "#shared/contract.ts";
-import type { StageConfigs } from "#shared/models.ts";
+import type { StageConfigs, WorkerTrack } from "#shared/models.ts";
 import { nodePhase, rippleTelemetry } from "./active-nodes.ts";
 
 export const STAGES: Array<{ key: StageKey; title: string; x: number }> = [
@@ -160,8 +160,13 @@ export class StageCanvas {
 
     // ── graph ────────────────────────────────────────────────────────────────
 
-    /** v16 `buildGraph`, with the Build & Test column built from the real tasks. */
-    buildGraph(configs: StageConfigs, parallel: TrackNode[], lit: string[], workflowSteps: readonly WorkflowStepView[] = []): void {
+    buildGraph(
+        configs: StageConfigs,
+        parallel: TrackNode[],
+        lit: string[],
+        workflowSteps: readonly WorkflowStepView[] = [],
+        workerCandidates?: Record<WorkerTrack, string[]>,
+    ): void {
         const keep = new Map(this.nodes.map((n) => [n.id, n]));
         const inFlightEdges = new Set(this.activeLights.map((l) => `${l.edge.from}>${l.edge.to}`));
         const inFlightTargets = new Set([
@@ -183,7 +188,20 @@ export class StageCanvas {
         if (nodes[0]) nodes[0].lit = true;
         configs.design.forEach((m, i) => node(`d_${m.toLowerCase()}`, "design", 0.22, columnY(configs.design.length, i), m, configs.design.length === 1));
         configs.spec.forEach((m, i) => node(`s_${m.toLowerCase()}`, "spec", 0.4, columnY(configs.spec.length, i), m, configs.spec.length === 1));
-        parallel.forEach((p, i) => node(p.id, "parallel", 0.6, columnY(parallel.length, i), p.label, false));
+        for (const track of ["test", "build"] as const) {
+            const role = track === "test" ? "test" : "code";
+            const tasks = parallel.filter(({ id }) => id.startsWith(`p_${role}_`));
+            const used = new Set(tasks.map(({ label }) => label));
+            const candidates = (workerCandidates?.[track] ?? [])
+                .filter((model) => !used.has(`${model} · ${role}`))
+                .map((model) => ({ id: `candidate:${track}:${model}`, label: `${model} · ${track}` }));
+            const group = [...tasks, ...candidates];
+            const top = track === "test" ? 0.09 : 0.54;
+            group.forEach(({ id, label }, index) => {
+                const y = top + 0.39 * columnY(group.length, index);
+                node(id, "parallel", 0.6, y, label, false);
+            });
+        }
         configs.verify.forEach((m, i) => node(`v_${m.toLowerCase()}`, "verify", 0.79, columnY(configs.verify.length, i), `${m} · verify`, configs.verify.length === 1));
         node("review", "review", 0.94, 0.5, "", false);
 
@@ -938,6 +956,11 @@ export class StageCanvas {
                 ctx.textAlign = "center";
                 ctx.fillStyle = rgb(pal.fg, n.lit ? 0.85 : 0.66);
                 ctx.fillText(label, p.x, p.y + r + 15, this.cw * 0.16);
+            } else if (n.id.startsWith("candidate:")) {
+                ctx.font = "400 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+                ctx.textAlign = "center";
+                ctx.fillStyle = rgb(pal.fg, 0.55);
+                ctx.fillText(n.model, p.x, p.y + r + 11, this.cw * 0.16);
             } else if (n.lit && label) {
                 ctx.font = "400 13px ui-monospace, SFMono-Regular, Menlo, monospace";
                 ctx.textAlign = "center";

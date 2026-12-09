@@ -295,6 +295,12 @@ export class Orchestrator {
         const f = this.feature?.passed && (this.modal?.kind === "idea" || this.modal?.kind === "savedIdeas") ? null : this.feature;
         const projectId = this.currentProject()?.id;
         const stageConfigs = this.configuredStagePools(projectId);
+        const workers = f ? this.runWorkerModels(f) : this.workerModels;
+        const candidates = (track: WorkerTrack) => {
+            const fallback = DEFAULT_TRACKS[track];
+            return (workers[track] ?? [fallback, ...fallbacksFor(fallback)])
+                .filter((key) => !this.disabledProviders.has(modelByKey(key).provider));
+        };
         return {
             featureId: f?.id ?? null,
             stage: f?.stage ?? "idea",
@@ -307,6 +313,7 @@ export class Orchestrator {
                 build: this.workerModels.build ?? [DEFAULT_TRACKS.build, ...fallbacksFor(DEFAULT_TRACKS.build)],
                 test: this.workerModels.test ?? [DEFAULT_TRACKS.test, ...fallbacksFor(DEFAULT_TRACKS.test)],
             },
+            workerCandidates: { test: candidates("test"), build: candidates("build") },
             disabledProviders: [...this.disabledProviders],
             models: MODELS.map(({ key, provider }) => ({ key, provider })),
             designModels: f?.designModels.map(nodeId.design) ?? [],
@@ -588,6 +595,18 @@ export class Orchestrator {
     }
 
     private async actSavedIdeas(action: Extract<Action, { type: `savedIdeas.${string}` }>): Promise<void> {
+        if (action.type === "savedIdeas.capture") {
+            this.savedIdeas.create({ prompt: action.prompt, projectId: this.feature?.projectId ?? this.currentProject()?.id ?? null, flowId: "feature-ui" });
+            // Refresh the saved count if the run finished while the capture form was open.
+            if (this.modal?.kind === "idea") {
+                const savedCount = this.d.db.select({ total: count() }).from(t.savedIdeas).where(eq(t.savedIdeas.status, "saved")).get()?.total ?? 0;
+                this.modal = { ...this.modal, saved: false, savedCount };
+                this.push();
+            } else if (this.modal?.kind === "savedIdeas") {
+                this.showSavedIdeas();
+            }
+            return;
+        }
         if (this.moving || this.startingFeature) return;
         const onIntent = this.modal?.kind === "idea";
         if (onIntent && action.type === "savedIdeas.save") {

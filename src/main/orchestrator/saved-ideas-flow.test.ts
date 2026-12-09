@@ -22,10 +22,16 @@ it("parks and edits ideas without agents, then promotes a saved idea in its assi
         db.insert(t.settings).values({ key: "onboarding.completedAt", value: 1 }).run();
         const events: FlowEvent[] = [];
         const calls: { prompt: string }[] = [];
+        let signalDesigning!: () => void;
+        const designing = new Promise<void>((resolve) => { signalDesigning = resolve; });
+        let finishDesign!: () => void;
+        const designGate = new Promise<void>((resolve) => { finishDesign = resolve; });
         const orch = new Orchestrator({
             db,
             runtime: { run: async (call: { prompt: string }) => {
                 calls.push(call);
+                signalDesigning();
+                await designGate;
                 return { data: { prototypes: [{ name: "Quiet", pitch: "Simple", html: "<p>Quiet</p>" }] } };
             } } as unknown as OrchestratorDeps["runtime"],
             broker: new PermissionBroker(() => {}, () => {}), hub: new RunHub(() => {}),
@@ -62,10 +68,26 @@ it("parks and edits ideas without agents, then promotes a saved idea in its assi
         expect(calls).toEqual([]);
         await rm(localOnly);
 
-        await orch.act({ type: "savedIdeas.start", id });
+        const running = orch.act({ type: "savedIdeas.start", id });
+        await Promise.race([designing, running]);
+        try {
+            const before = orch.view();
+            expect(before.moving).toBe(true);
+            expect(before.featureId).toBeTruthy();
+            await orch.act({ type: "savedIdeas.capture", prompt: "Try keyboard shortcuts next" });
+            expect(orch.view()).toMatchObject({
+                featureId: before.featureId, moving: true, status: before.status, modal: before.modal,
+            });
+            expect(db.select().from(t.savedIdeas).all()).toContainEqual(expect.objectContaining({
+                status: "saved", prompt: "Try keyboard shortcuts next", projectId: "target",
+            }));
+        } finally {
+            finishDesign();
+            await running;
+        }
         const feature = db.select().from(t.features).get();
         expect(feature).toMatchObject({ projectId: "target", idea: "Improve settings\n\nNotes:\nGroup controls by purpose" });
-        expect(db.select().from(t.savedIdeas).get()).toMatchObject({ status: "promoted", promotedFeatureId: feature?.id });
+        expect(db.select().from(t.savedIdeas).all()).toContainEqual(expect.objectContaining({ id, status: "promoted", promotedFeatureId: feature?.id }));
         expect(orch.view().modal?.kind).toBe("design");
         expect(calls.some(({ prompt }) => prompt.includes("Group controls by purpose"))).toBe(true);
         await orch.act({ type: "savedIdeas.start", id });

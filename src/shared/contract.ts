@@ -200,6 +200,7 @@ export interface ViewState {
     modal: ModalView | null;
     stageConfigs: StageConfigs;
     workerModels: Record<WorkerTrack, string[]>;
+    workerCandidates: Record<WorkerTrack, string[]>;
     models: { key: string; provider: Provider }[];
     disabledProviders: Provider[];
     /** Design nodes taking part in this run (v16 `state.designModels`). */
@@ -247,6 +248,7 @@ export type FlowEvent =
 export type Action =
     | { type: "start"; prompt: string }
     | { type: "savedIdeas.save"; prompt: string }
+    | { type: "savedIdeas.capture"; prompt: string }
     | { type: "savedIdeas.open"; draft: string }
     | { type: "savedIdeas.close" }
     | { type: "savedIdeas.edit"; id: string; title: string; prompt: string; notes: string; projectId: string | null; flowId: string | null }

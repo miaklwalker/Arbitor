@@ -9,6 +9,7 @@ import { activeNodeIds, type NodeTimerState, reconcileNodeTimers, waitingNodeIds
 import { formatDuration, heldElapsedMs } from "./run-duration.ts";
 import { verifyLabel } from "./verify-view.ts";
 import { isWide, ModalBody } from "./modal.tsx";
+import { CaptureIdea } from "./saved-ideas.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
 
 import { STAGE_DESCRIPTIONS, ModelGroups } from "./stage-details.tsx";
@@ -18,6 +19,8 @@ export function App() {
     const [editingStageKey, setEditingStageKey] = useState<StageKey | null>(null);
     const [peeking, setPeeking] = useState(false);
     const [historyOpen, setHistoryOpen] = useState(false);
+    const [capturing, setCapturing] = useState(false);
+    const [ideaNote, setIdeaNote] = useState("");
     const [expandedPanel, setExpandedPanel] = useState<string>();
     const [inspecting, setInspecting] = useState<string | null>(null);
     const [now, setNow] = useState(() => Date.now());
@@ -113,7 +116,7 @@ export function App() {
         const offFlow = window.arbiter.onFlow((event) => {
             const v = latest.current.view;
             if (event.kind === "light") {
-                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, v.lit, v.workflowSteps);
+                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, v.lit, v.workflowSteps, v.workerCandidates);
                 sc.sendLight(event.pairs, null, event.duration);
             } else if (event.kind === "return") {
                 sc.returnToDesign(v?.designModels ?? [], () => {});
@@ -121,11 +124,11 @@ export function App() {
                 sc.sendBack(event.from, event.to, event.rewindTo);
             } else {
                 sc.reset();
-                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, ["idea"], v.workflowSteps);
+                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, ["idea"], v.workflowSteps, v.workerCandidates);
             }
         });
         if (latest.current.view) {
-            sc.buildGraph(latest.current.view.stageConfigs, latest.current.view.parallelNodes, latest.current.view.lit, latest.current.view.workflowSteps);
+            sc.buildGraph(latest.current.view.stageConfigs, latest.current.view.parallelNodes, latest.current.view.lit, latest.current.view.workflowSteps, latest.current.view.workerCandidates);
             setNodeTargets(sc.interactiveTargets());
         }
         return () => {
@@ -139,7 +142,7 @@ export function App() {
 
     useEffect(() => {
         if (!view) return;
-        stageCanvas.current?.buildGraph(view.stageConfigs, view.parallelNodes, view.lit, view.workflowSteps);
+        stageCanvas.current?.buildGraph(view.stageConfigs, view.parallelNodes, view.lit, view.workflowSteps, view.workerCandidates);
     }, [view]);
 
     // biome-ignore lint/correctness/useExhaustiveDependencies: refresh overlay targets when view or elapsed label width changes
@@ -186,7 +189,7 @@ export function App() {
     }, [view]);
 
     useEffect(() => {
-        if (!inspecting) return;
+        if (!inspecting || capturing || historyOpen) return;
         const onKeyDown = (event: KeyboardEvent) => {
             if (event.key === "Escape") {
                 event.preventDefault();
@@ -195,7 +198,7 @@ export function App() {
         };
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
-    }, [inspecting]);
+    }, [inspecting, capturing, historyOpen]);
 
     // A new modal always shows itself (v16 showCenteredModal resets peeking).
     const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}` : "";
@@ -207,7 +210,12 @@ export function App() {
     useEffect(() => setInspecting(null), [featureId]);
 
     const interrupt = Boolean(view?.permission || view?.specGap);
-    useEffect(() => { if (interrupt) setHistoryOpen(false); }, [interrupt]);
+    useEffect(() => {
+        if (interrupt) {
+            setHistoryOpen(false);
+            setCapturing(false);
+        }
+    }, [interrupt]);
     if (!view) return null;
     const hasModal = Boolean(view.modal || interrupt);
     const overlayHidden = !hasModal || peeking;
@@ -267,7 +275,10 @@ export function App() {
                         </details>
                     ) : null}
                     {!onboarding && !interrupt && (
-                        <button type="button" onClick={() => setHistoryOpen(true)} className="hover:text-[var(--foreground)] transition">Run history</button>
+                        <>
+                            <button type="button" onClick={() => setCapturing(true)} className="hover:text-[var(--foreground)] transition">Save an idea</button>
+                            <button type="button" onClick={() => setHistoryOpen(true)} className="hover:text-[var(--foreground)] transition">Run history</button>
+                        </>
                     )}
                     {view.iteration > 1 ? <span className="text-[var(--foreground)]">round {view.iteration}</span> : null}
                     {hasModal && !onboarding ? (
@@ -282,7 +293,7 @@ export function App() {
                     ) : null}
                     {view.featureId ? (
                         <button type="button" onClick={() => act({ type: "reset" })} className="hover:text-[var(--foreground)] transition">
-                            ↺ new idea
+                            Reset workflow
                         </button>
                     ) : null}
                 </div>
@@ -372,6 +383,7 @@ export function App() {
 
             <AgentStreams runs={view.agentRuns} />
             {historyOpen && !interrupt && <HistoryPanel close={() => setHistoryOpen(false)} />}
+            {capturing && !interrupt && <CaptureIdea prompt={ideaNote} setPrompt={setIdeaNote} close={() => setCapturing(false)} />}
         </>
     );
 }

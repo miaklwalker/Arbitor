@@ -166,19 +166,22 @@ function IdeaCard({ modal, act, workflowSteps }: { modal: Extract<ModalView, { k
 // ── Design Arena ─────────────────────────────────────────────────────────────
 
 function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design" }>; act: Act }) {
-    const count = modal.modelCount;
+    const [dismissed, setDismissed] = useState<string[]>([]);
+    const visible = modal.prototypes.filter((prototype) => !dismissed.includes(prototype.id));
+    const hiddenCount = modal.prototypes.length - visible.length;
     return (
         <div className="space-y-4">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <p className="text-xs font-mono text-[var(--muted-foreground)]">
-                    {count === 1 ? "1 model × 3 prototypes" : `${count} models × 3 prototypes (${modal.prototypes.length} options)`} — choose a direction:
+                    {visible.length} of {modal.prototypes.length} prototypes
                 </p>
+                {hiddenCount > 0 && <button type="button" className="rounded-full quiet-box px-3 py-1 text-xs font-mono" onClick={() => setDismissed([])}>Restore hidden ({hiddenCount})</button>}
                 {modal.revisionFeedback ? (
                     <span className="text-xs font-mono px-2.5 py-1 rounded-full quiet-box text-[var(--foreground)]">revision: "{modal.revisionFeedback}"</span>
                 ) : null}
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                {modal.prototypes.map((p) => (
+                {visible.map((p) => (
                     <div key={p.id} className="rounded-xl p-4 quiet-box flex flex-col justify-between space-y-3.5">
                         <div className="space-y-2.5">
                             <div className="flex items-center justify-between text-xs">
@@ -190,13 +193,18 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                                 <Mockup html={p.html} title={p.name} className="h-[clamp(12rem,28vh,18rem)]" />
                             </div>
                         </div>
-                        <button
-                            type="button"
-                            onClick={() => act({ type: "pickPrototype", id: p.id })}
-                            className="w-full py-1.5 rounded-lg quiet-box text-xs font-mono hover:bg-[var(--foreground)] hover:text-[var(--background)] transition"
-                        >
-                            Select {p.tag} →
-                        </button>
+                        <div className="flex gap-2">
+                            <button type="button" aria-label={`No, hide ${p.name}`} onClick={() => setDismissed((ids) => [...ids, p.id])} className="rounded-lg quiet-box px-3 py-1.5 text-xs font-mono">
+                                No
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => act({ type: "pickPrototype", id: p.id })}
+                                className="w-full py-1.5 rounded-lg quiet-box text-xs font-mono hover:bg-[var(--foreground)] hover:text-[var(--background)] transition"
+                            >
+                                Select {p.tag} →
+                            </button>
+                        </div>
                     </div>
                 ))}
             </div>
