@@ -917,6 +917,7 @@ export class Orchestrator {
                     schema: custom.length ? z.object({ workTypes: z.array(z.string().refine((key) => accepted.has(key))) }) : classifier.schema,
                     signal, writeScope: { patterns: [], outside: "deny" },
                 });
+                this.recordBackgroundUsage(f, "workType", model, result);
                 workTypes = [...new Set(result.data.workTypes)];
             } catch (error) {
                 if (!signal.aborted) this.d.log(`[orchestrator] Work-type tagging unavailable: ${String(error)}`);
@@ -1842,6 +1843,7 @@ export class Orchestrator {
                     prompt: `Review focus: ${step.instructions}\n\nSpec:\n${f.spec ?? ""}\n\nPatch:\n${patch.slice(0, 30_000)}`,
                     writeScope: { patterns: [], outside: "deny" }, signal,
                 });
+                this.recordBackgroundUsage(f, "advisory", modelKey, result);
                 if (signal.aborted) return;
                 f.workflowAdvisories = [...(f.workflowAdvisories ?? []), {
                     stepId: step.id, title: step.title, summary: result.text.trim().slice(0, 3000),
@@ -2007,6 +2009,21 @@ export class Orchestrator {
         }
     }
 
+    /** Tokens a background job spent. A failed write never discards the job's result. */
+    private recordBackgroundUsage(f: Checkpoint, metaRole: MetaRoleKey, modelKey: string, result: AgentResult<unknown>): void {
+        try {
+            this.d.db.insert(t.stageRuns).values({
+                id: randomUUID(), featureId: f.id, stage: "background",
+                role: this.metaModels[metaRole] === AUTO_META_MODEL ? `${metaRole}:auto` : metaRole,
+                modelKey, threadId: result.threadId || randomUUID(), sessionId: result.sessionId, status: "done",
+                inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
+                finishedAt: new Date(),
+            }).run();
+        } catch (error) {
+            this.d.log(`[orchestrator] Unable to record ${metaRole} usage: ${String(error)}`);
+        }
+    }
+
     private async runMeta<S extends z.ZodType>(
         f: Checkpoint, role: string, prompt: { system: string; prompt: string }, schema: S, metaRole: MetaRoleKey, model?: string,
     ): Promise<z.output<S> | undefined> {
@@ -2021,6 +2038,7 @@ export class Orchestrator {
                 cwd: await this.scratch(f, role), ...prompt, schema, signal,
                 writeScope: { patterns: [], outside: "deny" },
             });
+            this.recordBackgroundUsage(f, metaRole, modelKey, result);
             return signal.aborted ? undefined : result.data;
         } catch (error) {
             if (!signal.aborted) this.d.log(`[orchestrator] ${role} unavailable: ${String(error)}`);

@@ -1,6 +1,7 @@
-import { and, asc, count, desc, eq, exists, gte, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, exists, gte, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
-import type { FeatureHistoryEntry, FeatureRunSummary, HistoryOverview, ModelOutcomeStats, RunReplay } from "#shared/history.ts";
+import type { MetaRoleKey } from "#shared/contract.ts";
+import type { BackgroundUsage, FeatureHistoryEntry, FeatureRunSummary, HistoryOverview, ModelOutcomeStats, RunReplay } from "#shared/history.ts";
 import type { Db } from "./db/client.ts";
 import * as t from "./db/schema.ts";
 
@@ -49,13 +50,24 @@ export function loadHistoryOverview(db: Db, days?: unknown): HistoryOverview {
             stats.set(lookup, row);
         }
     }
+    const tokenSums = {
+        inputTokens: sql<number>`coalesce(sum(${t.stageRuns.inputTokens}), 0)`,
+        outputTokens: sql<number>`coalesce(sum(${t.stageRuns.outputTokens}), 0)`,
+    };
+    const startedInWindow = since === undefined ? undefined : gte(t.stageRuns.startedAt, new Date(since));
     const usage = db.select({
         projectId: t.features.projectId, stage: t.stageRuns.stage, modelKey: t.stageRuns.modelKey,
-        runs: count(), inputTokens: sql<number>`coalesce(sum(${t.stageRuns.inputTokens}), 0)`,
-        outputTokens: sql<number>`coalesce(sum(${t.stageRuns.outputTokens}), 0)`,
+        runs: count(), ...tokenSums,
     }).from(t.stageRuns).innerJoin(t.features, eq(t.stageRuns.featureId, t.features.id))
-        .where(since === undefined ? undefined : gte(t.stageRuns.startedAt, new Date(since)))
+        .where(and(ne(t.stageRuns.stage, "background"), startedInWindow))
         .groupBy(t.features.projectId, t.stageRuns.stage, t.stageRuns.modelKey).all();
+    const backgroundUsage: BackgroundUsage[] = db.select({
+        projectId: t.features.projectId, role: t.stageRuns.role, modelKey: t.stageRuns.modelKey,
+        runs: count(), ...tokenSums,
+    }).from(t.stageRuns).innerJoin(t.features, eq(t.stageRuns.featureId, t.features.id))
+        .where(and(eq(t.stageRuns.stage, "background"), startedInWindow))
+        .groupBy(t.features.projectId, t.stageRuns.role, t.stageRuns.modelKey).all()
+        .map(({ role, ...row }) => ({ ...row, role: role.replace(/:auto$/, "") as MetaRoleKey, auto: role.endsWith(":auto") }));
     const findings = db.select({ projectId: t.features.projectId, fault: t.verifyFindings.fault, count: count() })
         .from(t.verifyFindings).innerJoin(t.features, eq(t.verifyFindings.featureId, t.features.id))
         .where(since === undefined ? undefined : gte(t.verifyFindings.createdAt, new Date(since)))
@@ -64,15 +76,26 @@ export function loadHistoryOverview(db: Db, days?: unknown): HistoryOverview {
         id: t.features.id, label: t.features.idea, projectId: t.features.projectId,
         startedAt: t.features.createdAt, status: t.features.status,
     };
-    const entry = ({ label, startedAt, ...feature }: Omit<FeatureHistoryEntry, "startedAt"> & { startedAt: Date }): FeatureHistoryEntry => ({
-        ...feature, label: label.replace(/\s+/g, " ").trim().slice(0, 120), startedAt: startedAt.getTime(),
-    });
     const summaries = db.select(featureColumns).from(t.features)
-        .orderBy(desc(t.features.updatedAt), desc(t.features.createdAt), desc(t.features.id)).limit(100).all().map(entry);
+        .orderBy(desc(t.features.updatedAt), desc(t.features.createdAt), desc(t.features.id)).limit(100).all();
     const replays = db.select(featureColumns).from(t.features)
         .where(exists(db.select({ id: t.topologyEvents.id }).from(t.topologyEvents).where(eq(t.topologyEvents.featureId, t.features.id))))
-        .orderBy(desc(t.features.createdAt), desc(t.features.id)).limit(100).all().map(entry);
-    return { projects, modelOutcomes: [...stats.values()], usage, findings, summaries, replays, outcomesTruncated: outcomes.length > outcomeLimit };
+        .orderBy(desc(t.features.createdAt), desc(t.features.id)).limit(100).all();
+    // Whole-run totals: a card's footer covers the run, whatever the period.
+    const featureTokens = new Map(db.select({
+        id: t.stageRuns.featureId,
+        stageTokens: sql<number>`coalesce(sum(case when ${t.stageRuns.stage} != 'background' then coalesce(${t.stageRuns.inputTokens}, 0) + coalesce(${t.stageRuns.outputTokens}, 0) end), 0)`,
+        backgroundTokens: sql<number>`coalesce(sum(case when ${t.stageRuns.stage} = 'background' then coalesce(${t.stageRuns.inputTokens}, 0) + coalesce(${t.stageRuns.outputTokens}, 0) end), 0)`,
+    }).from(t.stageRuns).where(inArray(t.stageRuns.featureId, [...summaries, ...replays].map(({ id }) => id)))
+        .groupBy(t.stageRuns.featureId).all().map(({ id, ...tokens }) => [id, tokens]));
+    const entry = ({ label, startedAt, ...feature }: (typeof summaries)[number]): FeatureHistoryEntry => ({
+        ...feature, label: label.replace(/\s+/g, " ").trim().slice(0, 120), startedAt: startedAt.getTime(),
+        ...(featureTokens.get(feature.id) ?? { stageTokens: 0, backgroundTokens: 0 }),
+    });
+    return {
+        projects, modelOutcomes: [...stats.values()], usage, backgroundUsage, findings,
+        summaries: summaries.map(entry), replays: replays.map(entry), outcomesTruncated: outcomes.length > outcomeLimit,
+    };
 }
 
 const advisorySchema = z.object({ title: z.string(), summary: z.string() });
