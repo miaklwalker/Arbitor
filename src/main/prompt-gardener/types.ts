@@ -25,6 +25,11 @@ export interface ComparableRunOutcome {
     firstPassVerify: boolean;
     finalAccepted: boolean;
     verifyLoops: number;
+    /**
+     * How you reacted to this stage's work, 0 (rejected) to 1 (kept as is): your picks,
+     * No on prototype cards, and send-backs to the stage. Absent in older outcomes.
+     */
+    preference?: number;
     at: number;
 }
 
@@ -60,6 +65,9 @@ export interface VariantOutcomeStats {
     finalAcceptedCount: number;
     finalAcceptRate: number;
     meanVerifyLoops: number;
+    /** Runs that carried a preference score, and their mean (0 when none). */
+    preferenceRuns: number;
+    meanPreference: number;
 }
 
 export interface EvaluationEvidence {
@@ -70,6 +78,8 @@ export interface EvaluationEvidence {
     candidate: VariantOutcomeStats;
     firstPassVerifyDelta: number;
     finalAcceptDelta: number;
+    /** Change in your mean reaction; 0 unless both variants have preference scores. */
+    preferenceDelta: number;
 }
 
 export type TrialDecision = "promote-challenger" | "retire-challenger" | "keep-incumbent";

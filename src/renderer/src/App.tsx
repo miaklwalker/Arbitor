@@ -106,6 +106,7 @@ export function App() {
                     waitingNodeIds: v ? waitingNodeIds(v) : [],
                     nodeElapsed: latest.current.nodeElapsed,
                     verifyLabel: verifyLabel(v?.verify),
+                    ...(v?.routeWeights ? { routeWeights: v.routeWeights } : {}),
                 };
             },
             (key) => setEditingStageKey((cur) => (cur === key ? null : key)),

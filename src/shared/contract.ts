@@ -226,6 +226,11 @@ export interface ViewState {
     /** Design nodes taking part in this run (v16 `state.designModels`). */
     designModels: string[];
     parallelNodes: TrackNode[];
+    /**
+     * What routing has learned, per stage and model: the expected win rate, 0 to 1
+     * (unseen models sit at the prior, 2/3). The canvas draws resting lines by it.
+     */
+    routeWeights?: Partial<Record<"design" | "spec" | "build" | "test", Record<string, number>>>;
     workflowSteps: WorkflowStepView[];
     /** The verifier's loop per task: rounds so far, findings, and which tracks are fixing now. */
     verify: VerifyState;
@@ -276,7 +281,8 @@ export type Action =
     | { type: "savedIdeas.restore"; id: string }
     | { type: "savedIdeas.start"; id: string }
     | { type: "chooseProject" }
-    | { type: "pickPrototype"; id: string }
+    /** `rejected`: cards you said No to (and didn't restore) before picking. */
+    | { type: "pickPrototype"; id: string; rejected?: string[] }
     | { type: "lockBehavior"; optionId: string }
     | { type: "submitBehaviorAnswers"; answers: BehaviorAnswer[] }
     | { type: "pass" }

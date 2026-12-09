@@ -7,6 +7,7 @@
 import type { StageKey, TrackNode, WorkflowStepView } from "#shared/contract.ts";
 import type { StageConfigs, WorkerTrack } from "#shared/models.ts";
 import { nodePhase, rippleTelemetry } from "./active-nodes.ts";
+import { NEUTRAL_WEIGHT, restingLineStyle } from "./route-weights.ts";
 
 export const STAGES: Array<{ key: StageKey; title: string; x: number }> = [
     { key: "idea", title: "Idea", x: 0.06 },
@@ -33,7 +34,9 @@ function columnY(count: number, i: number): number {
 
 interface Mote { u: number; offset: number; phase: number; speed: number; r: number }
 interface WispMeta { phaseA: number; phaseB: number; motes: Mote[] }
-interface GraphNode { id: string; stage: StageKey; x: number; y: number; model: string; lit: boolean; current: boolean; pinned: boolean; revealAlpha: number; workflowStep?: WorkflowStepView; part?: string }
+/** The routing arm behind a model node: which stage's weights and which model. */
+type RouteKey = { stage: "design" | "spec" | "build" | "test"; model: string };
+interface GraphNode { id: string; stage: StageKey; x: number; y: number; model: string; lit: boolean; current: boolean; pinned: boolean; revealAlpha: number; workflowStep?: WorkflowStepView; part?: string; route?: RouteKey }
 interface Edge { from: string; to: string; progress: number; meta: WispMeta }
 interface Light { edge: Edge; startTime: number; duration: number; pos: { x: number; y: number } | null; wake: Array<{ x: number; y: number; vx: number; vy: number; r: number; a: number }>; onDone: (() => void) | null }
 type Palette = { fg: number[]; muted: number[]; card: number[]; border: number[]; isDark: boolean; silk: number[]; orb: number[]; core: number[] };
@@ -60,7 +63,10 @@ export interface CanvasInputs {
     nodeElapsed?: Record<string, string>;
     /** Quiet line under the verify node, e.g. "round 2/3". */
     verifyLabel: string | null;
+    /** Learned routing weights (0 to 1) per stage and model; resting lines are drawn by them. */
+    routeWeights?: Partial<Record<RouteKey["stage"], Record<string, number>>>;
 }
+
 
 // Strictly ONE cohesive line per connection — zero splitting vine strands!
 // Uses concentric soft-focus mist passes along the EXACT same gently breathing centerline,
@@ -188,8 +194,18 @@ export class StageCanvas {
 
         node("idea", "idea", 0.06, 0.51, "", true);
         if (nodes[0]) nodes[0].lit = true;
-        configs.design.forEach((m, i) => node(`d_${m.toLowerCase()}`, "design", 0.22, columnY(configs.design.length, i), m, configs.design.length === 1));
-        configs.spec.forEach((m, i) => node(`s_${m.toLowerCase()}`, "spec", 0.4, columnY(configs.spec.length, i), m, configs.spec.length === 1));
+        const route = (key: RouteKey) => {
+            const placed = nodes.at(-1);
+            if (placed) placed.route = key;
+        };
+        configs.design.forEach((m, i) => {
+            node(`d_${m.toLowerCase()}`, "design", 0.22, columnY(configs.design.length, i), m, configs.design.length === 1);
+            route({ stage: "design", model: m });
+        });
+        configs.spec.forEach((m, i) => {
+            node(`s_${m.toLowerCase()}`, "spec", 0.4, columnY(configs.spec.length, i), m, configs.spec.length === 1);
+            route({ stage: "spec", model: m });
+        });
         const headings: Array<{ label: string; ids: string[] }> = [];
         for (const track of ["test", "build"] as const) {
             const role = track === "test" ? "test" : "code";
@@ -200,11 +216,13 @@ export class StageCanvas {
                 .map((model) => ({ id: `candidate:${track}:${model}`, label: `${model} · ${track}` }));
             const group = [...tasks, ...candidates];
             const top = track === "test" ? 0.09 : 0.54;
-            group.forEach(({ id, label, part }, index) => {
+            group.forEach(({ id, label, part, model }, index) => {
                 const y = top + 0.39 * columnY(group.length, index);
                 node(id, "parallel", 0.6, y, label, false);
                 const placed = nodes.at(-1);
                 if (placed && part) placed.part = part;
+                const key = model ?? (id.startsWith("candidate:") ? id.split(":")[2] : label.split(" · ")[0]);
+                if (key) route({ stage: track, model: key });
             });
             if (group.length) headings.push({ label: track.toUpperCase(), ids: group.map(({ id }) => id) });
         }
@@ -729,7 +747,7 @@ export class StageCanvas {
 
     private readonly animationLoop = (now: number) => {
         const ctx = this.ctx;
-        const { stage, editingStageKey, designModels, selectedNodeId, activeNodeIds, waitingNodeIds, nodeElapsed, verifyLabel } = this.inputs();
+        const { stage, editingStageKey, designModels, selectedNodeId, activeNodeIds, waitingNodeIds, nodeElapsed, verifyLabel, routeWeights } = this.inputs();
         this.frameTick++;
         this.capsuleRects.clear();
         let targetsDirty = false;
@@ -757,7 +775,9 @@ export class StageCanvas {
             ctx.fillText(heading.label, 0.6 * this.cw, Math.max(40, topY - 22));
         }
 
-        // 2. Unlit routes stay virtually invisible (subtle 2.5% guide) so only the chosen single line shines
+        // 2. Resting routes carry the learned weights, like a neural network: a connection
+        //    into (or out of) a model routing favours is thicker. Lit and travelling lines stay as they are.
+        const weightOf = (n: GraphNode) => (n.route ? routeWeights?.[n.route.stage]?.[n.route.model] ?? (routeWeights ? NEUTRAL_WEIGHT : undefined) : undefined);
         this.edges.forEach((e) => {
             if (e.progress > 0) return;
             const a = this.find(e.from);
@@ -766,11 +786,12 @@ export class StageCanvas {
             const p0 = this.ptOf(a);
             const p3 = this.ptOf(b);
             const dx = (p3.x - p0.x) * 0.5;
+            const style = restingLineStyle(weightOf(b) ?? weightOf(a));
             ctx.beginPath();
             ctx.moveTo(p0.x, p0.y);
             ctx.bezierCurveTo(p0.x + dx, p0.y, p3.x - dx, p3.y, p3.x, p3.y);
-            ctx.strokeStyle = rgb(pal.silk, 0.025);
-            ctx.lineWidth = 0.7;
+            ctx.strokeStyle = rgb(pal.silk, style.alpha);
+            ctx.lineWidth = style.width;
             ctx.stroke();
         });
 

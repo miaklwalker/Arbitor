@@ -180,12 +180,8 @@ it("routes feedback across stages and runs another revision in the same feature"
             ],
         });
         expect(calls.at(-1)?.role).toBe("review-choices");
-        expect(observations).toEqual(expect.arrayContaining([
-            expect.objectContaining({ stage: "design", outcome: "win", modelKey: "Hydrogen" }),
-            expect.objectContaining({ stage: "build", outcome: "win", modelKey: "Hydrogen" }),
-            expect.objectContaining({ stage: "test", outcome: "win", modelKey: "Sonnet" }),
-        ]));
-        expect(observations.some(({ stage, outcome }) => (stage === "build" || stage === "test") && outcome === "loss")).toBe(false);
+        // Only explicit choices move routing: a one-model arena pick, passing verify and merging credit no model.
+        expect(observations.filter(({ stage }) => stage === "design" || stage === "build" || stage === "test")).toEqual([]);
         const behavior = calls.find(({ role }) => role === "behavior");
         expect(behavior?.prompt).toContain("Chosen design direction");
         expect(behavior?.prompt).not.toContain(repo);

@@ -91,6 +91,24 @@ function scopeClash(parts: ReadonlyArray<{ files: readonly string[]; testFiles: 
     return undefined;
 }
 
+export interface Reactions {
+    sentBackTo: Set<string>;
+    pick?: { shown: number; rejected: number } | undefined;
+}
+
+/**
+ * How you reacted to a stage's work in one run, 0 to 1: sending work back to
+ * the stage scores 0; for Design, the share of prototypes you didn't say No to.
+ */
+export function preferenceFor(stage: TunableStage, reactions: Reactions): { preference?: number } {
+    const target = stage === "design" ? "design" : stage === "spec" ? "spec" : "parallel";
+    if (reactions.sentBackTo.has(target)) return { preference: 0 };
+    if (stage !== "design") return { preference: 1 };
+    const pick = reactions.pick;
+    if (!pick?.shown) return {};
+    return { preference: 1 - pick.rejected / pick.shown };
+}
+
 interface TaskState {
     id: string;
     title: string;
@@ -256,6 +274,8 @@ export class Orchestrator {
 
     /** modelKey → when its usage limit resets (ms). */
     private readonly limited = new Map<string, number>();
+    /** Learned weights for the canvas, by routing context; cleared whenever evidence is recorded. */
+    private weightCache = new Map<string, ViewState["routeWeights"]>();
 
     async init(): Promise<void> {
         this.seedCalibrationTaste();
@@ -343,6 +363,7 @@ export class Orchestrator {
             models: MODELS.map(({ key, provider }) => ({ key, provider })),
             designModels: f?.designModels.map(nodeId.design) ?? [],
             parallelNodes: f ? this.parallelNodes(f) : [],
+            ...this.routeWeights(f, projectId, stageConfigs, candidates),
             workflowSteps: this.canvasWorkflowSteps(f, projectId, stageConfigs),
             verify: f ? this.verifyState(f) : { tasks: [], rounds: [] },
             lit: f?.lit ?? ["idea"],
@@ -351,6 +372,34 @@ export class Orchestrator {
             specGap: this.clarifications.current(),
             agentRuns: this.d.hub.refs(),
         };
+    }
+
+    /** What routing has learned about every model the canvas can show, for the run's project and work types. */
+    private routeWeights(f: Checkpoint | null, projectId: string | undefined, stageConfigs: StageConfigs, candidates: (track: WorkerTrack) => string[]): Pick<ViewState, "routeWeights"> {
+        const router = this.d.modelRouter;
+        const project = f?.projectId ?? projectId;
+        if (!router?.weights || !project) return {};
+        const workTypes = f?.workTypes ?? [];
+        const pools: Record<LearningStage, string[]> = {
+            design: [...stageConfigs.design, ...(f?.designModels ?? [])],
+            spec: [...stageConfigs.spec, ...(f?.specModel ? [f.specModel] : [])],
+            build: [...candidates("build"), ...(f?.tasks.map((task) => task.buildModel) ?? [])],
+            test: [...candidates("test"), ...(f?.tasks.map((task) => task.testModel) ?? [])],
+        };
+        const key = JSON.stringify([project, workTypes, pools]);
+        const cached = this.weightCache.get(key);
+        if (cached) return { routeWeights: cached };
+        try {
+            const weights: NonNullable<ViewState["routeWeights"]> = {};
+            for (const stage of ["design", "spec", "build", "test"] as const) {
+                weights[stage] = router.weights({ projectId: project, workTypes, stage }, pools[stage]);
+            }
+            this.weightCache.set(key, weights);
+            return { routeWeights: weights };
+        } catch (error) {
+            this.d.log(`[orchestrator] Could not read routing weights: ${String(error)}`);
+            return {};
+        }
     }
 
     push(): void {
@@ -371,7 +420,7 @@ export class Orchestrator {
                 await this.chooseProject();
                 return this.showIdea();
             case "pickPrototype":
-                return this.pickPrototype(action.id);
+                return this.pickPrototype(action.id, action.rejected ?? []);
             case "lockBehavior":
                 return this.lockBehavior(action.optionId);
             case "submitBehaviorAnswers":
@@ -904,17 +953,25 @@ export class Orchestrator {
         this.push();
     }
 
-    private async pickPrototype(protoId: string): Promise<void> {
+    private async pickPrototype(protoId: string, rejectedIds: readonly string[] = []): Promise<void> {
         const f = this.need();
         if (this.moving || f.stage !== "design") return;
         const proto = f.prototypes.find((p) => p.id === protoId);
         if (!proto) return;
         f.pickedProtoId = protoId;
-        this.decision(f, "design", "pick-prototype", { protoId, name: proto.name, modelKey: proto.modelKey, iteration: f.iteration, shown: f.prototypes.map((p) => ({ id: p.id, modelKey: p.modelKey, name: p.name })) });
-        const offered = [...new Set(f.prototypes.map(({ modelKey }) => modelKey))];
-        this.observe(f, "design", "prototype-pick", offered.map((modelKey) => ({
-            modelKey, outcome: modelKey === proto.modelKey ? "win" : "loss",
-        })));
+        const rejected = f.prototypes.filter((p) => p.id !== protoId && rejectedIds.includes(p.id));
+        this.decision(f, "design", "pick-prototype", {
+            protoId, name: proto.name, pitch: proto.pitch, modelKey: proto.modelKey, iteration: f.iteration,
+            shown: f.prototypes.map((p) => ({ id: p.id, modelKey: p.modelKey, name: p.name })),
+            // Cards you said No to: taste evidence for what you don't want.
+            rejected: rejected.map((p) => ({ id: p.id, modelKey: p.modelKey, name: p.name, pitch: p.pitch })),
+        });
+        // Only explicit choices move routing: a pick against another model is a win; a No is a loss
+        // (once per model, never for the model you picked); cards you left alone count for nothing.
+        const offered = new Set(f.prototypes.map(({ modelKey }) => modelKey));
+        if (offered.size > 1) this.observe(f, "design", "prototype-pick", [{ modelKey: proto.modelKey, outcome: "win" }]);
+        const refused = [...new Set(rejected.map(({ modelKey }) => modelKey))].filter((key) => key !== proto.modelKey);
+        this.observe(f, "design", "prototype-reject", refused.map((modelKey) => ({ modelKey, outcome: "loss" as const })));
         f.specModel = this.rankModels(f, "spec", this.runStageConfigs(f).spec)[0] ?? "Hydrogen";
         f.stage = "spec";
         this.working("routing chosen prototype to behavior spec");
@@ -1044,16 +1101,18 @@ export class Orchestrator {
             const planningDir = await gitOps.addPlanningWorktree(f.repo, `${f.id}-split`, base);
             const targets = upstreamTargets(f, "split");
             let split: AgentResult<z.output<typeof P.splitSchema>>;
+            const splitPrompt = P.splitPrompt({
+                idea: f.idea, spec: f.spec ?? "", repo: planningDir, targets,
+                ...(f.buildFeedback ? { feedback: f.buildFeedback } : {}),
+                ...(kept.length ? { done: kept.map(({ title, description, files, testFiles }) => ({ title, description, files, testFiles })) } : {}),
+            });
+            const splitCall = { ...splitPrompt, system: withTasteGuidance(splitPrompt.system, this.tasteNotes(f)) };
             try {
                 if (signal.aborted) return;
                 split = await this.routed(DEFAULT_TRACKS.split, fallbacksFor(DEFAULT_TRACKS.split), (key) =>
                     this.runHandoff(f, "split", {
                         featureId: f.id, role: "split", label: `${key} · split`, modelKey: key, cwd: planningDir,
-                        ...P.splitPrompt({
-                            idea: f.idea, spec: f.spec ?? "", repo: planningDir, targets,
-                            ...(f.buildFeedback ? { feedback: f.buildFeedback } : {}),
-                            ...(kept.length ? { done: kept.map(({ title, description, files, testFiles }) => ({ title, description, files, testFiles })) } : {}),
-                        }),
+                        ...splitCall,
                         schema: P.splitSchema, signal, writeScope: { patterns: [], outside: "deny" },
                     }),
                 );
@@ -1246,7 +1305,7 @@ export class Orchestrator {
             task.fixing = [];
             const verdict = await this.verifyTask(f, task, signal);
             const round = (task.rounds?.length ?? 0) + 1;
-            this.observeTaskVerdict(f, task, `task-${task.id}-round-${round}`, verdict, round === 1);
+            this.observeTaskVerdict(f, task, `task-${task.id}-round-${round}`, verdict);
             task.rounds = [...(task.rounds ?? []), this.round(task.id, task.title, round, verdict)];
             this.checkpoint();
             this.push();
@@ -1343,6 +1402,7 @@ export class Orchestrator {
         outcome: "win" | "loss";
     }[]): void {
         if (!this.d.modelRouter || !outcomes.length) return;
+        this.weightCache.clear();
         const context = this.routingContext(f, stage);
         const at = Date.now();
         try {
@@ -1358,12 +1418,12 @@ export class Orchestrator {
     private observeTaskVerdict(f: Checkpoint, task: TaskState, event: string, verdict: {
         verdict: "pass" | "fail";
         findings: readonly { fault: string }[];
-    }, firstPass: boolean): void {
+    }): void {
+        // Passing is the expected outcome, not a preference, so only a fault the verifier pins on a worker counts.
         for (const [track, modelKey, fault] of [
             ["build", task.buildModel, "code"],
             ["test", task.testModel, "test"],
         ] as const) {
-            if (verdict.verdict === "pass" && firstPass) this.observe(f, track, event, [{ modelKey, outcome: "win" }]);
             if (verdict.verdict === "fail" && verdict.findings.some((finding) => finding.fault === fault)) {
                 this.observe(f, track, event, [{ modelKey, outcome: "loss" }]);
             }
@@ -1388,7 +1448,7 @@ export class Orchestrator {
                 this.push();
             }
             return this.runHandoff(f, "build", {
-                featureId: f.id, role: `build:${task.id}`, label: `${key} · code`, modelKey: key, cwd: dir, system, prompt,
+                featureId: f.id, role: `build:${task.id}`, label: `${key} · code`, modelKey: key, cwd: dir, system: withTasteGuidance(system, this.tasteNotes(f)), prompt,
                 writeScope: { patterns: task.files, outside: "ask" },
                 ...(task.buildSession ? { resumeSessionId: task.buildSession } : {}), signal,
             });
@@ -1409,7 +1469,7 @@ export class Orchestrator {
                 this.push();
             }
             return this.runHandoff(f, "test", {
-                featureId: f.id, role: `test:${task.id}`, label: `${key} · test`, modelKey: key, cwd: dir, system, prompt,
+                featureId: f.id, role: `test:${task.id}`, label: `${key} · test`, modelKey: key, cwd: dir, system: withTasteGuidance(system, this.tasteNotes(f)), prompt,
                 writeScope: { patterns: task.testFiles, outside: "deny" },
                 ...(task.testSession ? { resumeSessionId: task.testSession } : {}), signal,
             });
@@ -1775,6 +1835,21 @@ export class Orchestrator {
         return (this.getSetting(`promptExperiments:${projectId}`) as PromptExperiments | undefined) ?? { stages: {}, lastAttemptAt: 0 };
     }
 
+    /** Your recorded reactions to one run: where you sent work back, and your prototype picks. */
+    private reactions(featureId: string): Reactions {
+        const rows = this.d.db.select({ kind: t.decisions.kind, data: t.decisions.data }).from(t.decisions)
+            .where(and(eq(t.decisions.featureId, featureId), inArray(t.decisions.kind, ["send-back", "pick-prototype"])))
+            .orderBy(asc(t.decisions.createdAt)).all();
+        const sentBackTo = new Set<string>();
+        let pick: Reactions["pick"];
+        for (const row of rows) {
+            const data = row.data as { target?: string; shown?: unknown[]; rejected?: unknown[] } | null;
+            if (row.kind === "send-back" && data?.target) sentBackTo.add(data.target);
+            if (row.kind === "pick-prototype") pick = { shown: data?.shown?.length ?? 0, rejected: data?.rejected?.length ?? 0 };
+        }
+        return { sentBackTo, pick };
+    }
+
     private async tendPrompts(f: Checkpoint): Promise<void> {
         if (!this.d.enableEvolution || this.feature !== f) return;
         const key = `promptExperiments:${f.projectId}`;
@@ -1790,6 +1865,7 @@ export class Orchestrator {
                 // Early abandonment gives too little evidence to compare prompt quality.
                 if (!rounds.length) continue;
                 const firstPassVerify = run.iteration === 1 && rounds.every((round) => round.round === 1 && round.verdict === "pass");
+                const reactions = this.reactions(run.id);
                 for (const stage of tunableStages) {
                     const trial = run.promptTrials[stage];
                     if (!trial?.models.length) continue;
@@ -1803,6 +1879,7 @@ export class Orchestrator {
                         runId: `${run.id}:${stage}`, featureId: run.id, stage, promptVariantId: trial.variant.id,
                         modelKey: actualModel, workTypes: run.workTypes ?? [], firstPassVerify,
                         finalAccepted: row.status === "merged", verifyLoops: rounds.filter(({ verdict }) => verdict === "fail").length,
+                        ...preferenceFor(stage, reactions),
                         at: row.updatedAt?.getTime() ?? 0,
                     });
                 }
@@ -2036,14 +2113,8 @@ export class Orchestrator {
         f.passed = true;
         f.evolutionPending = this.d.enableEvolution;
         f.merged = `${f.featureBranch} → ${f.baseBranch}`;
+        // Merging credits no model: every model in the run took part, so it says nothing about which you prefer.
         this.decision(f, "review", "pass", { iteration: f.iteration });
-        const design = f.prototypes.find(({ id }) => id === f.pickedProtoId);
-        if (design) this.observe(f, "design", "review-pass", [{ modelKey: design.modelKey, outcome: "win" }]);
-        if (f.specModel) this.observe(f, "spec", "review-pass", [{ modelKey: f.specModel, outcome: "win" }]);
-        for (const task of f.tasks) {
-            this.observe(f, "build", `review-pass-${task.id}`, [{ modelKey: task.buildModel, outcome: "win" }]);
-            this.observe(f, "test", `review-pass-${task.id}`, [{ modelKey: task.testModel, outcome: "win" }]);
-        }
         this.d.db.update(t.features).set({ status: "merged", stage: "review", checkpoint: f, updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
         this.lastPrompt = "";
         this.d.emitFlow({ kind: "reset" });

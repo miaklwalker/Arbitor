@@ -202,7 +202,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                             </button>
                             <button
                                 type="button"
-                                onClick={() => act({ type: "pickPrototype", id: p.id })}
+                                onClick={() => act({ type: "pickPrototype", id: p.id, ...(dismissed.length ? { rejected: dismissed } : {}) })}
                                 className="w-full py-1.5 rounded-lg quiet-box text-xs font-mono hover:bg-[var(--foreground)] hover:text-[var(--background)] transition"
                             >
                                 Select {p.tag} →

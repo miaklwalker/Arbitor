@@ -55,9 +55,9 @@ export function evaluatePromptTrial(input: EvaluateTrialInput): TrialEvaluationR
         };
     }
 
-    const { firstPassVerifyDelta, finalAcceptDelta } = evidence;
+    const { firstPassVerifyDelta, finalAcceptDelta, preferenceDelta } = evidence;
 
-    if (firstPassVerifyDelta <= -cfg.rollbackMaxDrop || finalAcceptDelta <= -cfg.rollbackMaxDrop) {
+    if (firstPassVerifyDelta <= -cfg.rollbackMaxDrop || finalAcceptDelta <= -cfg.rollbackMaxDrop || preferenceDelta <= -cfg.rollbackMaxDrop) {
         return {
             decision: "retire-challenger",
             reason: "challenger-regression",
@@ -66,9 +66,11 @@ export function evaluatePromptTrial(input: EvaluateTrialInput): TrialEvaluationR
         };
     }
 
-    const lifted = firstPassVerifyDelta >= cfg.promoteMinLift || finalAcceptDelta >= cfg.promoteMinLift;
+    // Your reactions count as much as verification: a variant you like more can win on that alone.
+    const lifted = firstPassVerifyDelta >= cfg.promoteMinLift || finalAcceptDelta >= cfg.promoteMinLift || preferenceDelta >= cfg.promoteMinLift;
     const withinTolerance =
-        firstPassVerifyDelta >= -cfg.promoteMaxRegression && finalAcceptDelta >= -cfg.promoteMaxRegression;
+        firstPassVerifyDelta >= -cfg.promoteMaxRegression && finalAcceptDelta >= -cfg.promoteMaxRegression &&
+        preferenceDelta >= -cfg.promoteMaxRegression;
 
     if (lifted && withinTolerance) {
         return {
@@ -118,7 +120,8 @@ export function evaluateActivePromptRollback(input: EvaluateRollbackInput): Roll
 
     if (
         evidence.firstPassVerifyDelta <= -cfg.rollbackMaxDrop ||
-        evidence.finalAcceptDelta <= -cfg.rollbackMaxDrop
+        evidence.finalAcceptDelta <= -cfg.rollbackMaxDrop ||
+        evidence.preferenceDelta <= -cfg.rollbackMaxDrop
     ) {
         return {
             decision: "rollback-to-parent",
@@ -193,6 +196,9 @@ function buildEvidence(
         candidate: candidateStats,
         firstPassVerifyDelta: candidateStats.firstPassVerifyRate - incumbentStats.firstPassVerifyRate,
         finalAcceptDelta: candidateStats.finalAcceptRate - incumbentStats.finalAcceptRate,
+        preferenceDelta: incumbentStats.preferenceRuns && candidateStats.preferenceRuns
+            ? candidateStats.meanPreference - incumbentStats.meanPreference
+            : 0,
     };
 }
 
@@ -206,16 +212,24 @@ function summarizeStats(variantId: string, runs: readonly ComparableRunOutcome[]
             finalAcceptedCount: 0,
             finalAcceptRate: 0,
             meanVerifyLoops: 0,
+            preferenceRuns: 0,
+            meanPreference: 0,
         };
     }
 
     let firstPassVerifyCount = 0;
     let finalAcceptedCount = 0;
     let totalLoops = 0;
+    let preferenceRuns = 0;
+    let preferenceSum = 0;
     for (const run of runs) {
         if (run.firstPassVerify) firstPassVerifyCount++;
         if (run.finalAccepted) finalAcceptedCount++;
         totalLoops += run.verifyLoops;
+        if (run.preference !== undefined && Number.isFinite(run.preference)) {
+            preferenceRuns++;
+            preferenceSum += Math.min(1, Math.max(0, run.preference));
+        }
     }
 
     return {
@@ -226,5 +240,7 @@ function summarizeStats(variantId: string, runs: readonly ComparableRunOutcome[]
         finalAcceptedCount,
         finalAcceptRate: finalAcceptedCount / runs.length,
         meanVerifyLoops: totalLoops / runs.length,
+        preferenceRuns,
+        meanPreference: preferenceRuns ? preferenceSum / preferenceRuns : 0,
     };
 }

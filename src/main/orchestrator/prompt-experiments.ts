@@ -5,6 +5,13 @@ import {
 } from "../prompt-gardener/index.ts";
 
 export const tunableStages = ["design", "spec", "split", "build", "test"] as const;
+
+/**
+ * Arbiter has one user, so the gardener moves sooner than the library defaults:
+ * a first proposal after 3 merged runs, judged after 4 runs on each variant.
+ * Rollback still guards against a variant that does worse.
+ */
+export const GARDENER_THRESHOLDS = { ...DEFAULT_GARDENER_THRESHOLDS, cadenceRuns: 3, minComparableRunsPerVariant: 4 } as const;
 export type TunableStage = typeof tunableStages[number];
 
 export interface PromptExperiment {
@@ -44,16 +51,16 @@ Follow the original stage instructions, scopes, required outputs, and verificati
 
 export function evaluateExperiment(experiment: PromptExperiment, outcomes: readonly ComparableRunOutcome[]): PromptExperiment {
     const { active, challenger, parent } = experiment;
-    if (parent && evaluateActivePromptRollback({ active, parent, outcomes }).decision === "rollback-to-parent") {
+    if (parent && evaluateActivePromptRollback({ active, parent, outcomes, thresholds: GARDENER_THRESHOLDS }).decision === "rollback-to-parent") {
         return { active: { ...parent, status: "active" } };
     }
     if (!challenger) return experiment;
-    const trial = evaluatePromptTrial({ incumbent: active, challenger, outcomes, autoPromote: true });
+    const trial = evaluatePromptTrial({ incumbent: active, challenger, outcomes, autoPromote: true, thresholds: GARDENER_THRESHOLDS });
     if (trial.decision === "promote-challenger") return { active: { ...challenger, status: "active" }, parent: active };
     if (trial.decision === "retire-challenger") return { active, parent };
     return experiment;
 }
 
 export function gardenerDue(state: PromptExperiments, completed: number): boolean {
-    return completed >= state.lastAttemptAt + DEFAULT_GARDENER_THRESHOLDS.cadenceRuns;
+    return completed >= state.lastAttemptAt + GARDENER_THRESHOLDS.cadenceRuns;
 }

@@ -36,77 +36,81 @@ export function createModelRouter(db: Db, options: ModelRouterOptions = {}): Mod
 
     const random = options.random ?? (options.seed !== undefined ? mulberry32(options.seed) : Math.random);
 
+    /** Each arm's Beta posterior: the prior plus capped global and weighted project evidence. */
+    function posteriors(context: RoutingContext, unique: readonly string[]): Array<{ arm: string; alpha: number; beta: number }> {
+        const tags = normalizeWorkTypes(context.workTypes);
+        const queryWorkTypes = tags.length > 0 ? tags : [STAGE_WORK_TYPE];
+        const pScope = projectScope(context.projectId);
+
+        const rows = db
+            .select()
+            .from(banditArms)
+            .where(
+                and(
+                    eq(banditArms.stage, context.stage),
+                    inArray(banditArms.scope, [GLOBAL_SCOPE, pScope]),
+                    inArray(banditArms.workType, queryWorkTypes),
+                    inArray(banditArms.arm, unique),
+                ),
+            )
+            .all();
+
+        const refTime = referenceTime(rows, options.now);
+        const byKey = new Map<string, { alpha: number; beta: number }>();
+
+        for (const row of rows) {
+            const factor = decayFactor(Math.max(0, refTime - row.lastUpdated), halfLifeMs);
+            byKey.set(armMapKey(row.scope, row.workType, row.arm), {
+                alpha: row.alpha * factor,
+                beta: row.beta * factor,
+            });
+        }
+
+        return unique.map((arm) => {
+            let gAlpha = 0;
+            let gBeta = 0;
+            let pAlpha = 0;
+            let pBeta = 0;
+
+            for (const wt of queryWorkTypes) {
+                const g = byKey.get(armMapKey(GLOBAL_SCOPE, wt, arm));
+                if (g) {
+                    gAlpha += g.alpha;
+                    gBeta += g.beta;
+                }
+                const p = byKey.get(armMapKey(pScope, wt, arm));
+                if (p) {
+                    pAlpha += p.alpha;
+                    pBeta += p.beta;
+                }
+            }
+
+            // Average across multiple requested work types so multi-tag tasks don't inflate precision.
+            gAlpha /= queryWorkTypes.length;
+            gBeta /= queryWorkTypes.length;
+            pAlpha /= queryWorkTypes.length;
+            pBeta /= queryWorkTypes.length;
+
+            const cappedGlobal = capEvidence(gAlpha, gBeta, GLOBAL_EVIDENCE_CAP);
+            const alpha = ALPHA_PRIOR + cappedGlobal.alpha + PROJECT_EVIDENCE_WEIGHT * pAlpha;
+            const beta = BETA_PRIOR + cappedGlobal.beta + PROJECT_EVIDENCE_WEIGHT * pBeta;
+            return { arm, alpha, beta };
+        });
+    }
+
     return {
         rank(context: RoutingContext, candidates: readonly string[]): string[] {
             const unique = dedupe(candidates);
             if (unique.length <= 1) return unique;
-
-            const tags = normalizeWorkTypes(context.workTypes);
-            const queryWorkTypes = tags.length > 0 ? tags : [STAGE_WORK_TYPE];
-            const pScope = projectScope(context.projectId);
-
-            const rows = db
-                .select()
-                .from(banditArms)
-                .where(
-                    and(
-                        eq(banditArms.stage, context.stage),
-                        inArray(banditArms.scope, [GLOBAL_SCOPE, pScope]),
-                        inArray(banditArms.workType, queryWorkTypes),
-                        inArray(banditArms.arm, unique),
-                    ),
-                )
-                .all();
-
-            const refTime = referenceTime(rows, options.now);
-            const byKey = new Map<string, { alpha: number; beta: number }>();
-
-            for (const row of rows) {
-                const factor = decayFactor(Math.max(0, refTime - row.lastUpdated), halfLifeMs);
-                byKey.set(armMapKey(row.scope, row.workType, row.arm), {
-                    alpha: row.alpha * factor,
-                    beta: row.beta * factor,
-                });
-            }
-
-            const scored = unique.map((arm, index) => {
-                let gAlpha = 0;
-                let gBeta = 0;
-                let pAlpha = 0;
-                let pBeta = 0;
-
-                for (const wt of queryWorkTypes) {
-                    const g = byKey.get(armMapKey(GLOBAL_SCOPE, wt, arm));
-                    if (g) {
-                        gAlpha += g.alpha;
-                        gBeta += g.beta;
-                    }
-                    const p = byKey.get(armMapKey(pScope, wt, arm));
-                    if (p) {
-                        pAlpha += p.alpha;
-                        pBeta += p.beta;
-                    }
-                }
-
-                // Average across multiple requested work types so multi-tag tasks don't inflate precision.
-                gAlpha /= queryWorkTypes.length;
-                gBeta /= queryWorkTypes.length;
-                pAlpha /= queryWorkTypes.length;
-                pBeta /= queryWorkTypes.length;
-
-                const cappedGlobal = capEvidence(gAlpha, gBeta, GLOBAL_EVIDENCE_CAP);
-                const alpha = ALPHA_PRIOR + cappedGlobal.alpha + PROJECT_EVIDENCE_WEIGHT * pAlpha;
-                const beta = BETA_PRIOR + cappedGlobal.beta + PROJECT_EVIDENCE_WEIGHT * pBeta;
-
-                return {
-                    arm,
-                    index,
-                    score: sampleBeta(alpha, beta, random),
-                };
-            });
-
+            const scored = posteriors(context, unique).map(({ arm, alpha, beta }, index) => ({ arm, index, score: sampleBeta(alpha, beta, random) }));
             scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index));
             return scored.map((entry) => entry.arm);
+        },
+
+        weights(context: RoutingContext, candidates: readonly string[]): Record<string, number> {
+            const out: Record<string, number> = {};
+            for (const { arm, alpha, beta } of posteriors(context, dedupe(candidates))) out[arm] = alpha / (alpha + beta);
+            return out;
         },
 
         record(observations: readonly RoutingObservation[]): void {

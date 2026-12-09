@@ -80,7 +80,8 @@ Rules:
   2. {"kind": "work-type", "workType": "<tag>"} when it applies across projects for a specific kind of work (preferring tags in the current work types when applicable).
   3. {"kind": "global"} ONLY when the evidence clearly justifies a universal cross-project, cross-work-type preference.
 - Avoid duplicating preferences already listed under existing stored notes unless refining or scoping a distinct pattern.
-- Returning zero notes ({"notes": []}) is valid and preferred over speculative or weakly evidenced notes.`,
+- Returning zero notes ({"notes": []}) is valid and preferred over speculative or weakly evidenced notes.
+- In "pick-prototype" evidence, "rejected" lists prototypes the developer explicitly said No to. Treat what they share, especially against the picked one, as a dislike worth recording (for example "Avoid ..."), as long as the pattern is clear.`,
         prompt: `Target context:
 - projectId: ${input.context.projectId}
 - workTypes: ${workTypes}

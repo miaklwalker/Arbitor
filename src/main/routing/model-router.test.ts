@@ -378,3 +378,17 @@ describe("createModelRouter", () => {
         expect(router.rank({ projectId: "proj-1", stage: "build", workTypes: ["tests"] }, ["Sonnet", "Hydrogen"])).toHaveLength(2);
     });
 });
+
+describe("learned weights", () => {
+    it("reports each model's expected win rate without sampling noise", () => {
+        const router = createModelRouter(memoryDb(), { now: () => 10_000 });
+        const context = { projectId: "p1", workTypes: [], stage: "design" as const };
+        const obs = (id: string, modelKey: string, outcome: "win" | "loss"): RoutingObservation => ({ id, ...context, modelKey, outcome, at: 10_000 });
+        router.record([obs("1", "Hydrogen", "win"), obs("2", "Hydrogen", "win"), obs("3", "Sonnet", "loss")]);
+        const first = router.weights!(context, ["Hydrogen", "Sonnet", "Opus"]);
+        expect(router.weights!(context, ["Hydrogen", "Sonnet", "Opus"])).toEqual(first);
+        expect(first.Opus).toBeCloseTo(2 / 3);
+        expect(first.Hydrogen!).toBeGreaterThan(first.Opus!);
+        expect(first.Sonnet!).toBeLessThan(first.Opus!);
+    });
+});
