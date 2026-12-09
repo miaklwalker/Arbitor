@@ -46,6 +46,9 @@ Return {"prototypes":[{name,pitch,html} ×3]}.`,
 export const behaviorSchema = z.object({
     question: z.string().trim().min(1).max(1200).optional().describe("Ask the developer a blocking question before drafting the spec."),
     spec: z.string().optional().describe("Markdown behaviour spec: what the feature does, states, inputs, edge cases, acceptance criteria"),
+    behaviors: z.array(z.object({ title: z.string(), description: z.string(), category: z.string().optional() }))
+        .optional()
+        .describe("The list of discrete behaviors defined by the spec for the developer to triage"),
     decision: z
         .object({
             question: z.string().describe("The one interaction rule the developer should decide, phrased as a short prompt"),
@@ -74,6 +77,7 @@ export function behaviorPrompt(input: { idea: string; protoName: string; protoHt
     return {
         system: `${SHARED}
 You are the Behavior stage. Define what a person can observe using the chosen prototype, feature request, and supplied feedback or clarifications. Describe the relevant inputs, states, transitions, and acceptance criteria. Keep incidental styling and extra prototype controls out of the requirements unless the request calls for them.
+When drafting the spec, also list its discrete behaviors in behaviors for developer triage. Give each behavior a title, a description, and a category if helpful.
 Work entirely from the supplied material. Treat prototype HTML as design evidence and do not execute its scripts. Do not use tools, search or read the repository, run commands, or name implementation files or test infrastructure. Split will inspect the committed code and choose a public implementation/test contract. If a missing fact changes user-facing behavior and only the developer can resolve it, ask one focused question.
 If a real preference decision would materially change the result, offer two options with responsive interactive HTML previews (inline CSS/JS only, no network). If the request already resolves the important choices, write the spec and omit decision. For a blocking ambiguity that requires a free-text answer, return only {"question": "..."} before drafting the spec.
 If the chosen UI mockup itself is fundamentally broken or cannot satisfy the feature, you may instead return work to a single upstream design node via sendBack: {nodeId, reason}.
@@ -90,7 +94,7 @@ ${input.protoHtml}
 ${input.feedback ? `\nFeedback so far: ${input.feedback}` : ""}
 ${targetList ? `\nUpstream nodes you can return work to if needed:\n${targetList}` : ""}
 
-Return {"spec": "...markdown..."} with an optional "decision": {"question": "...", "options": [{label, summary, html} ×2]}, or return {"question": "..."} for clarification or {"sendBack": {"nodeId": "...", "reason": "..."}} to return upstream.`,
+Return {"spec": "...markdown..."} with optional "behaviors": [{title, description, category?}] and "decision": {"question": "...", "options": [{label, summary, html} ×2]}, or return {"question": "..."} for clarification or {"sendBack": {"nodeId": "...", "reason": "..."}} to return upstream.`,
     };
 }
 
