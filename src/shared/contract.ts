@@ -75,7 +75,7 @@ export type OnboardingStep = "connect" | "scan" | "propose" | "calibrate" | "rea
 
 export interface AccountStatus {
     provider: Provider;
-    label: "Claude Code" | "Antigravity";
+    label: "Claude Code" | "Antigravity" | "OpenAI";
     state: "detecting" | "connected" | "missing";
     /** Model keys. */
     models: string[];

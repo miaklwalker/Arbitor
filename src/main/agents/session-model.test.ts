@@ -28,7 +28,7 @@ async function next(reader: ReadableStreamDefaultReader<Msg>): Promise<Msg> {
 describe("withSessionModel", () => {
     it("sets the model after session/new and holds the reply until it is set", async () => {
         const agent = fakeAgent();
-        const wrapped = withSessionModel(agent.stream, "gemini-4-carbon-high");
+        const wrapped = withSessionModel(agent.stream, "gemini-4-hydrogen-high");
         const writer = wrapped.writable.getWriter();
         const reader = wrapped.readable.getReader();
 
@@ -38,7 +38,7 @@ describe("withSessionModel", () => {
         const pending = next(reader);
         await new Promise((r) => setTimeout(r, 10));
         const setModel = agent.sent.find((m) => m.method === "session/set_model");
-        expect(setModel?.params).toEqual({ sessionId: "s1", modelId: "gemini-4-carbon-high" });
+        expect(setModel?.params).toEqual({ sessionId: "s1", modelId: "gemini-4-hydrogen-high" });
 
         agent.push({ jsonrpc: "2.0", id: setModel?.id, result: {} });
         expect(await pending).toEqual({ jsonrpc: "2.0", id: 1, result: { sessionId: "s1" } });

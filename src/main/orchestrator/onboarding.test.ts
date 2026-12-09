@@ -195,6 +195,14 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
             await writeFile(binPath, fakeCliScript(name, opts.mode, opts.delayMs ?? 0), "utf8");
             await chmod(binPath, 0o755);
         }
+        // OpenAI follows Claude Code: `codex login status` exits 0 when connected.
+        const codexPath = path.join(binDir, "codex");
+        await rm(codexPath, { force: true });
+        if (cfg.claude.mode !== "missing") {
+            const body = cfg.claude.mode === "hang" ? "setTimeout(() => {}, 120000);" : "process.exit(0);";
+            await writeFile(codexPath, `#!${process.execPath}\n${body}\n`, "utf8");
+            await chmod(codexPath, 0o755);
+        }
         if (cfg.claude.mode === "connected") {
             await mkdir(path.join(homeDir, ".claude"), { recursive: true });
             await writeFile(path.join(homeDir, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "u1" } }));
@@ -335,7 +343,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
             () => expectOnboarding(orch.view().modal),
             (m) => m.accounts.every((a) => a.state === "missing"),
         );
-        expect(missingModal.accounts.map((a) => a.state)).toEqual(["missing", "missing"]);
+        expect(missingModal.accounts.map((a) => a.state)).toEqual(["missing", "missing", "missing"]);
 
         // Continue when both missing is a no-op
         await orch.act({ type: "onboarding.continue" });
@@ -507,12 +515,12 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
         await orch.act({ type: "onboarding.continue" });
         expect(expectOnboarding(orch.view().modal).step).toBe("propose");
 
-        // Modify draft pools: remove Sonnet from design -> ["Opus", "Carbon"], add Opus to spec -> ["Opus", "Carbon"]
+        // Modify draft pools: remove Sonnet from design -> ["Opus", "Hydrogen"], add Opus to spec -> ["Opus", "Hydrogen"]
         await orch.act({ type: "onboarding.toggleModel", stage: "design", model: "Sonnet" });
         await orch.act({ type: "onboarding.toggleModel", stage: "spec", model: "Opus" });
         const expectedPools = {
-            design: ["Opus", "Carbon"],
-            spec: ["Opus", "Carbon"],
+            design: ["Opus", "Hydrogen"],
+            spec: ["Opus", "Hydrogen"],
             verify: ["Opus"],
         };
         expect(expectOnboarding(orch.view().modal).stageConfigs).toEqual(expectedPools);
@@ -684,7 +692,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
             (m) => m.scan.kind === "done",
         );
         await session1.orch.act({ type: "onboarding.continue" }); // -> propose
-        // Pin design to ["Carbon"] (remove Opus and Sonnet)
+        // Pin design to ["Hydrogen"] (remove Opus and Sonnet)
         await session1.orch.act({ type: "onboarding.toggleModel", stage: "design", model: "Opus" });
         await session1.orch.act({ type: "onboarding.toggleModel", stage: "design", model: "Sonnet" });
         await session1.orch.act({ type: "onboarding.continue" }); // -> calibrate
@@ -709,8 +717,8 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
             chips: ["next"],
         });
         expect(resumed2.stageConfigs).toEqual({
-            design: ["Carbon"],
-            spec: ["Carbon"],
+            design: ["Hydrogen"],
+            spec: ["Hydrogen"],
             verify: ["Opus"],
         });
         expect(resumed2.calibration.index).toBe(2);
@@ -719,7 +727,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
             "empty-list": "a",
         });
 
-        // Session 3: relaunch when Antigravity is now missing -> Carbon filtered out and design/spec refilled to ["Opus"]
+        // Session 3: relaunch when Antigravity is now missing -> Hydrogen filtered out and design/spec refilled to ["Opus"]
         await setProviders({
             claude: { mode: "connected" },
             agy: { mode: "missing" },
@@ -844,7 +852,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
             (m) => m.accounts.every((a) => a.state === "connected"),
         );
         const configs = structuredClone(orch.view().stageConfigs);
-        for (const action of [{ type: "reset" }, { type: "setStageModels", stage: "design", models: ["Neon"] }, { type: "chooseProject" }, { type: "start", prompt: "x" }] as Action[]) {
+        for (const action of [{ type: "reset" }, { type: "setStageModels", stage: "design", models: ["Hydrogen"] }, { type: "chooseProject" }, { type: "start", prompt: "x" }] as Action[]) {
             await orch.act(action);
             expect(orch.view().modal).toEqual(opened);
             expect(orch.view().stageConfigs).toEqual(configs);
@@ -912,10 +920,11 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
         // 5.1 connect: connected vs both-missing Retry
         const connectConnectedHtml = renderStep(connected);
         expect(connectConnectedHtml).toContain("Connecting your accounts");
-        expect(connectConnectedHtml).toContain("Found through ACP. Nothing to sign in to.");
+        expect(connectConnectedHtml).toContain("Found from the CLIs signed in on this Mac.");
         expect(connectConnectedHtml).toContain("Claude Code");
         expect(connectConnectedHtml).toContain("Antigravity");
         expect(connectConnectedHtml).toContain("4 models available");
+        expect(connectConnectedHtml).toContain("GPT-5.5");
 
         const connectMissingHtml = renderStep({
             ...connected,
@@ -952,7 +961,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
         const proposeBlockedHtml = renderStep({
             ...connected,
             step: "propose",
-            stageConfigs: { design: ["Carbon"], spec: ["Carbon"], verify: [] },
+            stageConfigs: { design: ["Hydrogen"], spec: ["Hydrogen"], verify: [] },
             verifyBlocked: true,
         });
         expect(proposeBlockedHtml).toContain("Verify needs an Opus-class model. Connect Claude Code.");
@@ -987,7 +996,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
         });
         expect(readyPartialHtml).toContain("Ready");
         expect(readyPartialHtml).toContain("From here Arbiter learns from what you pick. At most one suggestion per run.");
-        expect(readyPartialHtml).toContain("2 · 4 models");
+        expect(readyPartialHtml).toContain("3 · 4 models");
         expect(readyPartialHtml).toContain("arbiter");
         expect(readyPartialHtml).toContain("v1 · 6 stages");
         expect(readyPartialHtml).toContain("2 of 4");

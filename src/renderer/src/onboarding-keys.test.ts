@@ -6,7 +6,7 @@ import { backdropPeeks, onboardingKey, primaryAction } from "./onboarding-keys.t
 
 const account = (state: AccountStatus["state"]): AccountStatus[] => [
     { provider: "claude-code", label: "Claude Code", state, models: state === "connected" ? ["Opus", "Sonnet"] : [] },
-    { provider: "antigravity", label: "Antigravity", state, models: state === "connected" ? ["Carbon", "Neon"] : [] },
+    { provider: "antigravity", label: "Antigravity", state, models: state === "connected" ? ["Hydrogen"] : [] },
 ];
 const view = (over: Partial<OnboardingView>): OnboardingView => ({
     kind: "onboarding",

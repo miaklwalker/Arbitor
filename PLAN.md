@@ -172,7 +172,7 @@ After that, learning takes over and suggestions arrive one per run.
 - **M1: Thin end-to-end.** Electron shell with v16 ported exactly. TanStack AI over ACP for both accounts. Fixed default graph. Worktrees + reservations. Permission broker + modals. SQLite logging and checkpoints. *Done when:* one real feature goes Idea → Review → ready branch with no terminal ever opened.
 - **M1.5: Arbiter builds Arbiter.** Add the Arbiter repo as a project. From here on, the remaining milestones are built *as features through Arbiter itself*, so it learns my taste on its own codebase.
 - **M2: Routing + feedback.** Bandit, decision capture, quota rerouting, verify fault labelling and loops.
-  - *Open, my call before M2 starts:* split the clean-room test track in two: a **behavioural oracle** (black-box user/UI behaviour, an Opus-class or Carbon model) and a **unit spec** track (boundaries and edge cases, a fast model such as Sonnet or Neon), both converging at the verifier. M1 keeps one test track.
+  - *Open, my call before M2 starts:* split the clean-room test track in two: a **behavioural oracle** (black-box user/UI behaviour, an Opus-class or Hydrogen model) and a **unit spec** track (boundaries and edge cases, a fast model such as Sonnet or Hydrogen (low)), both converging at the verifier. M1 keeps one test track.
 - **M3: Taste.** Hidden taste profile, per-result chips, reflection wired to `taste_notes`, Taste review step, full Design Arena fan-out.
 - **M4: Self-evolution.** Prompt gardener, workflow and taxonomy suggestions, policy-rule suggestions, onboarding calibration, inspect/reset taste view.
 
