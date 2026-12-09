@@ -809,6 +809,48 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
         expect(db.select().from(t.decisions).all()).toHaveLength(1);
     });
 
+    it("disables Run Onboarding Again… while a feature is running or waiting, and ignores restart then (§1)", async () => {
+        db.insert(t.settings).values({ key: "onboarding.completedAt", value: Date.now() }).run();
+        const { orch } = createOrchestrator();
+        await orch.init();
+        expect(orch.view().modal?.kind).toBe("idea");
+        expect(orch.canRestartOnboarding()).toBe(true);
+
+        const repo = await createGitRepo("busy");
+        db.insert(t.projects).values({ id: "p1", path: repo, name: "busy", baseBranch: "main" }).run();
+        db.insert(t.features).values({ id: "f1", projectId: "p1", idea: "x", status: "running", stage: "parallel" }).run();
+        // The orchestrator's current feature (normally set by start/resume).
+        (orch as unknown as { feature: unknown }).feature = { id: "f1", designModels: [], tasks: [], lit: ["idea"], prototypes: [], iteration: 1, stage: "parallel", step: "working" };
+
+        for (const status of ["running", "waiting"] as const) {
+            db.update(t.features).set({ status }).where(eq(t.features.id, "f1")).run();
+            expect(orch.canRestartOnboarding()).toBe(false);
+            const before = structuredClone(orch.view());
+            await orch.act({ type: "onboarding.restart" });
+            expect(orch.view().modal).toEqual(before.modal);
+        }
+
+        db.update(t.features).set({ status: "merged" }).where(eq(t.features.id, "f1")).run();
+        expect(orch.canRestartOnboarding()).toBe(true);
+        await orch.act({ type: "onboarding.restart" });
+        expect(expectOnboarding(orch.view().modal).step).toBe("connect");
+    });
+
+    it("ignores non-onboarding actions while the card is open (§6)", async () => {
+        const { orch } = createOrchestrator();
+        await orch.init();
+        const opened = await waitFor(
+            () => expectOnboarding(orch.view().modal),
+            (m) => m.accounts.every((a) => a.state === "connected"),
+        );
+        const configs = structuredClone(orch.view().stageConfigs);
+        for (const action of [{ type: "reset" }, { type: "setStageModels", stage: "design", models: ["Neon"] }, { type: "chooseProject" }, { type: "start", prompt: "x" }] as Action[]) {
+            await orch.act(action);
+            expect(orch.view().modal).toEqual(opened);
+            expect(orch.view().stageConfigs).toEqual(configs);
+        }
+    });
+
     it("renders all onboarding step UIs in ModalBody and keeps permission/spec-gap prompts higher priority (§1, §5)", async () => {
         const { orch, broker } = createOrchestrator();
         await orch.init();

@@ -5,6 +5,7 @@ import { AgentStreams } from "./agent-streams.tsx";
 import { StageCanvas } from "./canvas.ts";
 import { RunInspector } from "./inspector.tsx";
 import { isWide, ModalBody } from "./modal.tsx";
+import { backdropPeeks } from "./onboarding-keys.ts";
 
 const STAGE_TITLES: Record<keyof StageConfigs, string> = { design: "Design", spec: "Behavior", verify: "Verify" };
 
@@ -93,7 +94,7 @@ export function App() {
     // Onboarding has no canvas peek: its card is the only way through.
     const onboarding = view.modal?.kind === "onboarding" && !interrupt;
     const togglePeek = () => {
-        if ((view.moving || onboarding) && !interrupt) return;
+        if (!backdropPeeks(view, interrupt)) return;
         setPeeking((p) => !p);
     };
 

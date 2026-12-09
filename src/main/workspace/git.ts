@@ -42,6 +42,7 @@ export async function addWorktree(repo: string, name: string, branch: string, ba
     if (existing.includes(dir)) return dir;
     const branchExists = await git(repo, ["branch", "--list", branch]);
     await git(repo, branchExists ? ["worktree", "add", dir, branch] : ["worktree", "add", "-b", branch, dir, base]);
+    await excludeLocal(repo);
     await shareDependencies(repo, dir);
     return dir;
 }
@@ -57,12 +58,24 @@ export async function shareDependencies(repo: string, dir: string): Promise<void
     const target = path.join(dir, "node_modules");
     if (!(await exists(source)) || (await exists(target))) return;
     await symlink(source, target, "dir");
+    await excludeLocal(repo);
+}
+
+/**
+ * Files no agent commit should ever pick up (commits use `git add -A`): the
+ * node_modules link, and the scratch files the Claude Code runner writes into
+ * its working directory. In .git/info/exclude, shared by every worktree.
+ */
+export const LOCAL_EXCLUDES = ["/node_modules", "/tanstack-claude-*", "/.tanstack-mcp-bridge-*"];
+
+export async function excludeLocal(repo: string): Promise<void> {
     const exclude = path.join(repo, ".git", "info", "exclude");
     const current = await readFile(exclude, "utf8").catch(() => "");
-    if (!current.split("\n").includes("/node_modules")) {
-        await mkdir(path.dirname(exclude), { recursive: true });
-        await appendFile(exclude, `${current && !current.endsWith("\n") ? "\n" : ""}/node_modules\n`);
-    }
+    const have = new Set(current.split("\n"));
+    const missing = LOCAL_EXCLUDES.filter((line) => !have.has(line));
+    if (missing.length === 0) return;
+    await mkdir(path.dirname(exclude), { recursive: true });
+    await appendFile(exclude, `${current && !current.endsWith("\n") ? "\n" : ""}${missing.join("\n")}\n`);
 }
 
 async function exists(p: string): Promise<boolean> {

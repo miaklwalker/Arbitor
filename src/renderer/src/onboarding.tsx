@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { AccountStatus, Action, OnboardingView } from "#shared/contract.ts";
 import { DEFAULT_TRACKS, MODELS, type StageConfigs } from "#shared/models.ts";
+import { onboardingKey } from "./onboarding-keys.ts";
 
 /** The quiet onboarding card (PLAN §9): connect → scan → propose → calibrate → ready, in the v16 modal. */
 
@@ -77,37 +78,16 @@ export function OnboardingCard({ modal, act }: { modal: OnboardingView; act: Act
     const detecting = modal.accounts.some((a) => a.state === "detecting");
     const connected = modal.accounts.filter((a) => a.state === "connected");
     const noneFound = !detecting && connected.length === 0;
-    const primary: { enabled: boolean; run: () => void } | null =
-        step === "connect" ? { enabled: !detecting && connected.length > 0, run: () => act({ type: "onboarding.continue" }) }
-        : step === "scan" ? { enabled: modal.scan.kind !== "scanning", run: () => act({ type: "onboarding.continue" }) }
-        : step === "propose" ? { enabled: !modal.verifyBlocked, run: () => act({ type: "onboarding.continue" }) }
-        : step === "ready" ? { enabled: true, run: () => act({ type: "onboarding.finish" }) }
-        : null;
-
-    const latest = useRef({ modal, primary, act });
-    latest.current = { modal, primary, act };
-    // Escape does nothing; Enter is the primary button; A/1 and B/2 pick.
+    const latest = useRef({ modal, act });
+    latest.current = { modal, act };
+    // §6: Escape does nothing; Enter is the primary button; A/1 and B/2 pick.
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => {
-            if (e.metaKey || e.ctrlKey || e.altKey) return;
-            const { modal: m, primary: p, act: a } = latest.current;
-            if (e.key === "Escape") return e.preventDefault();
-            if (e.key === "Enter") {
-                if ((e.target as HTMLElement | null)?.closest("button")) return;
-                if (p?.enabled) {
-                    e.preventDefault();
-                    p.run();
-                }
-                return;
-            }
-            const q = m.calibration.question;
-            if (m.step !== "calibrate" || !q) return;
-            const k = e.key.toLowerCase();
-            const choice = k === "a" || k === "1" ? "a" : k === "b" || k === "2" ? "b" : null;
-            if (choice) {
-                e.preventDefault();
-                a({ type: "onboarding.pick", questionId: q.id, choice });
-            }
+            const { modal: m, act: a } = latest.current;
+            const result = onboardingKey(m, e.key, { onButton: Boolean((e.target as HTMLElement | null)?.closest?.("button")), modifier: e.metaKey || e.ctrlKey || e.altKey });
+            if (result === null) return;
+            e.preventDefault();
+            if (result !== "swallow") a(result);
         };
         window.addEventListener("keydown", onKey);
         return () => window.removeEventListener("keydown", onKey);
