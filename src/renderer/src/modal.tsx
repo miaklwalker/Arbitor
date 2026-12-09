@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type SpecGapPrompt } from "#shared/contract.ts";
 import { splitPatch } from "./diff-view.ts";
+import { SavedIdeasCard } from "./saved-ideas.tsx";
 import { OnboardingCard } from "./onboarding.tsx";
 
 /**
@@ -32,6 +33,8 @@ export function ModalBody(props: {
             return <OnboardingCard modal={modal satisfies OnboardingView} act={act} />;
         case "idea":
             return <IdeaCard modal={modal} act={act} />;
+        case "savedIdeas":
+            return <SavedIdeasCard modal={modal} act={act} />;
         case "design":
             return <DesignCard modal={modal} act={act} />;
         case "spec":
@@ -52,7 +55,7 @@ export function ModalBody(props: {
 }
 
 export function isWide(modal: ModalView | null, interrupt: boolean): boolean {
-    return !interrupt && modal?.kind === "design";
+    return !interrupt && (modal?.kind === "design" || modal?.kind === "savedIdeas");
 }
 
 // ── 01 · INTENT ──────────────────────────────────────────────────────────────
@@ -61,12 +64,17 @@ function IdeaCard({ modal, act }: { modal: Extract<ModalView, { kind: "idea" }>;
     const [prompt, setPrompt] = useState(modal.prompt);
     const input = useRef<HTMLInputElement>(null);
     useEffect(() => input.current?.focus(), []);
+    useEffect(() => {
+        if (modal.saved) setPrompt("");
+    }, [modal.saved, modal.savedCount]);
     const start = () => prompt.trim() && act({ type: "start", prompt });
     return (
         <div className="space-y-5">
             <div className="flex items-center justify-between text-xs font-mono text-[var(--muted-foreground)]">
                 <span>01 · INTENT</span>
-                <span>click backdrop anytime to peek at canvas</span>
+                <button type="button" className="hover:text-[var(--foreground)]" onClick={() => act({ type: "savedIdeas.open", draft: prompt })}>
+                    Saved ({modal.savedCount ?? 0})
+                </button>
             </div>
             <input
                 ref={input}
@@ -87,10 +95,17 @@ function IdeaCard({ modal, act }: { modal: Extract<ModalView, { kind: "idea" }>;
                 >
                     {modal.project ? `project · ${modal.project}` : "choose project…"}
                 </button>
-                <button type="button" onClick={start} className="px-5 py-2 rounded-full selected-fill text-xs font-mono font-medium hover:opacity-90 transition">
-                    Start ↵
-                </button>
+                <div className="flex flex-wrap items-center justify-end gap-2 text-xs font-mono">
+                    <button type="button" disabled={!prompt.trim()} onClick={() => act({ type: "savedIdeas.save", prompt })} className="rounded-full quiet-box px-4 py-2 disabled:opacity-40">
+                        Save for later
+                    </button>
+                    <button type="button" disabled={!prompt.trim()} onClick={start} className="px-5 py-2 rounded-full selected-fill font-medium hover:opacity-90 transition disabled:opacity-40">
+                        Start ↵
+                    </button>
+                </div>
             </div>
+            {modal.saveError && <p role="alert" className="text-xs">{modal.saveError}</p>}
+            {modal.saved && !prompt && <p role="status" className="text-xs text-[var(--muted-foreground)]">Saved for later.</p>}
         </div>
     );
 }
@@ -195,6 +210,7 @@ function ReviewCard({ modal, act }: { modal: Extract<ModalView, { kind: "review"
                 <span>v{modal.iteration}</span>
             </div>
             <ReviewBody modal={modal} />
+            {modal.evolution && <EvolutionProposal proposal={modal.evolution} act={act} />}
             <ReviewControls modal={modal} act={act} />
         </div>
     );
@@ -249,6 +265,12 @@ function ReviewBody({ modal }: { modal: Extract<ModalView, { kind: "review" }> }
                 </div>
             )}
             {modal.summary ? <p className="text-xs font-mono text-[var(--muted-foreground)] whitespace-pre-line">{modal.summary}</p> : null}
+            {modal.advisories?.map((advisory) => (
+                <section key={advisory.stepId} className="space-y-1 rounded-xl quiet-box px-3 py-2 text-xs">
+                    <h3 className="font-medium">{advisory.title}</h3>
+                    <p className="whitespace-pre-line text-[var(--muted-foreground)]">{advisory.summary}</p>
+                </section>
+            ))}
         </div>
     );
 }
@@ -269,15 +291,34 @@ function PatchView({ text }: { text: string }) {
     );
 }
 
+function EvolutionProposal({ proposal, act }: {
+    proposal: NonNullable<Extract<ModalView, { kind: "review" }>["evolution"]>;
+    act: Act;
+}) {
+    const decide = (choice: "add" | "try-once" | "decline") => act({ type: "resolveEvolution", fingerprint: proposal.fingerprint, choice });
+    return (
+        <section className="space-y-2 rounded-xl quiet-box p-3 text-xs" aria-label="Suggested change">
+            <h3 className="font-medium">{proposal.title}</h3>
+            <p className="whitespace-pre-line text-[var(--muted-foreground)]">{proposal.summary}</p>
+            {proposal.error && <p role="alert">{proposal.error}</p>}
+            <div className="flex flex-wrap gap-2 font-mono">
+                <button type="button" className="quiet-box rounded-full px-3 py-1" onClick={() => decide("add")}>Add</button>
+                {proposal.canTryOnce && <button type="button" className="quiet-box rounded-full px-3 py-1" onClick={() => decide("try-once")}>Try once</button>}
+                <button type="button" className="quiet-box rounded-full px-3 py-1" onClick={() => decide("decline")}>Decline</button>
+            </div>
+        </section>
+    );
+}
+
 function ReviewControls({ modal, act }: { modal: Extract<ModalView, { kind: "review" }>; act: Act }) {
     const [askingFeedback, setAskingFeedback] = useState(false);
     const [picked, setPicked] = useState(0);
 
     if (modal.passed) {
-        if (modal.reflection) {
+        if (modal.reflection || modal.suggestions.length === 0) {
             return (
                 <div className="flex items-center justify-between text-xs font-mono text-[var(--muted-foreground)] pt-1">
-                    <span>passed ✓ · {modal.reflection === "saved" ? "preference saved" : "no profile changes"}</span>
+                    <span>passed ✓{modal.reflection ? (modal.reflection === "saved" ? " · preference saved" : " · no profile changes") : ""}</span>
                     <button type="button" onClick={() => act({ type: "reset" })} className="text-[var(--foreground)]">
                         new idea →
                     </button>

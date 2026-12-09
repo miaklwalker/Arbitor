@@ -83,8 +83,8 @@ it("runs a stage through the Codex CLI on the host login and validates its struc
     const result = await runtime.run({
         featureId: "test",
         role: "behavior",
-        label: "GPT-5.5 · behavior",
-        modelKey: "GPT-5.5",
+        label: "GPT-6.2 Sol · behavior",
+        modelKey: "GPT-6.2 Sol",
         cwd: tempDir("arbiter-scratch-"),
         system: "Write a behavior spec.",
         prompt: "Specify an Escape key interaction.",
@@ -97,7 +97,7 @@ it("runs a stage through the Codex CLI on the host login and validates its struc
 
     const call = JSON.parse(readFileSync(log, "utf8")) as { argv: string[]; input: string; apiKey: string | null };
     const args = call.argv.join(" ");
-    expect(args).toContain("--model gpt-5.5");
+    expect(args).toContain("--model gpt-6.2-sol");
     expect(args).toContain("--sandbox workspace-write");
     expect(args).toContain("--output-schema");
     expect(call.input).toContain("Specify an Escape key interaction.");
@@ -107,7 +107,7 @@ it("runs a stage through the Codex CLI on the host login and validates its struc
 it("resumes a Codex thread for a later round", async () => {
     const log = fakeCodex("done");
     const runtime = new AgentRuntime(new RunHub(() => {}), new PermissionBroker(() => {}, () => {}), () => {});
-    await runtime.run({ featureId: "t", role: "build:task-1", label: "GPT-5.5 · code", modelKey: "GPT-5.5", cwd: repo(), system: "", prompt: "fix it", resumeSessionId: "thread-abc" });
+    await runtime.run({ featureId: "t", role: "build:task-1", label: "GPT-6.2 Sol · code", modelKey: "GPT-6.2 Sol", cwd: repo(), system: "", prompt: "fix it", resumeSessionId: "thread-abc" });
     const { argv } = JSON.parse(readFileSync(log, "utf8")) as { argv: string[] };
     expect(argv.slice(-2)).toEqual(["resume", "thread-abc"]);
 });
@@ -117,7 +117,7 @@ it("reverts a test track's writes outside its test files (deny scope)", async ()
     const cwd = repo();
     const runtime = new AgentRuntime(new RunHub(() => {}), new PermissionBroker(() => {}, () => {}), () => {});
     await runtime.run({
-        featureId: "t", role: "test:task-1", label: "GPT-5.5 · test", modelKey: "GPT-5.5", cwd, system: "", prompt: "write tests",
+        featureId: "t", role: "test:task-1", label: "GPT-6.2 Sol · test", modelKey: "GPT-6.2 Sol", cwd, system: "", prompt: "write tests",
         writeScope: { patterns: ["src/menu.test.ts"], outside: "deny" },
     });
     expect(readFileSync(join(cwd, "src/menu.test.ts"), "utf8")).toBe("test");
@@ -142,7 +142,7 @@ it("asks before keeping a build track's writes outside its files (ask scope)", a
         }, () => {});
         const runtime = new AgentRuntime(new RunHub(() => {}), broker, () => {});
         await runtime.run({
-            featureId: `t-${allow}`, role: "build:task-1", label: "GPT-5.5 · code", modelKey: "GPT-5.5", cwd, system: "", prompt: "build",
+            featureId: `t-${allow}`, role: "build:task-1", label: "GPT-6.2 Sol · code", modelKey: "GPT-6.2 Sol", cwd, system: "", prompt: "build",
             writeScope: { patterns: ["src/menu.ts"], outside: "ask" },
         });
         expect(asked).toEqual(["Keep writes outside this task's files: src/helper.ts"]);

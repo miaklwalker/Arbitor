@@ -6,10 +6,17 @@ import { type Action, type FlowEvent, IPC, type RunSummary, type ViewState } fro
 import { PermissionBroker } from "./agents/broker.ts";
 import { nodesToShow } from "./agents/nodes.ts";
 import { RunHub } from "./agents/run-hub.ts";
+import { loadCodexCatalog } from "./agents/codex-catalog.ts";
 import { AgentRuntime } from "./agents/runtime.ts";
-import { openDb } from "./db/client.ts";
+import { openDb, type Db } from "./db/client.ts";
 import * as t from "./db/schema.ts";
+import { hasApprovedCommand } from "./orchestrator/evolution.ts";
 import { Orchestrator } from "./orchestrator/orchestrator.ts";
+import { createModelRouter } from "./routing/model-router.ts";
+import { workTypePrompt, workTypeSchema } from "./routing/work-types.ts";
+import { createTasteStore } from "./taste/store.ts";
+import { workflowAdvisorySteps } from "./orchestrator/workflow-execution.ts";
+import { loadHistoryOverview, loadRunReplay } from "./history.ts";
 import { TopologyRecorder } from "./topology.ts";
 
 const isDev = !app.isPackaged;
@@ -60,7 +67,27 @@ function createWindow(): void {
     else void window.loadFile(path.join(import.meta.dirname, "../renderer/index.html"));
 }
 
-function buildMenu(): void {
+async function inspectTaste(db: Db): Promise<void> {
+    const rows = db.select().from(t.tasteNotes).orderBy(asc(t.tasteNotes.scopeKind), asc(t.tasteNotes.text)).all();
+    if (!rows.length) {
+        await dialog.showMessageBox({ title: "Private taste profile", message: "No taste preferences have been saved." });
+        return;
+    }
+    const { response } = await dialog.showMessageBox({
+        title: "Private taste profile",
+        message: "Saved taste preferences",
+        detail: rows.map(({ scopeKind, scopeTarget, text }) => `${scopeTarget ? `${scopeKind} (${scopeTarget})` : scopeKind}: ${text}`).join("\n\n"),
+        buttons: ["Close", "Reset…"], defaultId: 0, cancelId: 0,
+    });
+    if (response !== 1) return;
+    const confirmed = await dialog.showMessageBox({
+        type: "warning", title: "Reset taste profile", message: "Remove all saved taste preferences?",
+        buttons: ["Cancel", "Reset"], defaultId: 0, cancelId: 0,
+    });
+    if (confirmed.response === 1) db.delete(t.tasteNotes).run();
+}
+
+function buildMenu(db: Db): void {
     const template: Electron.MenuItemConstructorOptions[] = [
         {
             label: "Arbiter",
@@ -69,6 +96,7 @@ function buildMenu(): void {
                 { type: "separator" },
                 { id: "run-onboarding", label: "Run Onboarding Again…", click: () => void orchestrator?.act({ type: "onboarding.restart" }) },
                 { type: "separator" },
+                { label: "Private Taste Settings…", click: () => void inspectTaste(db) },
                 { role: "services" },
                 { type: "separator" },
                 { role: "hide" },
@@ -123,6 +151,7 @@ function onState(state: ViewState): void {
 
 app.whenReady().then(async () => {
     adoptLoginShellPath();
+    await loadCodexCatalog();
     await startDevtoolsBus();
 
     const db = openDb(path.join(app.getPath("userData"), "arbiter.db"), path.join(app.getAppPath(), "drizzle"));
@@ -141,13 +170,20 @@ app.whenReady().then(async () => {
         db.insert(t.decisions)
             .values({ id: crypto.randomUUID(), featureId: r.featureId, stage: "permission", kind: r.allow ? "allow" : "deny", data: r })
             .run();
-    });
+    }, (request) => hasApprovedCommand(db, request));
     const runtime = new AgentRuntime(hub, broker);
-    // Ending live runs on quit stores what they streamed so far.
-    app.on("before-quit", () => hub.clear());
+    app.on("before-quit", () => {
+        orchestrator?.dispose();
+        hub.clear();
+    });
     orchestrator = new Orchestrator({
         db,
         runtime,
+        modelRouter: createModelRouter(db),
+        tasteStore: createTasteStore(db),
+        enableEvolution: true,
+        workflowAdvisorySteps,
+        workTypeClassifier: { prompt: workTypePrompt, schema: workTypeSchema },
         broker,
         hub,
         emitState: onState,
@@ -171,6 +207,8 @@ app.whenReady().then(async () => {
 
     ipcMain.handle(IPC.getState, () => orchestrator?.view());
     ipcMain.handle(IPC.act, (_e, action: Action) => orchestrator?.act(action));
+    ipcMain.handle(IPC.historyOverview, (_e, days: unknown) => loadHistoryOverview(db, days));
+    ipcMain.handle(IPC.runReplay, (_e, featureId: unknown) => loadRunReplay(db, featureId));
     // An inspector thread is "<threadId>#<runId>": it replays exactly that run.
     ipcMain.handle(IPC.hydrate, (_e, threadId: string) => {
         const [base = threadId, runId] = threadId.split("#");
@@ -213,7 +251,7 @@ app.whenReady().then(async () => {
         subscriptions.delete(sub);
     });
 
-    buildMenu();
+    buildMenu(db);
     createWindow();
     await orchestrator.init();
 

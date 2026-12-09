@@ -30,11 +30,13 @@ export class PermissionBroker {
     constructor(
         private readonly onChange: () => void,
         private readonly record: (r: PermissionRecord) => void,
+        private readonly approvedCommand?: (request: { featureId: string; key: string; title: string }) => boolean,
     ) {}
 
     request(input: { featureId: string; agent: string; key: string; title: string; detail?: string }): Promise<boolean> {
         const known = this.remembered.get(input.featureId)?.get(input.key);
         if (known !== undefined) return Promise.resolve(known);
+        if (this.approvedCommand?.(input)) return Promise.resolve(true);
         return new Promise((resolve) => {
             this.queue.push({
                 prompt: { id: randomUUID(), agent: input.agent, title: input.title, ...(input.detail ? { detail: input.detail } : {}) },

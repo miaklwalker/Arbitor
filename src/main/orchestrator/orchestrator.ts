@@ -1,20 +1,33 @@
+import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
-import { and, desc, eq, inArray, isNull, like } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, like } from "drizzle-orm";
 import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type LoopBackTarget } from "#shared/contract.ts";
 import type { AccountStatus, Action, FlowEvent, ModalView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState } from "#shared/contract.ts";
-import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, PROVIDER_LABELS, type Provider, type StageConfigs } from "#shared/models.ts";
+import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, PROVIDER_LABELS, resolveModelKey, type Provider, type StageConfigs, type WorkerTrack } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
 import { SPLIT_NODE } from "../agents/nodes.ts";
 import type { RunHub } from "../agents/run-hub.ts";
-import { type AgentRuntime, QuotaError } from "../agents/runtime.ts";
+import { type AgentCall, type AgentResult, type AgentRuntime, QuotaError } from "../agents/runtime.ts";
+import { ClarificationQueue } from "./clarification-queue.ts";
+import { type Clock, type QuotaPause, QuotaPauseError, QuotaWake, systemClock } from "./quota-wake.ts";
 import type { Db } from "../db/client.ts";
 import * as t from "../db/schema.ts";
+import { createSavedIdeasStore, type SavedIdeaRecord, type SavedIdeasStore } from "../saved-ideas/index.ts";
 import * as gitOps from "../workspace/git.ts";
 import { matches, schedulable } from "../workspace/reservations.ts";
 import { detectAccounts as defaultDetect, scanRepo as defaultScan } from "../onboarding/index.ts";
 import { CALIBRATION_QUESTIONS, initialOnboarding, type OnboardingEvent, type OnboardingState, reduceOnboarding, restoreOnboarding, serializeDraft } from "../onboarding/onboarding.ts";
+import type { LearningStage, ModelRouter } from "./learning.ts";
+import { withTasteGuidance, type ReviewTasteInput, type TasteStore } from "./taste.ts";
+import { distillTastePrompt, distillTasteSchema, reviewChipsPrompt, reviewChipsSchema, tasteReviewPrompt, tasteReviewSchema } from "../taste/prompts.ts";
+import { pinWorkflow, type AdvisoryResult, type AdvisoryStep, type WorkflowRouting } from "./workflow-execution.ts";
+import { describeProposal, lastPendingReview, readWorkflow, resolveEvolution, suggestionContext, supportsProposal, taxonomy } from "./evolution.ts";
+import { hasMinimumSuggestionEvidence, resolveSuggestionCandidate, suggestionProposalPrompt, suggestionProposalSchema, type SuggestionCandidate } from "../suggestions/index.ts";
+import { WORK_TYPES } from "../routing/work-types.ts";
+import { createChallengerPromptCandidate, gardenerPrompt, gardenerProposalSchema, type ComparableRunOutcome, type GardenerEvidenceRecord, type PromptCandidate } from "../prompt-gardener/index.ts";
+import { assignPrompt, baselinePrompt, evaluateExperiment, gardenerDue, tunableStages, withPromptExperiment, type PromptExperiments, type TunableStage } from "./prompt-experiments.ts";
 import * as P from "./prompts.ts";
 import { featureBranch, taskBranches } from "./branches.ts";
 import { resolveTargetNode, routeVerifyFindings, upstreamTargets } from "./return-targets.ts";
@@ -70,6 +83,8 @@ interface TaskState {
     description: string;
     files: string[];
     testFiles: string[];
+    testContract?: string;
+    focusedTestCommand?: string;
     buildModel: string;
     testModel: string;
     buildBranch: string;
@@ -93,7 +108,19 @@ interface Checkpoint {
     projectId: string;
     repo: string;
     baseBranch: string;
+    baseCommit?: string;
     idea: string;
+    workTypes?: string[];
+    workflowVersionId?: string;
+    workflowRouting?: WorkflowRouting;
+    workflowAdvisories?: AdvisoryResult[];
+    tasteReview?: AdvisoryResult;
+    reviewChoices?: { chips: string[]; reflections: string[] };
+    reflection?: "saved" | "none";
+    evolutionProposal?: SuggestionCandidate;
+    evolutionPending?: boolean;
+    evolutionError?: string;
+    promptTrials?: Partial<Record<TunableStage, { variant: PromptCandidate; models: string[] }>>;
     iteration: number;
     stage: StageKey;
     /** Which step of the stage we are in; waiting steps resume by re-showing the modal. */
@@ -119,6 +146,7 @@ interface Checkpoint {
     featureBranch?: string;
     summary?: string;
     diffStat?: string;
+    deliveryPrepared?: boolean;
     /** Full-suite verifier passes over the merged feature. */
     featureRounds?: VerifyRound[];
     /** Verifier passes spent, and how many this feature may spend before pausing. */
@@ -133,6 +161,14 @@ interface Checkpoint {
 export interface OrchestratorDeps {
     db: Db;
     runtime: AgentRuntime;
+    modelRouter?: ModelRouter;
+    tasteStore?: TasteStore;
+    enableEvolution?: boolean;
+    workflowAdvisorySteps?: (graph: unknown) => readonly AdvisoryStep[];
+    workTypeClassifier?: {
+        prompt: (input: { idea: string }) => { system: string; prompt: string };
+        schema: z.ZodType<{ workTypes: string[] }>;
+    };
     broker: PermissionBroker;
     hub: RunHub;
     emitState: (state: ViewState) => void;
@@ -145,6 +181,8 @@ export interface OrchestratorDeps {
     scanRepo?: (path: string) => Promise<Extract<ScanState, { kind: "done" | "error" }>>;
     scratchRoot: string;
     log: (msg: string) => void;
+    /** Time source for quota wake-ups; tests inject one. */
+    clock?: Clock;
 }
 
 export const nodeId = {
@@ -156,11 +194,15 @@ export const nodeId = {
 export class Orchestrator {
     private feature: Checkpoint | null = null;
     private stageConfigs: StageConfigs = structuredClone(DEFAULT_STAGE_CONFIGS);
+    private workerModels: Partial<Record<WorkerTrack, string[]>> = {};
     private readonly disabledProviders = new Set<Provider>();
     private status = "awaiting intent";
     private moving = false;
     private modal: ModalView | null = null;
-    private specGap: { id: string; question: string; resolve: (answer: string) => void } | null = null;
+    private readonly clarifications = new ClarificationQueue(() => this.push());
+    private readonly quotaWake: QuotaWake;
+    private readonly savedIdeas: SavedIdeasStore;
+    private startingFeature = false;
     private abort = new AbortController();
     private lastPrompt = "";
     private onboarding: OnboardingState | null = null;
@@ -170,7 +212,19 @@ export class Orchestrator {
     /** The last draft JSON written, so unchanged slices aren't rewritten. */
     private lastDraft: string | null = null;
 
-    constructor(private readonly d: OrchestratorDeps) {}
+    constructor(private readonly d: OrchestratorDeps) {
+        this.savedIdeas = createSavedIdeasStore(d.db);
+        this.quotaWake = new QuotaWake(d.clock ?? systemClock, (featureId) => this.onQuotaWake(featureId));
+    }
+
+    private now(): number {
+        return (this.d.clock ?? systemClock).now();
+    }
+
+    /** Cancels pending timers; call on app quit. */
+    dispose(): void {
+        this.quotaWake.cancel();
+    }
 
     // ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -178,11 +232,20 @@ export class Orchestrator {
     private readonly limited = new Map<string, number>();
 
     async init(): Promise<void> {
+        this.seedCalibrationTaste();
         const saved = this.d.db.select().from(t.settings).where(eq(t.settings.key, "stageConfigs")).get();
         if (saved) this.stageConfigs = knownPools(saved.value as Partial<StageConfigs>);
+        const savedWorkers = this.getSetting("workerModels") as Partial<Record<WorkerTrack, unknown>> | undefined;
+        for (const track of ["build", "test"] as const) {
+            const saved = savedWorkers?.[track];
+            if (!Array.isArray(saved)) continue;
+            const available = [...new Set(saved.filter((key): key is string => typeof key === "string").map(resolveModelKey))]
+                .filter((key) => MODELS.some((model) => model.key === key));
+            if (available.length) this.workerModels[track] = available;
+        }
         const limits = this.d.db.select().from(t.settings).where(eq(t.settings.key, "modelLimits")).get();
         for (const [key, until] of Object.entries((limits?.value ?? {}) as Record<string, number>)) {
-            if (until > Date.now()) this.limited.set(key, until);
+            if (until > this.now()) this.limited.set(key, until);
         }
         const completed = this.getSetting("onboarding.completedAt");
         const open = this.d.db
@@ -193,13 +256,31 @@ export class Orchestrator {
             .get();
         if (open?.checkpoint) {
             this.feature = open.checkpoint as Checkpoint;
+            this.feature.workflowVersionId ??= open.workflowVersionId ?? undefined;
             if (open.status === "paused") {
                 // Paused on a usage limit or an error: let the user choose when to retry.
-                this.fail(`Feature "${this.feature.idea.slice(0, 80)}" is paused at ${this.feature.stage}. Retry to continue it, or start a new idea.`);
+                const pause = this.getSetting(QUOTA_PAUSE_KEY) as QuotaPause | undefined;
+                if (pause?.featureId === open.id && pause.reason === "quota") {
+                    this.fail(quotaPausedMessage(pause.resumeAt, this.now()));
+                    this.quotaWake.schedule(pause.featureId, pause.resumeAt);
+                } else {
+                    this.fail(`Feature "${this.feature.idea.slice(0, 80)}" is paused at ${this.feature.stage}. Retry to continue it, or start a new idea.`);
+                }
                 return;
             }
             this.d.log(`Resuming feature ${open.id} at ${this.feature.stage}/${this.feature.step}`);
             void this.resume();
+        } else if (this.d.enableEvolution && completed !== undefined) {
+            const project = this.currentProject();
+            const review = project ? lastPendingReview(this.d.db, project.id) as Checkpoint | undefined : undefined;
+            if (review?.passed && (review.evolutionProposal || review.evolutionPending)) {
+                this.feature = review;
+                this.status = "review · merged";
+                this.showReview();
+                if (review.evolutionPending) void this.proposeEvolution(review);
+                return;
+            }
+            this.showIdea();
         } else if (completed === undefined) {
             const draft = this.getSetting("onboarding.draft");
             this.lastDraft = draft === undefined ? null : JSON.stringify(draft);
@@ -220,16 +301,20 @@ export class Orchestrator {
             iteration: f?.iteration ?? 1,
             moving: this.moving,
             modal: this.modal,
-            stageConfigs: this.stageConfigs,
+            stageConfigs: this.configuredStagePools(this.currentProject()?.id),
+            workerModels: {
+                build: this.workerModels.build ?? [DEFAULT_TRACKS.build, ...fallbacksFor(DEFAULT_TRACKS.build)],
+                test: this.workerModels.test ?? [DEFAULT_TRACKS.test, ...fallbacksFor(DEFAULT_TRACKS.test)],
+            },
             disabledProviders: [...this.disabledProviders],
-            modelKeys: MODELS.map((m) => m.key),
+            models: MODELS.map(({ key, provider }) => ({ key, provider })),
             designModels: f?.designModels.map(nodeId.design) ?? [],
             parallelNodes: f ? this.parallelNodes(f) : [],
             verify: f ? this.verifyState(f) : { tasks: [], rounds: [] },
             lit: f?.lit ?? ["idea"],
             ...(f?.fixingNodes?.length ? { fixingNodes: f.fixingNodes } : {}),
             permission: this.d.broker.current(),
-            specGap: this.specGap ? { id: this.specGap.id, question: this.specGap.question } : null,
+            specGap: this.clarifications.current(),
             agentRuns: this.d.hub.refs(),
         };
     }
@@ -242,6 +327,9 @@ export class Orchestrator {
         if (action.type.startsWith("onboarding.")) return this.onboardingAct(action as Extract<Action, { type: `onboarding.${string}` }>);
         // The card's own buttons are the only way out of onboarding.
         if (this.onboarding && !["permission", "specGap"].includes(action.type)) return;
+        if (action.type.startsWith("savedIdeas.")) {
+            return this.actSavedIdeas(action as Extract<Action, { type: `savedIdeas.${string}` }>);
+        }
         switch (action.type) {
             case "start":
                 return this.start(action.prompt);
@@ -254,6 +342,8 @@ export class Orchestrator {
                 return this.lockBehavior(action.optionId);
             case "pass":
                 return this.pass();
+            case "resolveEvolution":
+                return this.decideEvolution(action.fingerprint, action.choice);
             case "reflect":
                 return this.reflect(action.choice);
             case "sendBack":
@@ -263,22 +353,26 @@ export class Orchestrator {
             case "stop":
                 return this.stop();
             case "retry":
+                this.clearQuotaPause();
                 return this.feature ? this.resume() : this.showIdea();
             case "setProviderEnabled":
                 if (action.enabled) this.disabledProviders.delete(action.provider);
                 else if (Object.hasOwn(PROVIDER_LABELS, action.provider)) this.disabledProviders.add(action.provider);
                 return this.push();
+            case "setWorkerModels":
+                if ((action.track === "build" || action.track === "test") && action.models.length &&
+                    action.models.every((key) => MODELS.some((model) => model.key === key))) {
+                    this.workerModels[action.track] = [...new Set(action.models)];
+                    this.setSetting("workerModels", this.workerModels);
+                    this.push();
+                }
+                return;
             case "setStageModels":
                 return this.setStageModels(action.stage, action.models);
             case "permission":
                 return this.d.broker.answer(action.id, action.allow);
             case "specGap":
-                if (this.specGap?.id === action.id) {
-                    const gap = this.specGap;
-                    this.specGap = null;
-                    gap.resolve(action.answer);
-                    this.push();
-                }
+                this.clarifications.answer(action.id, action.answer);
                 return;
         }
     }
@@ -443,6 +537,7 @@ export class Orchestrator {
                 tx.delete(t.settings).where(eq(t.settings.key, "onboarding.draft")).run();
                 return registered;
             });
+            this.seedCalibrationTaste();
             this.stageConfigs = configs;
             this.setSetting("stageConfigs", configs);
             this.onboarding = null;
@@ -464,13 +559,79 @@ export class Orchestrator {
 
     // ── 01 · intent ──────────────────────────────────────────────────────────
 
-    private showIdea(): void {
+    private showIdea(feedback?: { saved?: boolean; saveError?: string }): void {
         this.feature = null;
         this.moving = false;
         this.status = "awaiting intent";
         const project = this.currentProject();
-        this.modal = { kind: "idea", prompt: this.lastPrompt, project: project?.name ?? null };
+        const savedCount = this.d.db.select({ total: count() }).from(t.savedIdeas).where(eq(t.savedIdeas.status, "saved")).get()?.total ?? 0;
+        this.modal = { kind: "idea", prompt: this.lastPrompt, project: project?.name ?? null, ...(savedCount ? { savedCount } : {}), ...feedback };
         this.push();
+    }
+
+    private showSavedIdeas(error?: string): void {
+        this.modal = {
+            kind: "savedIdeas", ideas: this.savedIdeas.list({ includeArchived: true }),
+            projects: this.d.db.select({ id: t.projects.id, name: t.projects.name }).from(t.projects).orderBy(asc(t.projects.name)).all(),
+            ...(error ? { error } : {}),
+        };
+        this.push();
+    }
+
+    private async actSavedIdeas(action: Extract<Action, { type: `savedIdeas.${string}` }>): Promise<void> {
+        if (this.moving || this.startingFeature) return;
+        const onIntent = this.modal?.kind === "idea";
+        if (onIntent && action.type === "savedIdeas.save") {
+            this.lastPrompt = action.prompt;
+            try {
+                this.savedIdeas.create({ prompt: action.prompt, projectId: this.currentProject()?.id ?? null, flowId: "feature-ui" });
+                this.lastPrompt = "";
+                this.showIdea({ saved: true });
+            } catch (error) {
+                this.showIdea({ saveError: error instanceof Error ? error.message : String(error) });
+            }
+            return;
+        }
+        if (onIntent && action.type === "savedIdeas.open") {
+            this.lastPrompt = action.draft;
+            this.showSavedIdeas();
+            return;
+        }
+        if (this.modal?.kind !== "savedIdeas") return;
+        try {
+            switch (action.type) {
+                case "savedIdeas.close":
+                    return this.showIdea();
+                case "savedIdeas.edit":
+                    // Both changes must succeed so a failed reassignment keeps the previous draft.
+                    this.d.db.transaction(() => {
+                        this.savedIdeas.edit(action.id, { title: action.title, prompt: action.prompt, notes: action.notes });
+                        this.savedIdeas.reassign(action.id, { projectId: action.projectId, flowId: action.flowId });
+                    });
+                    break;
+                case "savedIdeas.archive":
+                    this.savedIdeas.archive(action.id);
+                    break;
+                case "savedIdeas.restore":
+                    this.savedIdeas.restore(action.id);
+                    break;
+                case "savedIdeas.start": {
+                    const idea = this.savedIdeas.get(action.id);
+                    if (idea?.status !== "saved") throw new Error("This idea is no longer available to start.");
+                    if (idea.flowId && idea.flowId !== "feature-ui") throw new Error("This idea's flow is unavailable. Choose UI Build to start it.");
+                    const prompt = idea.notes ? `${idea.prompt}\n\nNotes:\n${idea.notes}` : idea.prompt;
+                    await this.start(prompt, idea);
+                    return;
+                }
+                default:
+                    return;
+            }
+            this.showSavedIdeas();
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (this.modal?.kind === "savedIdeas") this.showSavedIdeas(message);
+            else this.fail(message);
+        }
     }
 
     private currentProject() {
@@ -496,39 +657,138 @@ export class Orchestrator {
         return project;
     }
 
-    private async start(prompt: string): Promise<void> {
-        if (this.moving || !prompt.trim()) return;
-        this.lastPrompt = prompt.trim();
-        const project = this.currentProject() ?? (await this.chooseProject());
-        if (!project) return this.showIdea();
-        if (this.feature) {
-            this.abort.abort();
-            this.d.db.update(t.features).set({ status: "abandoned", updatedAt: new Date() }).where(eq(t.features.id, this.feature.id)).run();
+    private async start(prompt: string, savedIdea?: SavedIdeaRecord): Promise<void> {
+        if (this.moving || this.startingFeature || !prompt.trim()) return;
+        this.startingFeature = true;
+        try {
+            await this.startFeature(prompt.trim(), savedIdea);
+        } finally {
+            this.startingFeature = false;
         }
+    }
+
+    private async startFeature(prompt: string, savedIdea?: SavedIdeaRecord): Promise<void> {
+        const project = savedIdea?.projectId
+            ? this.d.db.select().from(t.projects).where(eq(t.projects.id, savedIdea.projectId)).get()
+            : this.currentProject() ?? (await this.chooseProject());
+        if (!project) {
+            if (savedIdea) return this.showSavedIdeas();
+            return this.showIdea();
+        }
+        this.lastPrompt = prompt;
+        const current = await gitOps.currentBranch(project.path);
+        const clean = await gitOps.isClean(project.path);
+        if (current !== project.baseBranch || !clean) {
+            const detail = current !== project.baseBranch ? `Check out ${project.baseBranch} before starting.` : "Commit or set aside the working-tree changes before starting.";
+            const message = `${detail} Agent worktrees only include committed files.`;
+            if (savedIdea) throw new Error(message);
+            this.fail(message);
+            return;
+        }
+        const baseCommit = await gitOps.git(project.path, ["rev-parse", "--verify", `refs/heads/${project.baseBranch}^{commit}`]);
+        const previous = this.feature;
 
         const id = randomUUID().slice(0, 8);
-        const pool = this.stageConfigs.design;
-        this.feature = {
+        const stageConfigs = this.configuredStagePools(project.id);
+        const workflowRouting = structuredClone({ stageConfigs, workerModels: this.workerModels });
+        const pool = workflowRouting.stageConfigs.design;
+        const feature: Checkpoint = {
+            workflowRouting,
             id,
             projectId: project.id,
             repo: project.path,
             baseBranch: project.baseBranch,
+            baseCommit,
             idea: this.lastPrompt,
             iteration: 1,
             stage: "idea",
             step: "working",
-            // v16 sends the idea to the first two design models of the pool.
-            designModels: pool.slice(0, Math.min(2, pool.length)),
+            designModels: [...pool],
             prototypes: [],
             revisionFeedback: "",
             tasks: [],
             lit: ["idea"],
         };
-        this.d.db
-            .insert(t.features)
-            .values({ id, projectId: project.id, idea: this.lastPrompt, status: "running", stage: "idea", iteration: 1, checkpoint: this.feature })
-            .run();
+        const activeVersionId = this.getSetting(`activeWorkflow:${project.id}`);
+        this.d.db.transaction((tx) => {
+            const workflowVersionId = pinWorkflow(tx, activeVersionId, workflowRouting, `nextWorkflow:${project.id}`);
+            feature.workflowVersionId = workflowVersionId;
+            const pinned = tx.select({ graph: t.workflowVersions.graph }).from(t.workflowVersions)
+                .where(eq(t.workflowVersions.id, workflowVersionId)).get()?.graph as { stageConfigs?: StageConfigs } | undefined;
+            if (pinned?.stageConfigs) {
+                workflowRouting.stageConfigs = knownPools(pinned.stageConfigs);
+                feature.designModels = [...workflowRouting.stageConfigs.design];
+            }
+            tx.insert(t.features).values({
+                id, projectId: project.id, workflowVersionId, idea: feature.idea,
+                status: "running", stage: "idea", iteration: 1, checkpoint: feature,
+            }).run();
+            if (savedIdea) this.savedIdeas.linkFeature(tx, savedIdea.id, id);
+            if (previous && !previous.passed) {
+                tx.update(t.features).set({ status: "abandoned", updatedAt: new Date() }).where(eq(t.features.id, previous.id)).run();
+            }
+        });
+        if (previous) {
+            this.abort.abort();
+            this.clarifications.drain();
+            this.clearQuotaPause();
+        }
+        if (savedIdea?.projectId) this.setSetting("currentProject", project.id);
+        this.feature = feature;
         this.abort = new AbortController();
+        await this.prepareDesign();
+    }
+
+    private configuredStagePools(projectId: string | undefined): StageConfigs {
+        const approved = projectId ? this.getSetting(`workflowPools:${projectId}`) as Partial<StageConfigs> | undefined : undefined;
+        const pools = knownPools({ ...this.stageConfigs, ...approved });
+        if (!pools.verify.some((key) => modelByKey(key).opusClass)) pools.verify.unshift("Opus");
+        return pools;
+    }
+
+    private runStageConfigs(f: Checkpoint): StageConfigs {
+        return f.workflowRouting ? knownPools(f.workflowRouting.stageConfigs) : this.stageConfigs;
+    }
+
+    private runWorkerModels(f: Checkpoint): Partial<Record<WorkerTrack, string[]>> {
+        return f.workflowRouting?.workerModels ?? this.workerModels;
+    }
+
+    private async prepareDesign(): Promise<void> {
+        const f = this.need();
+        const classifier = this.d.workTypeClassifier;
+        if (classifier && f.workTypes === undefined) {
+            const signal = this.abort.signal;
+            this.working("identifying the type of work");
+            let workTypes: string[] = [];
+            try {
+                this.requireEnabled("Opus");
+                const custom = taxonomy(this.d.db, f.projectId);
+                const prompt = classifier.prompt({ idea: f.idea });
+                const accepted = new Set([...WORK_TYPES, ...custom.map(({ key }) => key)]);
+                const result = await this.d.runtime.run({
+                    featureId: f.id, role: "work-type", label: "Opus · classify work", modelKey: "Opus",
+                    cwd: await this.scratch(f, "work-type"), ...prompt,
+                    ...(custom.length ? {
+                        system: `${prompt.system}\nProject taxonomy extends the seed keys. You may also choose the accepted keys listed below.`,
+                        prompt: `${prompt.prompt}\nAccepted additional work types (key: description):\n${custom.map(({ key, description }) => `${key}: ${description}`).join("\n")}`,
+                    } : {}),
+                    schema: custom.length ? z.object({ workTypes: z.array(z.string().refine((key) => accepted.has(key))) }) : classifier.schema,
+                    signal, writeScope: { patterns: [], outside: "deny" },
+                });
+                workTypes = [...new Set(result.data.workTypes)];
+            } catch (error) {
+                if (!signal.aborted) this.d.log(`[orchestrator] Work-type tagging unavailable: ${String(error)}`);
+            }
+            if (signal.aborted) return;
+            f.workTypes = workTypes;
+            this.d.db.update(t.features).set({ workTypes, checkpoint: f }).where(eq(t.features.id, f.id)).run();
+        }
+        if (this.d.modelRouter) {
+            const pool = this.runStageConfigs(f).design;
+            const enabled = pool.filter((key) => !this.disabledProviders.has(modelByKey(key).provider));
+            f.designModels = this.rankModels(f, "design", enabled.length ? enabled : pool);
+        }
         await this.runDesign();
     }
 
@@ -542,6 +802,7 @@ export class Orchestrator {
         const scratch = await this.scratch(f, "design");
         await this.guard(async () => {
             const previous = f.prototypes.map((p) => p.name);
+            const notes = this.tasteNotes(f);
             const enabledSlots = targets.filter((key) => {
                 const model = MODELS.find((model) => model.key === key);
                 return model && !this.disabledProviders.has(model.provider);
@@ -551,8 +812,8 @@ export class Orchestrator {
                 slots.map((slotKey) => {
                     const slotIndex = f.designModels.indexOf(slotKey);
                     const { system, prompt } = P.designPrompt({ idea: f.idea, repo: f.repo, feedback: f.revisionFeedback, previous });
-                    const fallbacks = [...this.stageConfigs.design, ...fallbacksFor(slotKey)].filter((k) => !f.designModels.includes(k));
-                    return this.routed(slotKey, fallbacks, async (key) => {
+                    const fallbacks = [...this.runStageConfigs(f).design, ...fallbacksFor(slotKey)].filter((k) => !f.designModels.includes(k));
+                    return this.routed(slotKey, this.rankModels(f, "design", fallbacks), async (key) => {
                         if (slotIndex >= 0 && f.designModels[slotIndex] !== key) {
                             f.designModels[slotIndex] = key;
                             f.lit = ["idea", ...f.designModels.map(nodeId.design)];
@@ -561,7 +822,7 @@ export class Orchestrator {
                             }
                             this.push();
                         }
-                        const result = await this.d.runtime.run({ featureId: f.id, role: `design:${key}`, label: `${key} · design`, modelKey: key, cwd: scratch, system, prompt, schema: P.prototypesSchema, signal: this.abort.signal });
+                        const result = await this.runHandoff(f, "design", { featureId: f.id, role: `design:${key}`, label: `${key} · design`, modelKey: key, cwd: scratch, system: withTasteGuidance(system, notes), prompt, schema: P.prototypesSchema, signal: this.abort.signal });
                         return { key, prototypes: result.data.prototypes };
                     });
                 }),
@@ -576,6 +837,8 @@ export class Orchestrator {
             f.designTargets = undefined;
             f.fixingNodes = undefined;
             this.artifact(f, "prototype", f.prototypes);
+            await this.runWorkflowAdvisories(f, f.prototypes.map(({ name, pitch }) => `${name}: ${pitch}`).join("\n"), "design");
+            if (this.abort.signal.aborted) return;
             f.stage = "design";
             this.waiting(f.iteration > 1 ? "design arena · revised prototypes" : "design arena · choose prototype");
             this.showDesign();
@@ -595,7 +858,11 @@ export class Orchestrator {
         if (!proto) return;
         f.pickedProtoId = protoId;
         this.decision(f, "design", "pick-prototype", { protoId, name: proto.name, modelKey: proto.modelKey, iteration: f.iteration, shown: f.prototypes.map((p) => ({ id: p.id, modelKey: p.modelKey, name: p.name })) });
-        f.specModel = this.stageConfigs.spec[0] ?? DEFAULT_STAGE_CONFIGS.spec[0] ?? "Hydrogen";
+        const offered = [...new Set(f.prototypes.map(({ modelKey }) => modelKey))];
+        this.observe(f, "design", "prototype-pick", offered.map((modelKey) => ({
+            modelKey, outcome: modelKey === proto.modelKey ? "win" : "loss",
+        })));
+        f.specModel = this.rankModels(f, "spec", this.runStageConfigs(f).spec)[0] ?? "Hydrogen";
         f.stage = "spec";
         this.working("routing chosen prototype to behavior spec");
         this.light([{ from: nodeId.design(proto.modelKey), to: nodeId.spec(f.specModel) }]);
@@ -612,9 +879,9 @@ export class Orchestrator {
         await this.guard(async () => {
             const targets = upstreamTargets(f, "spec");
             const { system, prompt } = P.behaviorPrompt({ idea: f.idea, repo: f.repo, protoName: proto.name, protoHtml: proto.html, feedback: f.revisionFeedback, targets });
-            const result = await this.routed(specModel, [...this.stageConfigs.spec, ...fallbacksFor(specModel)], (key) => {
+            const result = await this.routed(specModel, this.rankModels(f, "spec", [...this.runStageConfigs(f).spec, ...fallbacksFor(specModel)]), (key) => {
                 f.specModel = key;
-                return this.d.runtime.run({ featureId: f.id, role: "behavior", label: `${key} · behavior`, modelKey: key, cwd: scratch, system, prompt, schema: P.behaviorSchema, signal: this.abort.signal });
+                return this.runHandoff(f, "spec", { featureId: f.id, role: "behavior", label: `${key} · behavior`, modelKey: key, cwd: scratch, system: withTasteGuidance(system, this.tasteNotes(f)), prompt, schema: P.behaviorSchema, signal: this.abort.signal });
             });
             if (result.data.sendBack) {
                 const target = resolveTargetNode(result.data.sendBack.nodeId, targets) ?? targets.find((t) => t.nodeId === nodeId.design(proto.modelKey)) ?? targets[0];
@@ -632,6 +899,8 @@ export class Orchestrator {
                 options: result.data.decision.options.map((o, i) => ({ id: `opt${i}`, ...o })),
             };
             this.artifact(f, "behavior", { spec: f.spec, decision: f.decision });
+            await this.runWorkflowAdvisories(f, "", "spec");
+            if (this.abort.signal.aborted) return;
             f.stage = "spec";
             // A Review → Design revision carries the locked interaction rule forward.
             if (f.iteration > 1 && f.behaviorChoice) {
@@ -657,6 +926,7 @@ export class Orchestrator {
         if (!option) return;
         f.behaviorChoice = option.id;
         if (!auto) this.decision(f, "spec", "lock-behavior", { question: f.decision.question, chose: option.label, options: f.decision.options.map((o) => o.label) });
+        if (!auto && f.specModel) this.observe(f, "spec", `behavior-${f.decision.id}`, [{ modelKey: f.specModel, outcome: "win" }]);
         f.spec = `${f.spec}\n\n## Locked interaction rule\n${f.decision.question}\n→ ${option.label}: ${option.summary}`;
         await this.runBuildAndTest();
     }
@@ -668,14 +938,24 @@ export class Orchestrator {
         f.stage = "parallel";
         this.working("parallel clean-room · splitting into tasks");
         await this.guard(async () => {
-            const scratch = await this.scratch(f, "split");
+            const signal = this.abort.signal;
+            const base = f.baseCommit ?? f.baseBranch;
+            const planningDir = await gitOps.addPlanningWorktree(f.repo, `${f.id}-split`, base);
             const targets = upstreamTargets(f, "split");
-            const split = await this.routed(DEFAULT_TRACKS.split, fallbacksFor(DEFAULT_TRACKS.split), (key) =>
-                this.d.runtime.run({
-                    featureId: f.id, role: "split", label: `${key} · split`, modelKey: key, cwd: scratch,
-                    ...P.splitPrompt({ spec: f.spec ?? "", repo: f.repo, targets, ...(f.buildFeedback ? { feedback: f.buildFeedback } : {}) }), schema: P.splitSchema, signal: this.abort.signal,
-                }),
-            );
+            let split: AgentResult<z.output<typeof P.splitSchema>>;
+            try {
+                if (signal.aborted) return;
+                split = await this.routed(DEFAULT_TRACKS.split, fallbacksFor(DEFAULT_TRACKS.split), (key) =>
+                    this.runHandoff(f, "split", {
+                        featureId: f.id, role: "split", label: `${key} · split`, modelKey: key, cwd: planningDir,
+                        ...P.splitPrompt({ spec: f.spec ?? "", repo: planningDir, targets, ...(f.buildFeedback ? { feedback: f.buildFeedback } : {}) }),
+                        schema: P.splitSchema, signal, writeScope: { patterns: [], outside: "deny" },
+                    }),
+                );
+            } finally {
+                await gitOps.removeWorktree(f.repo, planningDir);
+            }
+            if (signal.aborted) return;
             if (split.data.sendBack) {
                 const target = resolveTargetNode(split.data.sendBack.nodeId, targets) ?? targets.find((x) => x.stage === "spec");
                 const stage = target?.stage === "design" ? "design" : "spec";
@@ -688,7 +968,9 @@ export class Orchestrator {
                 const tid = f.iteration === 1 ? `t${i + 1}` : `r${f.iteration}-t${i + 1}`;
                 return {
                     id: tid, title: task.title, description: task.description, files: task.files, testFiles: task.testFiles,
-                    buildModel: DEFAULT_TRACKS.build, testModel: DEFAULT_TRACKS.test,
+                    testContract: task.testContract, focusedTestCommand: task.focusedTestCommand,
+                    buildModel: this.runWorkerModels(f).build?.[0] ?? DEFAULT_TRACKS.build,
+                    testModel: this.runWorkerModels(f).test?.[0] ?? DEFAULT_TRACKS.test,
                     ...taskBranches(f.id, tid), status: "queued",
                 };
             });
@@ -766,8 +1048,8 @@ export class Orchestrator {
     }
 
     private async runTask(f: Checkpoint, task: TaskState, signal: AbortSignal = this.abort.signal): Promise<void> {
-        const buildDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-build`, task.buildBranch, f.baseBranch);
-        const testDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-test`, task.testBranch, f.baseBranch);
+        const buildDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-build`, task.buildBranch, f.baseCommit ?? f.baseBranch);
+        const testDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-test`, task.testBranch, f.baseCommit ?? f.baseBranch);
         if (task.fixFeedback && (task.fixFeedback.code || task.fixFeedback.test)) {
             const { code, test } = task.fixFeedback;
             delete task.fixFeedback;
@@ -804,7 +1086,9 @@ export class Orchestrator {
             task.budgetUsed = loop;
             task.fixing = [];
             const verdict = await this.verifyTask(f, task, signal);
-            task.rounds = [...(task.rounds ?? []), this.round(task.id, task.title, (task.rounds?.length ?? 0) + 1, verdict)];
+            const round = (task.rounds?.length ?? 0) + 1;
+            this.observeTaskVerdict(f, task, `task-${task.id}-round-${round}`, verdict, round === 1);
+            task.rounds = [...(task.rounds ?? []), this.round(task.id, task.title, round, verdict)];
             this.checkpoint();
             this.push();
             if (verdict.verdict === "pass") {
@@ -834,13 +1118,13 @@ export class Orchestrator {
                 return;
             }
             if (loop >= MAX_VERIFY_LOOPS) {
-                const answer = await this.askSpecGap(`The verifier still fails "${task.title}" after ${MAX_VERIFY_LOOPS} rounds:\n${verdict.findings.map((x) => `• (${x.fault}) ${x.note}`).join("\n")}\n\nHow should it proceed?`);
+                const answer = await this.askSpecGap(`The verifier still fails "${task.title}" after ${MAX_VERIFY_LOOPS} rounds:\n${verdict.findings.map((x) => `• (${x.fault}) ${x.note}`).join("\n")}\n\nHow should it proceed?`, signal);
                 if (signal.aborted) return;
                 f.spec = `${f.spec}\n\n## Clarification\n${answer}`;
                 loop = 0;
             } else {
                 for (const gap of gaps) {
-                    const answer = await this.askSpecGap(gap);
+                    const answer = await this.askSpecGap(gap, signal);
                     if (signal.aborted) return;
                     f.spec = `${f.spec}\n\n## Clarification\n${gap}\n→ ${answer}`;
                 }
@@ -858,7 +1142,9 @@ export class Orchestrator {
                 // Nothing changed, so verifying again can only fail the same way (and spend the verifier's usage).
                 const answer = await this.askSpecGap(
                     `"${task.title}" came back from the ${task.fixing.join(" and ")} track${task.fixing.length > 1 ? "s" : ""} with no changes, so verifying again would fail the same way:\n${verdict.findings.map((x) => `• (${x.fault}) ${x.note}`).join("\n")}\n\nHow should it proceed?`,
+                    signal,
                 );
+                if (signal.aborted) return;
                 f.spec = `${f.spec}\n\n## Clarification\n${answer}`;
                 loop = 0;
                 const told = `The verifier's findings were:\n${verdict.findings.map((x) => `- (${x.fault}) ${x.note}`).join("\n")}\n\nYour last attempt changed nothing. The developer says: ${answer}`;
@@ -875,16 +1161,74 @@ export class Orchestrator {
         }
     }
 
+    private tasteNotes(f: Checkpoint): string[] {
+        try {
+            return this.d.tasteStore?.list({ projectId: f.projectId, workTypes: f.workTypes ?? [] }) ?? [];
+        } catch (error) {
+            this.d.log(`[orchestrator] Could not load taste guidance: ${String(error)}`);
+            return [];
+        }
+    }
+
+    private routingContext(f: Checkpoint, stage: LearningStage) {
+        return { projectId: f.projectId, workTypes: f.workTypes ?? [], stage };
+    }
+
+    private rankModels(f: Checkpoint, stage: LearningStage, candidates: readonly string[]): string[] {
+        const unique = [...new Set(candidates.map(resolveModelKey))];
+        return this.d.modelRouter?.rank(this.routingContext(f, stage), unique) ?? unique;
+    }
+
+    private observe(f: Checkpoint, stage: LearningStage, event: string, outcomes: {
+        modelKey: string;
+        outcome: "win" | "loss";
+    }[]): void {
+        if (!this.d.modelRouter || !outcomes.length) return;
+        const context = this.routingContext(f, stage);
+        const at = Date.now();
+        try {
+            this.d.modelRouter.record(outcomes.map(({ modelKey, outcome }) => ({
+                ...context, modelKey: resolveModelKey(modelKey), outcome, at,
+                id: JSON.stringify([f.id, f.iteration, stage, event, modelKey]),
+            })));
+        } catch (error) {
+            this.d.log(`[orchestrator] Could not save routing evidence: ${String(error)}`);
+        }
+    }
+
+    private observeTaskVerdict(f: Checkpoint, task: TaskState, event: string, verdict: {
+        verdict: "pass" | "fail";
+        findings: readonly { fault: string }[];
+    }, firstPass: boolean): void {
+        for (const [track, modelKey, fault] of [
+            ["build", task.buildModel, "code"],
+            ["test", task.testModel, "test"],
+        ] as const) {
+            if (verdict.verdict === "pass" && firstPass) this.observe(f, track, event, [{ modelKey, outcome: "win" }]);
+            if (verdict.verdict === "fail" && verdict.findings.some((finding) => finding.fault === fault)) {
+                this.observe(f, track, event, [{ modelKey, outcome: "loss" }]);
+            }
+        }
+    }
+
+    private workerRoutes(f: Checkpoint, track: WorkerTrack, current: string, hasSession: boolean): [string, ...string[]] {
+        const pool = this.runWorkerModels(f)[track] ?? [current, ...fallbacksFor(current)];
+        const ranked = this.rankModels(f, track, pool);
+        const preferred = ranked.includes(current) && (hasSession || !this.d.modelRouter) ? current : ranked[0] ?? current;
+        return [preferred, ...ranked.filter((key) => key !== preferred)];
+    }
+
     private async runBuild(f: Checkpoint, task: TaskState, dir: string, feedback?: string, signal: AbortSignal = this.abort.signal): Promise<void> {
         const { system, prompt } = P.buildPrompt({ spec: f.spec ?? "", task, ...(feedback ? { feedback } : {}) });
-        const result = await this.routed(task.buildModel, fallbacksFor(task.buildModel), (key) => {
+        const [preferred, ...fallbacks] = this.workerRoutes(f, "build", task.buildModel, Boolean(task.buildSession));
+        const result = await this.routed(preferred, fallbacks, (key) => {
             if (key !== task.buildModel) {
                 // A different harness can't resume the old session.
                 task.buildModel = key;
                 delete task.buildSession;
                 this.push();
             }
-            return this.d.runtime.run({
+            return this.runHandoff(f, "build", {
                 featureId: f.id, role: `build:${task.id}`, label: `${key} · code`, modelKey: key, cwd: dir, system, prompt,
                 writeScope: { patterns: task.files, outside: "ask" },
                 ...(task.buildSession ? { resumeSessionId: task.buildSession } : {}), signal,
@@ -896,15 +1240,16 @@ export class Orchestrator {
     }
 
     private async runTests(f: Checkpoint, task: TaskState, dir: string, feedback?: string, signal: AbortSignal = this.abort.signal): Promise<void> {
-        const { system, prompt } = P.testPrompt({ spec: f.spec ?? "", task, testCommand: f.testCommand ?? "npm test", ...(feedback ? { feedback } : {}) });
-        const result = await this.routed(task.testModel, fallbacksFor(task.testModel), (key) => {
+        const { system, prompt } = P.testPrompt({ spec: f.spec ?? "", task, testCommand: task.focusedTestCommand ?? f.testCommand ?? "npm test", ...(feedback ? { feedback } : {}) });
+        const [preferred, ...fallbacks] = this.workerRoutes(f, "test", task.testModel, Boolean(task.testSession));
+        const result = await this.routed(preferred, fallbacks, (key) => {
             if (key !== task.testModel) {
                 // A different harness can't resume the old session.
                 task.testModel = key;
                 delete task.testSession;
                 this.push();
             }
-            return this.d.runtime.run({
+            return this.runHandoff(f, "test", {
                 featureId: f.id, role: `test:${task.id}`, label: `${key} · test`, modelKey: key, cwd: dir, system, prompt,
                 writeScope: { patterns: task.testFiles, outside: "deny" },
                 ...(task.testSession ? { resumeSessionId: task.testSession } : {}), signal,
@@ -940,13 +1285,13 @@ export class Orchestrator {
         const dir = path.join(gitOps.worktreeRoot(f.repo), name);
         await gitOps.removeWorktree(f.repo, dir).catch(() => undefined);
         await gitOps.git(f.repo, ["branch", "-D", task.verifyBranch]).catch(() => undefined);
-        await gitOps.addWorktree(f.repo, name, task.verifyBranch, f.baseBranch);
+        await gitOps.addWorktree(f.repo, name, task.verifyBranch, f.baseCommit ?? f.baseBranch);
         await gitOps.mergeInto(dir, task.buildBranch, `Merge build track: ${task.title}`);
 
-        const touched = (await gitOps.git(dir, ["diff", "--name-only", `${f.baseBranch}...HEAD`])).split("\n").filter(Boolean);
+        const touched = (await gitOps.git(dir, ["diff", "--name-only", `${f.baseCommit ?? f.baseBranch}...HEAD`])).split("\n").filter(Boolean);
         const intrusions = touched.filter((file) => task.testFiles.some((p) => matches(p, file)));
         for (const file of intrusions) {
-            await gitOps.git(dir, ["checkout", f.baseBranch, "--", file]).catch(() => gitOps.git(dir, ["rm", "-q", "-f", file]));
+            await gitOps.git(dir, ["checkout", f.baseCommit ?? f.baseBranch, "--", file]).catch(() => gitOps.git(dir, ["rm", "-q", "-f", file]));
         }
         if (intrusions.length) await gitOps.commitAll(dir, `Drop build-track edits to reserved test files: ${intrusions.join(", ")}`);
         await this.takeTestFiles(f, task, dir);
@@ -956,7 +1301,7 @@ export class Orchestrator {
         this.light(parallel.map((n) => ({ from: n.id, to: nodeId.verify(verifier) })), 820);
 
         const targets = upstreamTargets(f, "verify", task.id);
-        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: `Task "${task.title}": ${task.description}`, targets });
+        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: `Task "${task.title}": ${task.description}`, targets, changedFiles: [...task.files, ...task.testFiles] });
         this.requireEnabled(verifier);
         this.spendVerify(f);
         const result = await this.d.runtime.run({ featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal });
@@ -973,7 +1318,7 @@ export class Orchestrator {
      * whole would overwrite or conflict with the real implementation.
      */
     private async takeTestFiles(f: Checkpoint, task: TaskState, dir: string): Promise<void> {
-        const changes = (await gitOps.git(dir, ["diff", "--name-status", "--no-renames", `${f.baseBranch}...${task.testBranch}`]))
+        const changes = (await gitOps.git(dir, ["diff", "--name-status", "--no-renames", `${f.baseCommit ?? f.baseBranch}...${task.testBranch}`]))
             .split("\n")
             .filter(Boolean)
             .map((line) => {
@@ -1012,14 +1357,15 @@ export class Orchestrator {
     }
 
     private verifierModel(): string {
-        const key = this.stageConfigs.verify.find((k) => modelByKey(k).opusClass) ?? this.stageConfigs.verify[0];
-        return key ?? "Opus";
+        const pool = this.runStageConfigs(this.need()).verify;
+        return pool.find((key) => modelByKey(key).opusClass) ?? "Opus";
     }
 
     /** Merges every task into the feature branch, re-runs the whole suite, then opens Review. */
     private async integrate(): Promise<void> {
         const f = this.need();
         f.stage = "verify";
+        if (f.deliveryPrepared) return this.finishDelivery(f);
         const verifier = this.verifierModel();
         const needsVerification = f.tasks.length > 1 || f.verifyFeedback !== undefined;
         if (needsVerification) this.requireEnabled(verifier);
@@ -1030,7 +1376,7 @@ export class Orchestrator {
         const dir = path.join(gitOps.worktreeRoot(f.repo), name);
         await gitOps.removeWorktree(f.repo, dir).catch(() => undefined);
         await gitOps.git(f.repo, ["branch", "-D", branch]).catch(() => undefined);
-        await gitOps.addWorktree(f.repo, name, branch, f.baseBranch);
+        await gitOps.addWorktree(f.repo, name, branch, f.baseCommit ?? f.baseBranch);
         for (const task of f.tasks) await gitOps.mergeInto(dir, task.verifyBranch, `Merge ${task.title}`);
 
         if (needsVerification) {
@@ -1051,6 +1397,15 @@ export class Orchestrator {
                 const findingsText = [result.data.summary, ...result.data.findings.map((x) => `• (${x.fault}) ${x.note}`)].join("\n");
                 const pickedProto = f.prototypes.find((p) => p.id === f.pickedProtoId) ?? f.prototypes[0];
                 const routed = routeVerifyFindings(result.data.findings, targets, pickedProto ? { defaultDesignNodeId: nodeId.design(pickedProto.modelKey) } : {});
+                for (const task of f.tasks) {
+                    const event = `feature-round-${roundNum}-${task.id}`;
+                    if (routed.parallelNotes.has(`p_code_${task.id}`)) {
+                        this.observe(f, "build", event, [{ modelKey: task.buildModel, outcome: "loss" }]);
+                    }
+                    if (routed.parallelNotes.has(`p_test_${task.id}`)) {
+                        this.observe(f, "test", event, [{ modelKey: task.testModel, outcome: "loss" }]);
+                    }
+                }
                 // Findings for an earlier stage: you choose (the suggestion is preselected).
                 const suggested = suggestionFrom(routed);
                 if (suggested) return this.requestReturn(f, findingsText, LOOP_BACK_TARGETS.verify, suggested);
@@ -1087,19 +1442,257 @@ export class Orchestrator {
             }
             f.summary = result.data.summary;
         }
-        f.diffStat = await gitOps.diffStat(dir, f.baseBranch).catch(() => "");
-        const diff = await gitOps.featureDiff(dir, f.baseBranch).catch(() => ({ files: [], patch: "" }));
+        f.diffStat = await gitOps.diffStat(dir, f.baseCommit ?? f.baseBranch).catch(() => "");
+        const diff = await gitOps.featureDiff(dir, f.baseCommit ?? f.baseBranch).catch(() => ({ files: [], patch: "" }));
         this.artifact(f, "diff", { branch, base: f.baseBranch, ...diff });
+        f.deliveryPrepared = true;
+        this.checkpoint();
+        await this.finishDelivery(f);
+    }
+
+    private async finishDelivery(f: Checkpoint): Promise<void> {
+        const signal = this.abort.signal;
+        const { patch } = this.reviewDiff(f);
+        await this.runWorkflowAdvisories(f, patch);
+        await this.prepareTasteReview(f, patch);
+        if (signal.aborted) return;
+        const dir = path.join(gitOps.worktreeRoot(f.repo), `${f.id}-feature`);
         await gitOps.removeWorktree(f.repo, dir);
         for (const task of f.tasks) await this.removeTaskWorktrees(f, task);
-        this.d.db.update(t.features).set({ branch }).where(eq(t.features.id, f.id)).run();
-
         this.working("verified · opening final implementation");
+        const verifier = f.verifier ?? this.verifierModel();
         this.light([{ from: nodeId.verify(verifier), to: "review" }], 760);
         f.stage = "review";
         f.passed = false;
         this.waiting("review · final implementation");
         this.showReview();
+    }
+
+    private async runWorkflowAdvisories(f: Checkpoint, patch: string, phase: "design" | "spec" | "delivery" = "delivery"): Promise<void> {
+        if (!f.workflowVersionId || !this.d.workflowAdvisorySteps) return;
+        const graph = this.d.db.select({ graph: t.workflowVersions.graph }).from(t.workflowVersions)
+            .where(eq(t.workflowVersions.id, f.workflowVersionId)).get()?.graph;
+        let steps: readonly AdvisoryStep[];
+        try {
+            steps = this.d.workflowAdvisorySteps(graph).filter((step) => (step.phase ?? "delivery") === phase);
+        } catch (error) {
+            this.d.log(`[orchestrator] Unable to read optional workflow steps: ${String(error)}`);
+            return;
+        }
+        if (steps.length === 0) return;
+        const signal = this.abort.signal;
+        const cwd = await this.scratch(f, "workflow-advisory");
+        for (const step of steps) {
+            if (signal.aborted) return;
+            if (f.workflowAdvisories?.some(({ stepId }) => stepId === step.id)) continue;
+            try {
+                const candidates = step.modelPool ?? ["Opus"];
+                const modelKey = candidates.find((key) => !this.disabledProviders.has(modelByKey(key).provider) && (this.limited.get(key) ?? 0) <= this.now());
+                if (!modelKey) continue;
+                this.working(`${phase === "delivery" ? "review" : STAGE_NAMES[phase]} · ${step.title}`);
+                const result = await this.d.runtime.run({
+                    featureId: f.id, role: "workflow-advisory", label: `${modelKey} · ${step.title}`, modelKey, cwd,
+                    system: "Perform an advisory review of the supplied patch and spec. Do not use tools or modify files. Report observations only. The review cannot change the correctness verdict.",
+                    prompt: `Review focus: ${step.instructions}\n\nSpec:\n${f.spec ?? ""}\n\nPatch:\n${patch.slice(0, 30_000)}`,
+                    writeScope: { patterns: [], outside: "deny" }, signal,
+                });
+                if (signal.aborted) return;
+                f.workflowAdvisories = [...(f.workflowAdvisories ?? []), {
+                    stepId: step.id, title: step.title, summary: result.text.trim().slice(0, 3000),
+                }];
+                this.checkpoint();
+            } catch (error) {
+                if (signal.aborted) return;
+                this.d.log(`[orchestrator] Advisory step unavailable: ${String(error)}`);
+            }
+        }
+    }
+
+    private async runHandoff<S extends z.ZodType | undefined = undefined>(f: Checkpoint, stage: TunableStage, call: AgentCall<S>) {
+        if (!this.d.enableEvolution) return this.d.runtime.run(call);
+        const trials = f.promptTrials ??= {};
+        let trial = trials[stage];
+        if (!trial) {
+            trial = { variant: assignPrompt(f.id, stage, this.promptExperiments(f.projectId).stages[stage]), models: [] };
+            trials[stage] = trial;
+            this.checkpoint();
+        }
+        const result = await this.d.runtime.run({ ...call, system: withPromptExperiment(call.system, trial.variant) });
+        if (!trial.models.includes(call.modelKey)) trial.models.push(call.modelKey);
+        if (result.threadId) this.d.db.insert(t.stageRuns).values({
+            id: randomUUID(), featureId: f.id, stage, role: call.role, modelKey: call.modelKey,
+            threadId: result.threadId, sessionId: result.sessionId,
+            promptVariantId: trial.variant.id, status: "done",
+            inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
+            finishedAt: new Date(),
+        }).run();
+        return result;
+    }
+
+    private promptExperiments(projectId: string): PromptExperiments {
+        return (this.getSetting(`promptExperiments:${projectId}`) as PromptExperiments | undefined) ?? { stages: {}, lastAttemptAt: 0 };
+    }
+
+    private async tendPrompts(f: Checkpoint): Promise<void> {
+        if (!this.d.enableEvolution || this.feature !== f) return;
+        const key = `promptExperiments:${f.projectId}`;
+        try {
+            const rows = this.d.db.select({ checkpoint: t.features.checkpoint, status: t.features.status, updatedAt: t.features.updatedAt })
+                .from(t.features).where(and(eq(t.features.projectId, f.projectId), inArray(t.features.status, ["merged", "abandoned"])))
+                .orderBy(desc(t.features.updatedAt)).limit(120).all();
+            const outcomes: ComparableRunOutcome[] = [];
+            for (const row of rows) {
+                const run = row.checkpoint as Checkpoint | null;
+                if (!run?.promptTrials) continue;
+                const rounds = [...run.tasks.flatMap((task) => task.rounds ?? []), ...(run.featureRounds ?? [])];
+                // Early abandonment gives too little evidence to compare prompt quality.
+                if (!rounds.length) continue;
+                const firstPassVerify = run.iteration === 1 && rounds.every((round) => round.round === 1 && round.verdict === "pass");
+                for (const stage of tunableStages) {
+                    const trial = run.promptTrials[stage];
+                    if (!trial?.models.length) continue;
+                    const actualModel = stage === "design" ? run.prototypes.find(({ id }) => id === run.pickedProtoId)?.modelKey
+                        : stage === "spec" ? run.specModel
+                        : stage === "build" ? run.tasks[0]?.buildModel
+                        : stage === "test" ? run.tasks[0]?.testModel
+                        : trial.models[0];
+                    if (!actualModel || !trial.models.includes(actualModel)) continue;
+                    outcomes.push({
+                        runId: `${run.id}:${stage}`, featureId: run.id, stage, promptVariantId: trial.variant.id,
+                        modelKey: actualModel, workTypes: run.workTypes ?? [], firstPassVerify,
+                        finalAccepted: row.status === "merged", verifyLoops: rounds.filter(({ verdict }) => verdict === "fail").length,
+                        at: row.updatedAt?.getTime() ?? 0,
+                    });
+                }
+            }
+            const state = this.promptExperiments(f.projectId);
+            for (const stage of tunableStages) {
+                const experiment = state.stages[stage];
+                if (experiment) state.stages[stage] = evaluateExperiment(experiment, outcomes);
+            }
+            this.setSetting(key, state);
+            const completed = await this.d.db.$count(t.features, and(eq(t.features.projectId, f.projectId), eq(t.features.status, "merged")));
+            if (!gardenerDue(state, completed) || !f.workflowVersionId) return;
+            const graph = readWorkflow(this.d.db, f.workflowVersionId);
+            if (!graph) return;
+            const context = suggestionContext(this.d.db, f.projectId, graph);
+            const evidence: GardenerEvidenceRecord[] = context.evidence.flatMap((item) =>
+                item.kind === "decision" || item.kind === "verify-finding" || item.kind === "review-feedback"
+                    ? [{ id: item.id, kind: item.kind, stage: item.stage, summary: JSON.stringify(item.data).slice(0, 800) }]
+                    : [],
+            );
+            if (evidence.length < 3) return;
+            const stage = tunableStages
+                .filter((candidate) => !state.stages[candidate]?.challenger)
+                .sort((a, b) => (state.stages[a]?.active.createdAt ?? 0) - (state.stages[b]?.active.createdAt ?? 0))[0];
+            if (!stage) return;
+            const incumbent = state.stages[stage]?.active ?? baselinePrompt(stage);
+            state.lastAttemptAt = completed;
+            this.setSetting(key, state);
+            const input = gardenerPrompt({
+                stage, incumbent, outcomes, evidence,
+                requiredSchemaSummary: "Preserve the built-in stage's required output schema, Git and file scope, clean-room isolation, and mandatory correctness verification.",
+            });
+            const result = await this.runMeta(f, "prompt-gardener", {
+                ...input,
+                system: `${input.system}\nPropose supplemental handoff guidance of at most 1,500 characters. The built-in stage prompt stays in effect.`,
+            }, gardenerProposalSchema);
+            if (!result || this.feature !== f) return;
+            const { candidate } = createChallengerPromptCandidate(result, { incumbent, evidence });
+            if (candidate && candidate.text.length <= 1500) {
+                state.stages[stage] = { ...state.stages[stage], active: incumbent, challenger: candidate };
+                this.setSetting(key, state);
+            }
+        } catch (error) {
+            this.d.log(`[orchestrator] Prompt gardener unavailable: ${String(error)}`);
+        }
+    }
+
+    private async runMeta<S extends z.ZodType>(
+        f: Checkpoint, role: string, prompt: { system: string; prompt: string }, schema: S, modelKey = "Opus",
+    ): Promise<z.output<S> | undefined> {
+        const signal = this.abort.signal;
+        try {
+            this.requireEnabled(modelKey);
+            if ((this.limited.get(modelKey) ?? 0) > Date.now()) return undefined;
+            const result = await this.d.runtime.run({
+                featureId: f.id, role, label: `${modelKey} · ${role}`, modelKey,
+                cwd: await this.scratch(f, role), ...prompt, schema, signal,
+                writeScope: { patterns: [], outside: "deny" },
+            });
+            return signal.aborted ? undefined : result.data;
+        } catch (error) {
+            if (!signal.aborted) this.d.log(`[orchestrator] ${role} unavailable: ${String(error)}`);
+            return undefined;
+        }
+    }
+
+    private async prepareTasteReview(f: Checkpoint, diff: string): Promise<void> {
+        if (!this.d.tasteStore || this.abort.signal.aborted) return;
+        const input: ReviewTasteInput = {
+            idea: f.idea, spec: f.spec ?? "", summary: f.summary ?? "",
+            diff: diff.slice(0, 30_000), notes: this.tasteNotes(f),
+        };
+        if (!f.tasteReview) {
+            const candidates = this.rankModels(f, "spec", this.runStageConfigs(f).spec);
+            const reviewer = candidates.find((key) => !this.disabledProviders.has(modelByKey(key).provider) && (this.limited.get(key) ?? 0) <= this.now());
+            if (reviewer) {
+                const result = await this.runMeta(f, "taste-review", tasteReviewPrompt(input), tasteReviewSchema, reviewer);
+                if (result) f.tasteReview = {
+                    stepId: "taste-review", title: "Taste review",
+                    summary: [result.summary, ...result.findings.map((finding) => `• ${finding}`)].join("\n").slice(0, 3000),
+                };
+            }
+        }
+        if (!f.reviewChoices && !this.abort.signal.aborted) {
+            f.reviewChoices = await this.runMeta(f, "review-choices", reviewChipsPrompt(input), reviewChipsSchema);
+        }
+        if (!this.abort.signal.aborted) this.checkpoint();
+    }
+
+    private seedCalibrationTaste(): void {
+        if (!this.d.tasteStore) return;
+        const rows = this.d.db.select({ id: t.decisions.id, data: t.decisions.data }).from(t.decisions)
+            .where(and(eq(t.decisions.stage, "onboarding"), eq(t.decisions.kind, "calibration")))
+            .orderBy(desc(t.decisions.createdAt)).limit(32).all();
+        const seen = new Set<string>();
+        for (const row of rows) {
+            const answer = row.data as { questionId?: string; choice?: string };
+            const question = CALIBRATION_QUESTIONS.find(({ id }) => id === answer?.questionId);
+            if (!question || seen.has(question.id) || (answer.choice !== "a" && answer.choice !== "b")) continue;
+            seen.add(question.id);
+            try {
+                this.d.tasteStore.save(`calibration:${row.id}`, [{
+                    scope: { kind: "work-type", workType: "ui" },
+                    text: `${question.prompt}: ${question[answer.choice]}.`,
+                    evidenceIds: [row.id],
+                }]);
+            } catch (error) {
+                this.d.log(`[orchestrator] Could not apply calibration: ${String(error)}`);
+            }
+        }
+    }
+
+    private async distillTaste(f: Checkpoint, event: string): Promise<void> {
+        const store = this.d.tasteStore;
+        if (!store) return;
+        const evidence = this.d.db.select({ id: t.decisions.id, stage: t.decisions.stage, kind: t.decisions.kind, data: t.decisions.data })
+            .from(t.decisions).where(eq(t.decisions.featureId, f.id)).orderBy(desc(t.decisions.createdAt)).limit(24).all()
+            .filter(({ kind }) => ["pick-prototype", "lock-behavior", "send-back", "pass", "reflection"].includes(kind));
+        if (!evidence.length) return;
+        const context = { projectId: f.projectId, workTypes: f.workTypes ?? [] };
+        const result = await this.runMeta(f, "distill-taste", distillTastePrompt({ context, notes: this.tasteNotes(f), evidence }), distillTasteSchema);
+        if (!result) return;
+        const ids = new Set(evidence.map(({ id }) => id));
+        const notes = result.notes.filter(({ scope, evidenceIds }) =>
+            evidenceIds.length > 0 && evidenceIds.every((id) => ids.has(id)) &&
+            (scope.kind === "global" || (scope.kind === "project" ? scope.projectId === f.projectId : context.workTypes.includes(scope.workType))),
+        );
+        try {
+            store.save(`${f.id}:${f.iteration}:${event}`, notes);
+        } catch (error) {
+            this.d.log(`[orchestrator] Could not save distilled taste: ${String(error)}`);
+        }
     }
 
     /**
@@ -1139,7 +1732,7 @@ export class Orchestrator {
 
     // ── 06 · Review ──────────────────────────────────────────────────────────
 
-    private showReview(reflection: "saved" | "none" | null = null): void {
+    private showReview(): void {
         const f = this.need();
         const proto = this.picked(f);
         this.modal = {
@@ -1153,10 +1746,18 @@ export class Orchestrator {
             summary: [f.summary, f.diffStat].filter(Boolean).join("\n\n"),
             branch: f.featureBranch ?? "",
             suggestions: this.reflectionSuggestions(f),
-            chips: V16_CHIPS,
+            advisories: [...(f.tasteReview ? [f.tasteReview] : []), ...(f.workflowAdvisories ?? [])],
+            chips: f.reviewChoices?.chips ?? V16_CHIPS,
             passed: Boolean(f.passed),
             merged: f.merged ?? "",
-            reflection,
+            reflection: f.reflection ?? null,
+            evolution: f.evolutionProposal ? {
+                fingerprint: f.evolutionProposal.fingerprint,
+                title: f.evolutionProposal.title,
+                summary: describeProposal(f.evolutionProposal),
+                canTryOnce: f.evolutionProposal.kind === "workflow",
+                error: f.evolutionError,
+            } : undefined,
         };
         this.push();
     }
@@ -1191,25 +1792,83 @@ export class Orchestrator {
             return;
         }
         f.passed = true;
+        f.evolutionPending = this.d.enableEvolution;
         f.merged = `${f.featureBranch} → ${f.baseBranch}`;
         this.decision(f, "review", "pass", { iteration: f.iteration });
+        const design = f.prototypes.find(({ id }) => id === f.pickedProtoId);
+        if (design) this.observe(f, "design", "review-pass", [{ modelKey: design.modelKey, outcome: "win" }]);
+        if (f.specModel) this.observe(f, "spec", "review-pass", [{ modelKey: f.specModel, outcome: "win" }]);
+        for (const task of f.tasks) {
+            this.observe(f, "build", `review-pass-${task.id}`, [{ modelKey: task.buildModel, outcome: "win" }]);
+            this.observe(f, "test", `review-pass-${task.id}`, [{ modelKey: task.testModel, outcome: "win" }]);
+        }
         this.d.db.update(t.features).set({ status: "merged", stage: "review", checkpoint: f, updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
         this.moving = false;
         this.status = "review · merged";
         this.showReview();
+        await this.distillTaste(f, "pass");
+        await this.proposeEvolution(f);
+        await this.tendPrompts(f);
     }
 
-    private reflect(choice: number | null): void {
+    private async proposeEvolution(f: Checkpoint): Promise<void> {
+        if (!this.d.enableEvolution || !f.evolutionPending || this.feature !== f) return;
+        try {
+            const graph = readWorkflow(this.d.db, f.workflowVersionId);
+            if (!graph) return;
+            const context = suggestionContext(this.d.db, f.projectId, graph);
+            if (!hasMinimumSuggestionEvidence(context.evidence)) return;
+            const result = await this.runMeta(f, "workflow-suggestion", suggestionProposalPrompt(context), suggestionProposalSchema);
+            if (!result || this.feature !== f) return;
+            const candidate = resolveSuggestionCandidate(result, context);
+            if (!candidate || !supportsProposal(candidate, context)) return;
+            f.evolutionProposal = candidate;
+            this.checkpoint();
+            this.showReview();
+        } catch (error) {
+            this.d.log(`[orchestrator] Workflow suggestion unavailable: ${String(error)}`);
+        } finally {
+            if (this.feature === f && !this.abort.signal.aborted) {
+                delete f.evolutionPending;
+                this.checkpoint();
+            }
+        }
+    }
+
+    private decideEvolution(fingerprint: string, choice: "add" | "try-once" | "decline"): void {
         const f = this.feature;
-        if (!f?.passed) return;
+        const proposal = f?.evolutionProposal;
+        if (!f?.passed || !f.workflowVersionId || proposal?.fingerprint !== fingerprint || !["add", "try-once", "decline"].includes(choice)) return;
+        try {
+            const { workflowVersionId } = f;
+            this.d.db.transaction((tx) => {
+                resolveEvolution(tx, f.projectId, workflowVersionId, proposal, choice);
+                const { evolutionProposal: _proposal, evolutionError: _error, ...checkpoint } = f;
+                tx.update(t.features).set({ checkpoint }).where(eq(t.features.id, f.id)).run();
+            });
+            delete f.evolutionProposal;
+            delete f.evolutionError;
+        } catch (error) {
+            f.evolutionError = error instanceof Error ? error.message : String(error);
+        }
+        this.showReview();
+    }
+
+    private async reflect(choice: number | null): Promise<void> {
+        const f = this.feature;
+        if (!f?.passed || f.reflection) return;
         const suggestions = this.reflectionSuggestions(f);
         const saved = choice !== null && suggestions[choice] !== undefined;
         this.decision(f, "review", "reflection", { choice, suggestion: saved ? suggestions[choice ?? 0] : null });
-        this.showReview(saved ? "saved" : "none");
+        f.reflection = saved ? "saved" : "none";
+        this.checkpoint();
+        this.showReview();
+        if (saved) await this.distillTaste(f, "reflection");
     }
 
     /** v16's reflection cards: a candidate preference built from what you picked. */
     private reflectionSuggestions(f: Checkpoint): string[] {
+        if (f.reviewChoices) return f.reviewChoices.reflections;
         const proto = this.picked(f);
         const rule = f.decision?.options.find((o) => o.id === f.behaviorChoice);
         return [`Prefer ${proto.modelKey} for ${proto.name.toLowerCase()} interfaces`, ...(rule ? [`Default to ${rule.label.toLowerCase()} in future features`] : [])];
@@ -1240,6 +1899,12 @@ export class Orchestrator {
             (source === "review" && target === "design" ? "Lighter visual chrome and tighter spacing" : "");
         this.decision(f, source, "send-back", { target, chips, text, feedback, iteration: f.iteration });
 
+        if (source === "review") {
+            const design = f.prototypes.find(({ id }) => id === f.pickedProtoId);
+            if (target === "design" && design) this.observe(f, "design", "review-return", [{ modelKey: design.modelKey, outcome: "loss" }]);
+            if (target === "spec" && f.specModel) this.observe(f, "spec", "review-return", [{ modelKey: f.specModel, outcome: "loss" }]);
+        }
+
         // Emit while the old nodes are still on the canvas.
         if (source === "review" && target === "design") this.d.emitFlow({ kind: "return" });
         else this.d.emitFlow({
@@ -1252,6 +1917,10 @@ export class Orchestrator {
         const oldTasks = f.tasks;
         const featureDir = path.join(gitOps.worktreeRoot(f.repo), `${f.id}-feature`);
         f.iteration += 1;
+        delete f.workflowAdvisories;
+        delete f.deliveryPrepared;
+        delete f.tasteReview;
+        delete f.reviewChoices;
         f.stage = target;
         f.lit = ["idea", ...litByTarget[target]];
         delete f.featureBranch;
@@ -1324,11 +1993,19 @@ export class Orchestrator {
      */
     private stop(): void {
         const f = this.feature;
-        if (!f || !this.moving) return;
+        // Stop also cancels an automatic resume that is waiting on a usage reset.
+        const waiting = this.clearQuotaPause();
+        if (!f || !this.moving) {
+            if (f && waiting) {
+                this.status = "stopped";
+                this.modal = { kind: "error", message: `Automatic resume cancelled. Retry picks up ${STAGE_NAMES[f.stage] ?? f.stage} when you're ready, or start a new idea.`, canRetry: true };
+                this.push();
+            }
+            return;
+        }
         this.abort.abort();
         this.d.broker.cancelFeature(f.id);
-        if (this.specGap) this.specGap.resolve("");
-        this.specGap = null;
+        this.clarifications.drain();
         this.d.db.update(t.features).set({ status: "paused", checkpoint: f, updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
         this.moving = false;
         this.status = "stopped";
@@ -1344,8 +2021,8 @@ export class Orchestrator {
             this.d.db.update(t.features).set({ status: f.passed ? "merged" : "abandoned", updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
             for (const task of f.tasks) await this.removeTaskWorktrees(f, task).catch(() => undefined);
         }
-        if (this.specGap) this.specGap.resolve("");
-        this.specGap = null;
+        this.clarifications.drain();
+        this.clearQuotaPause();
         this.d.hub.clear();
         this.d.emitFlow({ kind: "reset" });
         this.showIdea();
@@ -1353,6 +2030,17 @@ export class Orchestrator {
 
     private setStageModels(stage: keyof StageConfigs, models: string[]): void {
         if (models.length === 0 || models.some((m) => !MODELS.some((x) => x.key === m))) return;
+        if (stage === "verify" && !models.some((model) => modelByKey(model).opusClass)) return;
+        const project = this.currentProject();
+        if (project) {
+            const key = `workflowPools:${project.id}`;
+            const overrides = this.getSetting(key) as Partial<StageConfigs> | undefined;
+            if (overrides?.[stage]) {
+                const remaining = { ...overrides };
+                delete remaining[stage];
+                this.setSetting(key, remaining);
+            }
+        }
         this.stageConfigs = { ...this.stageConfigs, [stage]: models };
         this.setSetting("stageConfigs", this.stageConfigs);
         this.push();
@@ -1374,7 +2062,8 @@ export class Orchestrator {
             if (f.stage === "review") return this.showReview();
         }
         // An agent step was interrupted: run that stage again (worktrees and branches are reused).
-        if (f.stage === "idea" || f.stage === "design") return this.runDesign();
+        if (f.stage === "idea") return this.prepareDesign();
+        if (f.stage === "design") return this.runDesign();
         if (f.stage === "spec") return f.decision && f.behaviorChoice ? this.lockBehavior(f.behaviorChoice, true) : this.runBehavior();
         if (f.stage === "parallel") {
             for (const task of f.tasks) if (task.status !== "done") task.status = "queued";
@@ -1495,11 +2184,8 @@ export class Orchestrator {
         return dir;
     }
 
-    private askSpecGap(question: string): Promise<string> {
-        return new Promise((resolve) => {
-            this.specGap = { id: randomUUID(), question, resolve };
-            this.push();
-        });
+    private askSpecGap(question: string, signal: AbortSignal = this.abort.signal): Promise<string> {
+        return this.clarifications.ask(question, signal);
     }
 
     private requireEnabled(key: string): void {
@@ -1513,7 +2199,7 @@ export class Orchestrator {
      * the reset time its CLI reported. The verifier passes no fallbacks: it waits for Opus.
      */
     private async routed<T>(key: string, fallbacks: string[], run: (key: string) => Promise<T>): Promise<T> {
-        const order = [...new Set([key, ...fallbacks])];
+        const order = [...new Set([key, ...fallbacks].map(resolveModelKey))];
         let last: QuotaError | undefined;
         let disabled: ProviderDisabledError | undefined;
         for (const k of order) {
@@ -1525,7 +2211,7 @@ export class Orchestrator {
                 continue;
             }
             const until = this.limited.get(k);
-            if (until && until > Date.now()) {
+            if (until && until > this.now()) {
                 last ??= new QuotaError(k, `${k} is out of usage until ${new Date(until).toLocaleTimeString()}`);
                 continue;
             }
@@ -1533,14 +2219,20 @@ export class Orchestrator {
                 return await run(k);
             } catch (err) {
                 if (!(err instanceof QuotaError)) throw err;
-                this.limited.set(k, Date.now() + resetMs(err.message));
+                this.limited.set(k, this.now() + resetMs(err.message));
                 // Survives restarts: an 87-hour reset shouldn't be rediscovered on every launch.
                 this.setSetting("modelLimits", Object.fromEntries(this.limited));
                 this.d.log(`[orchestrator] ${k} out of usage; rerouting`);
                 last = err;
             }
         }
-        throw last ?? disabled ?? new QuotaError(key, `${key} is out of usage`);
+        if (last) {
+            // Back when the earliest enabled route resets; a wake-up checks again then.
+            const resets = order.map((k) => this.limited.get(k)).filter((until): until is number => until !== undefined && until > this.now());
+            if (resets.length) throw new QuotaPauseError(last.modelKey, last.message, Math.min(...resets), order);
+            throw last;
+        }
+        throw disabled ?? new QuotaError(key, `${key} is out of usage`);
     }
 
     /** Runs a stage step; failures become an error modal instead of a crash. */
@@ -1549,8 +2241,9 @@ export class Orchestrator {
             await step();
         } catch (err) {
             if (this.abort.signal.aborted) return;
-            const message = err instanceof QuotaError
-                ? `${err.message}\n\nThe run is paused. Start it again once the limit resets, or switch this stage to another model.`
+            const message = err instanceof QuotaPauseError ? quotaPausedMessage(err.resumeAt, this.now())
+                : err instanceof QuotaError
+                ? `${err.message}\n\nPaused cleanly with your work saved. Retry once the limit resets, or switch this stage to another model.`
                 : err instanceof VerifyBudgetError ? err.message
                 : err instanceof Error ? err.message : String(err);
             this.d.log(`[orchestrator] ${message}`);
@@ -1558,7 +2251,53 @@ export class Orchestrator {
                 this.d.db.update(t.features).set({ status: "paused", checkpoint: this.feature, updatedAt: new Date() }).where(eq(t.features.id, this.feature.id)).run();
             }
             this.fail(message);
+            if (err instanceof QuotaPauseError && this.feature) {
+                const pause: QuotaPause = { featureId: this.feature.id, reason: "quota", resumeAt: err.resumeAt, routes: [...err.routes] };
+                this.setSetting(QUOTA_PAUSE_KEY, pause);
+                this.quotaWake.schedule(pause.featureId, pause.resumeAt);
+            }
         }
+    }
+
+    /** Forgets a pending automatic resume. True when one was waiting. */
+    private clearQuotaPause(): boolean {
+        const pending = this.quotaWake.cancel();
+        const stored = this.getSetting(QUOTA_PAUSE_KEY);
+        if (stored !== undefined) this.deleteSetting(QUOTA_PAUSE_KEY);
+        return pending !== null || stored !== undefined;
+    }
+
+    /** The usage window may have reset: resume if a route is open again, else wait or hand back to the user. */
+    private onQuotaWake(featureId: string): void {
+        const pause = this.getSetting(QUOTA_PAUSE_KEY) as QuotaPause | undefined;
+        const f = this.feature;
+        if (!pause || pause.featureId !== featureId || !f || f.id !== featureId || this.moving || this.onboarding) {
+            if (pause?.featureId === featureId) this.deleteSetting(QUOTA_PAUSE_KEY);
+            return;
+        }
+        const now = this.now();
+        const open = pause.routes.filter((key) => {
+            const model = MODELS.find((m) => m.key === key);
+            return model && !this.disabledProviders.has(model.provider);
+        });
+        const ready = open.some((key) => (this.limited.get(key) ?? 0) <= now);
+        if (!ready) {
+            const later = open.map((key) => this.limited.get(key)).filter((until): until is number => until !== undefined && until > now);
+            if (later.length) {
+                const resumeAt = Math.min(...later);
+                this.setSetting(QUOTA_PAUSE_KEY, { ...pause, resumeAt });
+                this.quotaWake.schedule(featureId, resumeAt);
+                this.fail(quotaPausedMessage(resumeAt, now));
+            } else {
+                // Every route is switched off: that needs you, not the clock.
+                this.deleteSetting(QUOTA_PAUSE_KEY);
+                this.fail("Paused: the models for this step are disabled for this session. Enable them under Providers, then Retry.");
+            }
+            return;
+        }
+        this.deleteSetting(QUOTA_PAUSE_KEY);
+        this.d.log(`[orchestrator] usage window reset; resuming ${featureId}`);
+        void this.resume();
     }
 
     private fail(message: string): void {
@@ -1578,6 +2317,14 @@ export function fallbacksFor(key: string): string[] {
     const provider = MODELS.find((m) => m.key === key)?.provider;
     const others = MODELS.filter((m) => m.key !== key && !m.opusClass);
     return [...others.filter((m) => m.provider !== provider), ...others.filter((m) => m.provider === provider)].map((m) => m.key);
+}
+
+const QUOTA_PAUSE_KEY = "quotaPause";
+
+export function quotaPausedMessage(resumeAt: number, now: number): string {
+    const when = new Date(resumeAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    const lead = resumeAt > now ? `Paused cleanly while waiting for the usage window to reset. Work is saved, and the run resumes automatically around ${when}.` : "Usage window has reset. Resuming shortly.";
+    return `${lead}\n\nRetry continues sooner if you switch a stage to another model, or Stop cancels the automatic resume.`;
 }
 
 /** "Resets in 48m59s" → ms; an hour when the CLI didn't say. */

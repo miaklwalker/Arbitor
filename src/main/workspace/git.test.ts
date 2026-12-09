@@ -15,11 +15,11 @@ async function repo(): Promise<string> {
 }
 
 describe("addWorktree dependency sharing", () => {
-    it("links node_modules into the worktree and never commits the link", async () => {
+    it("links installed packages into a local dependency directory without committing it", async () => {
         const dir = await repo();
         await mkdir(path.join(dir, "node_modules", "pkg"), { recursive: true });
         const wt = await addWorktree(dir, "t1", "arbiter/x/t1", "main");
-        expect(await realpath(path.join(wt, "node_modules"))).toBe(path.join(dir, "node_modules"));
+        expect(await realpath(path.join(wt, "node_modules", "pkg"))).toBe(path.join(dir, "node_modules", "pkg"));
         await writeFile(path.join(wt, "b.txt"), "b\n");
         await commitAll(wt, "change");
         const files = await git(wt, ["show", "--name-only", "--format=", "HEAD"]);

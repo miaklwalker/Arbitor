@@ -1,19 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Action, ViewState } from "#shared/contract.ts";
-import { PROVIDER_LABELS, type Provider, type StageConfigs } from "#shared/models.ts";
+import type { Action, StageKey, ViewState } from "#shared/contract.ts";
+import { PROVIDER_LABELS, type Provider } from "#shared/models.ts";
 import { AgentStreams } from "./agent-streams.tsx";
-import { StageCanvas } from "./canvas.ts";
+import { STAGES, StageCanvas } from "./canvas.ts";
+import { HistoryPanel } from "./history-panel.tsx";
 import { RunInspector } from "./inspector.tsx";
 import { fixingNodeIds, verifyLabel } from "./verify-view.ts";
 import { isWide, ModalBody } from "./modal.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
 
-const STAGE_TITLES: Record<keyof StageConfigs, string> = { design: "Design", spec: "Behavior", verify: "Verify" };
+import { STAGE_DESCRIPTIONS, ModelGroups } from "./stage-details.tsx";
 
 export function App() {
     const [view, setView] = useState<ViewState | null>(null);
-    const [editingStageKey, setEditingStageKey] = useState<keyof StageConfigs | null>(null);
+    const [editingStageKey, setEditingStageKey] = useState<StageKey | null>(null);
     const [peeking, setPeeking] = useState(false);
+    const [historyOpen, setHistoryOpen] = useState(false);
     const [inspecting, setInspecting] = useState<string | null>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const hostRef = useRef<HTMLDivElement>(null);
@@ -55,7 +57,7 @@ export function App() {
                 fixingNodeIds: fixingNodeIds(latest.current.view?.verify, latest.current.view?.fixingNodes),
                 verifyLabel: verifyLabel(latest.current.view?.verify),
             }),
-            (key) => setEditingStageKey((cur) => (cur === key ? null : (key as keyof StageConfigs))),
+            (key) => setEditingStageKey((cur) => (cur === key ? null : key)),
             (node) => {
                 setEditingStageKey(null);
                 setInspecting((cur) => (cur === node ? null : node));
@@ -96,8 +98,9 @@ export function App() {
     // biome-ignore lint/correctness/useExhaustiveDependencies: clear the inspector when the feature changes
     useEffect(() => setInspecting(null), [featureId]);
 
+    const interrupt = Boolean(view?.permission || view?.specGap);
+    useEffect(() => { if (interrupt) setHistoryOpen(false); }, [interrupt]);
     if (!view) return null;
-    const interrupt = Boolean(view.permission || view.specGap);
     const hasModal = Boolean(view.modal || interrupt);
     const overlayHidden = !hasModal || peeking;
 
@@ -153,6 +156,9 @@ export function App() {
                             </fieldset>
                         </details>
                     ) : null}
+                    {!onboarding && !interrupt && (
+                        <button type="button" onClick={() => setHistoryOpen(true)} className="hover:text-[var(--foreground)] transition">Stats &amp; Replay</button>
+                    )}
                     {view.iteration > 1 ? <span className="text-[var(--foreground)]">round {view.iteration}</span> : null}
                     {hasModal && !onboarding ? (
                         <button type="button" onClick={togglePeek} className="hover:text-[var(--foreground)] transition">
@@ -193,47 +199,72 @@ export function App() {
             </div>
 
             <AgentStreams runs={view.agentRuns} />
+            {historyOpen && !interrupt && <HistoryPanel close={() => setHistoryOpen(false)} />}
         </>
     );
 }
 
-/** v16 `renderStageEditor`: click a stage title on the canvas to choose its models. */
-function StageEditor({ stage, view, act, close }: { stage: keyof StageConfigs; view: ViewState; act: (a: Action) => void; close: () => void }) {
-    const models = view.stageConfigs[stage];
-    const set = (next: string[]) => act({ type: "setStageModels", stage, models: next });
-    const toggle = (m: string) => {
-        if (models.includes(m)) {
-            if (models.length <= 1) return;
-            set(models.filter((x) => x !== m));
-        } else set([...models, m]);
+function StageEditor({ stage, view, act, close }: { stage: StageKey; view: ViewState; act: (a: Action) => void; close: () => void }) {
+    const configurable = stage === "design" || stage === "spec" || stage === "verify";
+    const models = configurable ? view.stageConfigs[stage] : [];
+    const set = (next: string[]) => {
+        if (configurable) act({ type: "setStageModels", stage, models: next });
     };
     return (
-        <div className="absolute top-11 left-1/2 -translate-x-1/2 w-full max-w-lg rounded-2xl modal-card px-4 py-3 text-xs space-y-2.5 z-20">
+        <section className="absolute top-11 left-1/2 -translate-x-1/2 w-full max-w-lg max-h-[60vh] overflow-y-auto rounded-2xl modal-card px-4 py-3 text-xs space-y-3 z-20" aria-label="Stage details">
             <div className="flex items-center justify-between font-mono">
-                <span>
-                    <strong>{STAGE_TITLES[stage]}</strong> · {models.length === 1 ? `pinned to ${models[0]}` : `${models.length} candidate routes`}
-                </span>
-                <button type="button" onClick={close} className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
-                    ✕
-                </button>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono">
-                <div className="flex flex-wrap gap-1.5">
-                    {view.modelKeys.map((m) => (
-                        <button key={m} type="button" onClick={() => toggle(m)} className={`px-3 py-1 rounded-full quiet-box ${models.includes(m) ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}>
-                            {m}
-                        </button>
-                    ))}
+                <div className="flex flex-wrap items-center gap-x-2">
+                    <h2 className="font-semibold">{STAGES.find((item) => item.key === stage)?.title}</h2>
+                    {configurable && <span className="text-[var(--muted-foreground)]">{models.length === 1 ? `Pinned to ${models[0]}` : `${models.length} candidate models`}</span>}
                 </div>
-                <div className="text-[var(--muted-foreground)]">
-                    pin 1:{" "}
-                    {view.modelKeys.map((m) => (
-                        <button key={m} type="button" onClick={() => set([m])} className="underline hover:text-[var(--foreground)] mx-0.5">
-                            {m}
-                        </button>
-                    ))}
-                </div>
+                <button type="button" onClick={close} aria-label="Close stage details" className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">✕</button>
             </div>
-        </div>
+            <p className="text-[var(--muted-foreground)]">{STAGE_DESCRIPTIONS[stage]}</p>
+            {configurable && <StageModelPicker choices={view.models} models={models} set={set} />}
+            {stage === "parallel" && (["build", "test"] as const).map((track) => (
+                <section key={track} className="space-y-2 border-t border-current/15 pt-3">
+                    <h3 className="font-semibold">{track === "build" ? "Build models" : "Test models"}</h3>
+                    <StageModelPicker
+                        choices={view.models}
+                        models={view.workerModels[track]}
+                        set={(models) => act({ type: "setWorkerModels", track, models })}
+                    />
+                </section>
+            ))}
+        </section>
+    );
+}
+
+function StageModelPicker({ choices, models, set }: {
+    choices: ViewState["models"];
+    models: string[];
+    set: (models: string[]) => void;
+}) {
+    const toggle = (model: string) => {
+        if (!models.includes(model)) set([...models, model]);
+        else if (models.length > 1) set(models.filter((key) => key !== model));
+    };
+    return (
+        <ModelGroups models={choices}>
+            {(keys) => (
+                <>
+                    <div className="flex flex-wrap gap-1.5">
+                        {keys.map((key) => (
+                            <button key={key} type="button" aria-pressed={models.includes(key)} onClick={() => toggle(key)} className={`px-3 py-1 rounded-full quiet-box ${models.includes(key) ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}>
+                                {key}
+                            </button>
+                        ))}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[var(--muted-foreground)]">
+                        <span>Pin one</span>
+                        {keys.map((key) => (
+                            <button key={key} type="button" aria-label={`Pin ${key}`} onClick={() => set([key])} className="underline hover:text-[var(--foreground)]">
+                                {key}
+                            </button>
+                        ))}
+                    </div>
+                </>
+            )}
+        </ModelGroups>
     );
 }

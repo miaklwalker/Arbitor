@@ -17,6 +17,8 @@ const bridge: ArbiterBridge = {
         return () => ipcRenderer.removeListener(IPC.flow, handler);
     },
     listRuns: (nodeId) => ipcRenderer.invoke(IPC.listRuns, nodeId),
+    historyOverview: (days) => ipcRenderer.invoke(IPC.historyOverview, days),
+    runReplay: (featureId) => ipcRenderer.invoke(IPC.runReplay, featureId),
     joinRun(runId, onChunk, onEnd) {
         const sub = `s${++subCounter}`;
         const chunkHandler = (_e: unknown, msg: { sub: string; chunk: unknown }) => {

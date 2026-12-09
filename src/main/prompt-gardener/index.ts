@@ -1,0 +1,35 @@
+export {
+    evaluateActivePromptRollback,
+    evaluatePromptTrial,
+    selectComparableOutcomes,
+    type EvaluateRollbackInput,
+    type EvaluateTrialInput,
+} from "./evaluator.ts";
+export {
+    buildPromptVariantId,
+    createChallengerPromptCandidate,
+    gardenerPrompt,
+    gardenerProposalSchema,
+    validatePromptCandidateText,
+    type CreateChallengerOptions,
+    type CreateChallengerResult,
+    type GardenerEvidenceRecord,
+    type GardenerPromptInput,
+    type GardenerProposalOutput,
+} from "./gardener.ts";
+export {
+    DEFAULT_GARDENER_THRESHOLDS,
+    isPromptArmId,
+    promptArmId,
+    type ComparableRunOutcome,
+    type EvaluationEvidence,
+    type GardenerThresholds,
+    type PromptCandidate,
+    type PromptStage,
+    type PromptVariantStatus,
+    type RollbackDecision,
+    type RollbackEvaluationResult,
+    type TrialDecision,
+    type TrialEvaluationResult,
+    type VariantOutcomeStats,
+} from "./types.ts";

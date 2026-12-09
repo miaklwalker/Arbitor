@@ -1,4 +1,5 @@
-import type { Provider, StageConfigs } from "./models.ts";
+import type { HistoryOverview, HistoryWindow, RunReplay } from "./history.ts";
+import type { Provider, StageConfigs, WorkerTrack } from "./models.ts";
 
 /** v16's six visible stages. */
 export type StageKey = "idea" | "design" | "spec" | "parallel" | "verify" | "review";
@@ -128,10 +129,21 @@ export interface OnboardingView {
     error?: string;
 }
 
+export interface SavedIdeaView {
+    id: string;
+    projectId: string | null;
+    flowId: string | null;
+    title: string;
+    prompt: string;
+    notes: string;
+    status: "saved" | "promoted" | "archived";
+}
+
 /** What the centered v16 modal is showing. `null` hides it (work is in flight). */
 export type ModalView =
     | OnboardingView
-    | { kind: "idea"; prompt: string; project: string | null }
+    | { kind: "idea"; prompt: string; project: string | null; savedCount?: number; saved?: boolean; saveError?: string }
+    | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; error?: string }
     | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string }
     | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
     | {
@@ -146,6 +158,8 @@ export type ModalView =
           summary: string;
           branch: string;
           suggestions: string[];
+          evolution?: { fingerprint: string; title: string; summary: string; canTryOnce: boolean; error?: string };
+          advisories?: { stepId: string; title: string; summary: string }[];
           chips: string[];
           /** Pass merged the branch; the reflection panel shows next (v16). */
           passed: boolean;
@@ -174,7 +188,8 @@ export interface ViewState {
     moving: boolean;
     modal: ModalView | null;
     stageConfigs: StageConfigs;
-    modelKeys: string[];
+    workerModels: Record<WorkerTrack, string[]>;
+    models: { key: string; provider: Provider }[];
     disabledProviders: Provider[];
     /** Design nodes taking part in this run (v16 `state.designModels`). */
     designModels: string[];
@@ -217,11 +232,19 @@ export type FlowEvent =
 /** Everything the renderer can ask the orchestrator to do. */
 export type Action =
     | { type: "start"; prompt: string }
+    | { type: "savedIdeas.save"; prompt: string }
+    | { type: "savedIdeas.open"; draft: string }
+    | { type: "savedIdeas.close" }
+    | { type: "savedIdeas.edit"; id: string; title: string; prompt: string; notes: string; projectId: string | null; flowId: string | null }
+    | { type: "savedIdeas.archive"; id: string }
+    | { type: "savedIdeas.restore"; id: string }
+    | { type: "savedIdeas.start"; id: string }
     | { type: "chooseProject" }
     | { type: "pickPrototype"; id: string }
     | { type: "lockBehavior"; optionId: string }
     | { type: "pass" }
     | { type: "reflect"; choice: number | null }
+    | { type: "resolveEvolution"; fingerprint: string; choice: "add" | "try-once" | "decline" }
     /** `nodes`: only these nodes of the target stage re-run (e.g. one design model). */
     | { type: "sendBack"; target?: LoopBackTarget; nodes?: string[]; chips: string[]; text: string }
     | { type: "reset" }
@@ -229,6 +252,7 @@ export type Action =
     | { type: "stop" }
     | { type: "retry" }
     | { type: "setProviderEnabled"; provider: Provider; enabled: boolean }
+    | { type: "setWorkerModels"; track: WorkerTrack; models: string[] }
     | { type: "setStageModels"; stage: keyof StageConfigs; models: string[] }
     | { type: "onboarding.continue" }
     | { type: "onboarding.retryDetect" }
@@ -254,6 +278,8 @@ export interface ArbiterBridge {
     hydrateThread(threadId: string): Promise<{ messages: unknown[]; activeRunId: string | null }>;
     /** Every run (live or past) behind a canvas node of the current feature, oldest first. */
     listRuns(nodeId: string): Promise<RunSummary[]>;
+    historyOverview(days?: HistoryWindow): Promise<HistoryOverview>;
+    runReplay(featureId: string): Promise<RunReplay>;
 }
 
 export interface RunSummary {
@@ -277,4 +303,6 @@ export const IPC = {
     end: "arbiter:end",
     hydrate: "arbiter:hydrate",
     listRuns: "arbiter:list-runs",
+    historyOverview: "arbiter:history-overview",
+    runReplay: "arbiter:run-replay",
 } as const;

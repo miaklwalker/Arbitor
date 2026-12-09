@@ -173,7 +173,10 @@ describe("node-targeted send-back across multi-node stages", () => {
         });
 
         await orch.init();
+        await orch.act({ type: "setStageModels", stage: "design", models: ["Opus", "Hydrogen", "Sonnet"] });
         await orch.act({ type: "start", prompt: "Add API and UI" });
+        expect(calls.filter(({ role }) => role.startsWith("design:")).map(({ modelKey }) => modelKey))
+            .toEqual(["Opus", "Hydrogen", "Sonnet"]);
         const protoId = (orch.view().modal as Extract<ViewState["modal"], { kind: "design" }>).prototypes[0]!.id;
         await orch.act({ type: "pickPrototype", id: protoId });
         await orch.act({ type: "lockBehavior", optionId: "opt0" });

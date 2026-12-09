@@ -1,0 +1,83 @@
+import { asc, count, desc, eq, exists, gte, sql } from "drizzle-orm";
+import { z } from "zod";
+import type { HistoryOverview, ModelOutcomeStats, RunReplay } from "#shared/history.ts";
+import type { Db } from "./db/client.ts";
+import * as t from "./db/schema.ts";
+
+const outcomeLimit = 20_000;
+const replayLimit = 4_000;
+const strings = z.array(z.string());
+const snapshotSchema = z.object({
+    stage: z.enum(["idea", "design", "spec", "parallel", "verify", "review"]),
+    iteration: z.number().int().positive(),
+    stageConfigs: z.object({ design: strings, spec: strings, verify: strings }),
+    designModels: strings,
+    parallelNodes: z.array(z.object({ id: z.string(), label: z.string() })),
+    lit: strings,
+    status: z.string(),
+    runs: strings.default([]),
+});
+const flowSchema = z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("reset") }),
+    z.object({ kind: z.literal("return") }),
+    z.object({ kind: z.literal("light"), pairs: z.array(z.object({ from: z.string(), to: z.string() })), duration: z.number().optional() }),
+    z.object({
+        kind: z.literal("sendBack"), from: z.string(), to: strings,
+        rewindTo: z.enum(["design", "spec", "parallel", "verify"]).optional(),
+    }),
+]);
+
+export function loadHistoryOverview(db: Db, days?: unknown): HistoryOverview {
+    const since = days === 7 || days === 30 || days === 90 ? Date.now() - days * 86_400_000 : undefined;
+    const projects = db.select({ id: t.projects.id, name: t.projects.name }).from(t.projects).orderBy(asc(t.projects.name)).all();
+    const outcomes = db.select().from(t.routingObservations)
+        .where(since === undefined ? undefined : gte(t.routingObservations.at, since))
+        .orderBy(desc(t.routingObservations.at), asc(t.routingObservations.id)).limit(outcomeLimit + 1).all();
+    const stats = new Map<string, ModelOutcomeStats>();
+    for (const { projectId, stage, modelKey, workTypes, outcome } of outcomes.slice(0, outcomeLimit)) {
+        for (const workType of [null, ...new Set(workTypes)]) {
+            const lookup = JSON.stringify([projectId, stage, modelKey, workType]);
+            const row = stats.get(lookup) ?? { projectId, stage, modelKey, workType, wins: 0, losses: 0 };
+            if (outcome === "win") row.wins++;
+            else row.losses++;
+            stats.set(lookup, row);
+        }
+    }
+    const usage = db.select({
+        projectId: t.features.projectId, stage: t.stageRuns.stage, modelKey: t.stageRuns.modelKey,
+        runs: count(), inputTokens: sql<number>`coalesce(sum(${t.stageRuns.inputTokens}), 0)`,
+        outputTokens: sql<number>`coalesce(sum(${t.stageRuns.outputTokens}), 0)`,
+    }).from(t.stageRuns).innerJoin(t.features, eq(t.stageRuns.featureId, t.features.id))
+        .where(since === undefined ? undefined : gte(t.stageRuns.startedAt, new Date(since)))
+        .groupBy(t.features.projectId, t.stageRuns.stage, t.stageRuns.modelKey).all();
+    const findings = db.select({ projectId: t.features.projectId, fault: t.verifyFindings.fault, count: count() })
+        .from(t.verifyFindings).innerJoin(t.features, eq(t.verifyFindings.featureId, t.features.id))
+        .where(since === undefined ? undefined : gte(t.verifyFindings.createdAt, new Date(since)))
+        .groupBy(t.features.projectId, t.verifyFindings.fault).all();
+    const replays = db.select({
+        id: t.features.id, label: t.features.idea, projectId: t.features.projectId, startedAt: t.features.createdAt, status: t.features.status,
+    }).from(t.features).where(exists(db.select({ id: t.topologyEvents.id }).from(t.topologyEvents).where(eq(t.topologyEvents.featureId, t.features.id))))
+        .orderBy(desc(t.features.createdAt), desc(t.features.id)).limit(100).all()
+        .map(({ label, startedAt, ...feature }) => ({
+            ...feature, label: label.replace(/\s+/g, " ").trim().slice(0, 120), startedAt: startedAt.getTime(),
+        }));
+    return { projects, modelOutcomes: [...stats.values()], usage, findings, replays, outcomesTruncated: outcomes.length > outcomeLimit };
+}
+
+export function loadRunReplay(db: Db, featureId: unknown): RunReplay {
+    if (typeof featureId !== "string" || !featureId || featureId.length > 128) return { events: [], truncated: false };
+    const rows = db.select().from(t.topologyEvents).where(eq(t.topologyEvents.featureId, featureId))
+        .orderBy(asc(t.topologyEvents.createdAt), sql`rowid`).limit(replayLimit + 1).all();
+    const events: RunReplay["events"] = [];
+    for (const { kind, data, createdAt } of rows.slice(0, replayLimit)) {
+        const at = createdAt.getTime();
+        if (kind === "snapshot") {
+            const result = snapshotSchema.safeParse(data);
+            if (result.success) events.push({ kind, at, data: result.data });
+        } else {
+            const result = flowSchema.safeParse(data);
+            if (result.success) events.push({ kind, at, data: result.data });
+        }
+    }
+    return { events, truncated: rows.length > replayLimit };
+}

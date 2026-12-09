@@ -924,7 +924,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
         expect(connectConnectedHtml).toContain("Claude Code");
         expect(connectConnectedHtml).toContain("Antigravity");
         expect(connectConnectedHtml).toContain("4 models available");
-        expect(connectConnectedHtml).toContain("GPT-5.5");
+        expect(connectConnectedHtml).toContain("GPT-6.2 Sol");
 
         const connectMissingHtml = renderStep({
             ...connected,
@@ -952,7 +952,10 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
         // 5.3 propose: normal & verifyBlocked
         const proposeHtml = renderStep({ ...connected, step: "propose" });
         expect(proposeHtml).toContain("Your starting workflow");
-        expect(proposeHtml).toContain("Six stages. Tap one to change its models.");
+        expect(proposeHtml).toContain("Models generate prototypes for you to compare.");
+        for (const provider of ["Claude Code", "Antigravity", "OpenAI"]) {
+            expect(proposeHtml).toContain(`<legend class="font-medium">${provider}</legend>`);
+        }
         expect(proposeHtml).toContain("Build & Test");
         expect(proposeHtml).toContain("Verify");
         expect(proposeHtml).toContain("workflow v1");

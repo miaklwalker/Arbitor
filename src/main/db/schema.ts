@@ -1,4 +1,4 @@
-import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 /** PLAN §6. M1 writes projects → features → stage runs, artifacts, decisions and checkpoints. */
 
@@ -145,3 +145,92 @@ export const topologyEvents = sqliteTable("topology_events", {
     data: json<unknown>("data").notNull(),
     createdAt: createdAt(),
 });
+
+/** Thompson-sampling bandit arm state per (scope, work_type, stage, arm) (PLAN §6, §7.1). */
+export const banditArms = sqliteTable(
+    "bandit_arms",
+    {
+        scope: text("scope").notNull(),
+        workType: text("work_type").notNull(),
+        stage: text("stage").notNull(),
+        arm: text("arm").notNull(),
+        alpha: real("alpha").notNull().default(0),
+        beta: real("beta").notNull().default(0),
+        lastUpdated: integer("last_updated").notNull(),
+    },
+    (table) => [primaryKey({ columns: [table.scope, table.workType, table.stage, table.arm] })],
+);
+
+/** Recorded routing outcomes keyed by observation ID for durable idempotency across restarts. */
+export const routingObservations = sqliteTable("routing_observations", {
+    id: text("id").primaryKey(),
+    projectId: text("project_id").notNull(),
+    stage: text("stage").notNull(),
+    workTypes: json<string[]>("work_types").notNull(),
+    modelKey: text("model_key").notNull(),
+    outcome: text("outcome", { enum: ["win", "loss"] }).notNull(),
+    at: integer("at").notNull(),
+    recordedAt: createdAt(),
+});
+
+/** Private distilled taste preferences, scoped globally, by project, or by work type (PLAN §6, §7.3). */
+export const tasteNotes = sqliteTable(
+    "taste_notes",
+    {
+        id: id(),
+        scopeKind: text("scope_kind", { enum: ["global", "project", "work-type"] }).notNull(),
+        scopeTarget: text("scope_target").notNull(),
+        text: text("text").notNull(),
+        normalizedText: text("normalized_text").notNull(),
+        reinforcements: integer("reinforcements").notNull().default(1),
+        createdAt: createdAt(),
+        updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+    },
+    (table) => [uniqueIndex("taste_notes_scope_norm_idx").on(table.scopeKind, table.scopeTarget, table.normalizedText)],
+);
+
+/** Links each taste note to the actual evidence IDs (decisions, artifacts, findings) supporting it. */
+export const tasteNoteEvidence = sqliteTable(
+    "taste_note_evidence",
+    {
+        noteId: text("note_id")
+            .notNull()
+            .references(() => tasteNotes.id, { onDelete: "cascade" }),
+        evidenceId: text("evidence_id").notNull(),
+        batchId: text("batch_id").notNull(),
+        createdAt: createdAt(),
+    },
+    (table) => [primaryKey({ columns: [table.noteId, table.evidenceId] })],
+);
+
+/** Recorded taste-distillation batch IDs for durable idempotency across retries and restarts. */
+export const tasteBatches = sqliteTable("taste_batches", {
+    id: text("id").primaryKey(),
+    noteCount: integer("note_count").notNull(),
+    createdAt: createdAt(),
+});
+
+export const savedIdeas = sqliteTable(
+    "saved_ideas",
+    {
+        id: text("id").primaryKey(),
+        projectId: text("project_id").references(() => projects.id),
+        flowId: text("flow_id"),
+        title: text("title").notNull(),
+        prompt: text("prompt").notNull(),
+        notes: text("notes").notNull().default(""),
+        status: text("status", { enum: ["saved", "promoted", "archived"] })
+            .notNull()
+            .default("saved"),
+        promotedFeatureId: text("promoted_feature_id").references(() => features.id),
+        createdAt: integer("created_at", { mode: "timestamp_ms" })
+            .notNull()
+            .$defaultFn(() => new Date()),
+        updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+    },
+    (table) => [
+        index("saved_ideas_status_updated_idx").on(table.status, table.updatedAt),
+        index("saved_ideas_project_idx").on(table.projectId),
+        uniqueIndex("saved_ideas_promoted_feature_uidx").on(table.promotedFeatureId),
+    ],
+);

@@ -201,7 +201,7 @@ describe("ACP account detection adapter (§5.1)", () => {
         await mkdir(homeDir, { recursive: true });
 
         process.env.HOME = homeDir;
-        process.env.PATH = [binDir, path.dirname(process.execPath), "/usr/bin", "/bin"].join(":");
+        process.env.PATH = [binDir, "/usr/bin", "/bin"].join(":");
         delete process.env.ANTHROPIC_API_KEY;
         delete process.env.ANTHROPIC_AUTH_TOKEN;
         delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
@@ -275,7 +275,7 @@ describe("ACP account detection adapter (§5.1)", () => {
 
         await writeFile(codex, `#!${process.execPath}\nprocess.exit(process.argv.slice(2).join(" ") === "login status" ? 0 : 2);\n`, "utf8");
         await chmod(codex, 0o755);
-        expect((await runDetect())[2]).toEqual({ provider: "openai", label: "OpenAI", state: "connected", models: ["GPT-5.5"] });
+        expect((await runDetect())[2]).toEqual({ provider: "openai", label: "OpenAI", state: "connected", models: ["GPT-6.2 Sol"] });
 
         await writeFile(codex, `#!${process.execPath}\nprocess.exit(1);\n`, "utf8");
         expect((await runDetect())[2]).toMatchObject({ provider: "openai", state: "missing", models: [] });

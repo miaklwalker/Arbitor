@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import type { AccountStatus, Action, OnboardingView } from "#shared/contract.ts";
-import { DEFAULT_TRACKS, MODELS, type StageConfigs } from "#shared/models.ts";
+import type { AccountStatus, Action, OnboardingView, StageKey } from "#shared/contract.ts";
+import { DEFAULT_TRACKS, MODELS } from "#shared/models.ts";
+import { ModelGroups, STAGE_DESCRIPTIONS } from "./stage-details.tsx";
 import { onboardingKey } from "./onboarding-keys.ts";
 
 /** The quiet onboarding card (PLAN §9): connect → scan → propose → calibrate → ready, in the v16 modal. */
@@ -20,8 +21,7 @@ const LOCKED_LINE = "Locked stage. Models can change; the stage stays.";
 const muted = "text-[var(--muted-foreground)]";
 
 function availableOf(accounts: AccountStatus[]): string[] {
-    const keys = new Set(accounts.filter((a) => a.state === "connected").flatMap((a) => a.models));
-    return MODELS.map((m) => m.key).filter((k) => keys.has(k));
+    return accounts.filter((account) => account.state === "connected").flatMap((account) => account.models);
 }
 
 function Dots({ step }: { step: OnboardingView["step"] }) {
@@ -72,7 +72,7 @@ export function calibrationSummary(modal: OnboardingView): string {
 
 export function OnboardingCard({ modal, act }: { modal: OnboardingView; act: Act }) {
     const { step } = modal;
-    const [selected, setSelected] = useState<keyof StageConfigs | "idea" | "parallel" | "review">("design");
+    const [selected, setSelected] = useState<StageKey>("design");
     const root = useRef<HTMLDivElement>(null);
 
     const detecting = modal.accounts.some((a) => a.state === "detecting");
@@ -178,17 +178,21 @@ function Scan({ modal, act }: { modal: OnboardingView; act: Act }) {
     );
 }
 
-function Propose({ modal, act, selected, setSelected }: { modal: OnboardingView; act: Act; selected: string; setSelected: (s: never) => void }) {
+function Propose({ modal, act, selected, setSelected }: { modal: OnboardingView; act: Act; selected: StageKey; setSelected: (stage: StageKey) => void }) {
     const available = availableOf(modal.accounts);
-    const pick = (stage: string) => (setSelected as (s: string) => void)(stage);
+    const modelChoices = [
+        ...MODELS.filter((model) => model.provider !== "openai"),
+        ...modal.accounts.filter((account) => account.provider === "openai")
+            .flatMap(({ provider, models }) => models.map((key) => ({ key, provider }))),
+    ];
     return (
         <>
-            <Header title="Your starting workflow" subtitle="Six stages. Tap one to change its models." step="propose" />
+            <Header title="Your starting workflow" subtitle="Choose a stage to see what it does and select its models." step="propose" />
             <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono">
                 {STAGES.map((s, i) => (
                     <span key={s.key} className="flex items-center gap-1.5">
                         {i > 0 ? <span className={muted}>→</span> : null}
-                        <button type="button" onClick={() => pick(s.key)} className={`px-3 py-1 rounded-full quiet-box ${selected === s.key ? "selected-fill font-medium" : ""}`}>
+                        <button type="button" onClick={() => setSelected(s.key)} className={`px-3 py-1 rounded-full quiet-box ${selected === s.key ? "selected-fill font-medium" : ""}`}>
                             {s.name}
                             {"locked" in s ? <span aria-label="locked"> 🔒︎</span> : null}
                         </button>
@@ -196,7 +200,7 @@ function Propose({ modal, act, selected, setSelected }: { modal: OnboardingView;
                 ))}
             </div>
             <div className="rounded-xl px-4 py-3 quiet-box text-xs font-mono space-y-2.5 min-h-[72px]">
-                {selected === "idea" || selected === "review" ? <p className={muted}>You decide at this stage. No model pool.</p> : null}
+                <p className={muted}>{STAGE_DESCRIPTIONS[selected]}</p>
                 {selected === "parallel" ? (
                     <>
                         <p>
@@ -207,25 +211,29 @@ function Propose({ modal, act, selected, setSelected }: { modal: OnboardingView;
                 ) : null}
                 {selected === "design" || selected === "spec" || selected === "verify" ? (
                     <>
-                        <div className="flex flex-wrap gap-1.5">
-                            {MODELS.map((m) => {
-                                const stage = selected as keyof StageConfigs;
-                                const inPool = modal.stageConfigs[stage].includes(m.key);
-                                const off = !available.includes(m.key);
-                                return (
-                                    <button
-                                        key={m.key}
-                                        type="button"
-                                        disabled={off}
-                                        title={off ? "account not connected" : undefined}
-                                        onClick={() => act({ type: "onboarding.toggleModel", stage, model: m.key })}
-                                        className={`px-3 py-1 rounded-full quiet-box ${inPool ? "selected-fill font-medium sel" : ""} ${off ? "opacity-35 cursor-not-allowed" : ""}`}
-                                    >
-                                        {m.label}
-                                    </button>
-                                );
-                            })}
-                        </div>
+                        <ModelGroups models={modelChoices}>
+                            {(keys) => (
+                                <div className="flex flex-wrap gap-1.5">
+                                    {keys.map((key) => {
+                                        const inPool = modal.stageConfigs[selected].includes(key);
+                                        const off = !available.includes(key);
+                                        return (
+                                            <button
+                                                key={key}
+                                                type="button"
+                                                aria-pressed={inPool}
+                                                disabled={off}
+                                                title={off ? "account not connected" : undefined}
+                                                onClick={() => act({ type: "onboarding.toggleModel", stage: selected, model: key })}
+                                                className={`px-3 py-1 rounded-full quiet-box ${inPool ? "selected-fill font-medium sel" : ""} ${off ? "opacity-35 cursor-not-allowed" : ""}`}
+                                            >
+                                                {key}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            )}
+                        </ModelGroups>
                         {selected === "verify" ? <p className={muted}>{LOCKED_LINE}</p> : null}
                     </>
                 ) : null}

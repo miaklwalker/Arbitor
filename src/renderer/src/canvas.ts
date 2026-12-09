@@ -7,13 +7,13 @@
 import type { StageKey, TrackNode } from "#shared/contract.ts";
 import type { StageConfigs } from "#shared/models.ts";
 
-export const STAGES: Array<{ key: StageKey; title: string; x: number; configurable: boolean }> = [
-    { key: "idea", title: "Idea", x: 0.06, configurable: false },
-    { key: "design", title: "Design", x: 0.22, configurable: true },
-    { key: "spec", title: "Behavior", x: 0.4, configurable: true },
-    { key: "parallel", title: "Build & Test", x: 0.6, configurable: false },
-    { key: "verify", title: "Verify", x: 0.79, configurable: true },
-    { key: "review", title: "Review", x: 0.94, configurable: false },
+export const STAGES: Array<{ key: StageKey; title: string; x: number }> = [
+    { key: "idea", title: "Idea", x: 0.06 },
+    { key: "design", title: "Design", x: 0.22 },
+    { key: "spec", title: "Behavior", x: 0.4 },
+    { key: "parallel", title: "Build & Test", x: 0.6 },
+    { key: "verify", title: "Verify", x: 0.79 },
+    { key: "review", title: "Review", x: 0.94 },
 ];
 
 const ASYM_Y: Record<number, number[]> = {
@@ -102,14 +102,14 @@ export class StageCanvas {
     private raf = 0;
     private readonly resizeObserver: ResizeObserver;
     private iteration = 1;
-    hoveredStageKey: string | null = null;
+    hoveredStageKey: StageKey | null = null;
     hoveredNodeId: string | null = null;
 
     constructor(
         private readonly canvas: HTMLCanvasElement,
         host: HTMLElement,
         private readonly inputs: () => CanvasInputs,
-        private readonly onStageClick: (key: string) => void,
+        private readonly onStageClick: (key: StageKey) => void,
         private readonly onNodeClick: (nodeId: string) => void = () => {},
     ) {
         const ctx = canvas.getContext("2d");
@@ -671,12 +671,14 @@ export class StageCanvas {
         const rect = this.canvas.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
-        let hit: string | null = null;
+        let hit: StageKey | null = null;
         if (my <= 38) {
+            let nearest = 44;
             for (const st of STAGES) {
-                if (st.configurable && Math.abs(mx - st.x * this.cw) < 44) {
+                const distance = Math.abs(mx - st.x * this.cw);
+                if (distance < nearest) {
+                    nearest = distance;
                     hit = st.key;
-                    break;
                 }
             }
         }

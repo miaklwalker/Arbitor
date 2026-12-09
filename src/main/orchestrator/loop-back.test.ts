@@ -8,18 +8,44 @@ import { RunHub } from "../agents/run-hub.ts";
 import { openDb } from "../db/client.ts";
 import * as t from "../db/schema.ts";
 import { commitAll, git } from "../workspace/git.ts";
+import type { RoutingObservation } from "./learning.ts";
 import { Orchestrator, type OrchestratorDeps } from "./orchestrator.ts";
+import { workflowAdvisorySteps } from "./workflow-execution.ts";
+import { applyWorkflowPatch, defaultWorkflowGraph, type WorkflowPatch } from "../workflow/index.ts";
+import { createTasteStore } from "../taste/store.ts";
 
 it("routes feedback across stages and runs another revision in the same feature", async () => {
     const repo = await realpath(await mkdtemp(path.join(tmpdir(), "arbiter-loop-back-")));
     const db = openDb(":memory:", path.resolve("drizzle"));
-    const calls: Array<{ role: string; prompt: string }> = [];
+    const calls: Array<{ role: string; prompt: string; modelKey: string }> = [];
     const flows: FlowEvent[] = [];
+    const observations: RoutingObservation[] = [];
     let failSpec = true;
+    const trialPatch: WorkflowPatch = { kind: "add-step", step: {
+        id: "accessibility", label: "Accessibility review", stage: "review", placement: "before",
+        handler: "advisory-review", advisory: true, readOnly: true,
+        config: { focus: "Accessibility", rubric: "Check keyboard access." },
+    } };
 
     const runtime = {
-        async run({ role, prompt, cwd }: { role: string; prompt: string; cwd: string }) {
-            calls.push({ role, prompt });
+        async run({ role, prompt, cwd, modelKey }: { role: string; prompt: string; cwd: string; modelKey: string }) {
+            calls.push({ role, prompt, modelKey });
+            if (role === "workflow-advisory") return { text: "The implementation is consistent." };
+            if (role === "taste-review") return { data: { summary: "The names fit the codebase.", findings: [] } };
+            if (role === "review-choices") return { data: { chips: ["Tighten spacing"], reflections: ["Prefer compact interfaces"] } };
+            if (role === "distill-taste") {
+                const evidence = db.select().from(t.decisions).all().find(({ id, kind }) => kind === "pick-prototype" && prompt.includes(id));
+                return { data: { notes: evidence ? [
+                    { scope: { kind: "project", projectId: "project" }, text: "Prefer compact interfaces.", evidenceIds: [evidence.id] },
+                ] : [] } };
+            }
+            if (role === "workflow-suggestion") {
+                const evidence = db.select().from(t.decisions).all().find(({ id, kind }) => kind === "send-back" && prompt.includes(id));
+                return { data: { candidate: evidence ? {
+                    title: "Review keyboard access", summary: "Check keyboard navigation.", kind: "workflow",
+                    evidenceIds: [evidence.id], payload: { kind: "workflow", rationale: "Follow up on interaction feedback.", patch: trialPatch },
+                } : null } };
+            }
             let data: unknown;
             if (role.startsWith("design:")) {
                 data = { prototypes: [{ name: "Compact", pitch: "Short", html: "<p>Compact</p>" }] };
@@ -36,12 +62,20 @@ it("routes feedback across stages and runs another revision in the same feature"
             } else {
                 data = { verdict: "pass", findings: [], summary: "Verified." };
             }
-            return { data, sessionId: role };
+            return { data, sessionId: role, threadId: role, usage: { inputTokens: 1, outputTokens: 1 } };
         },
     } as unknown as OrchestratorDeps["runtime"];
 
     const deps: OrchestratorDeps = {
-        db, runtime, broker: new PermissionBroker(() => {}, () => {}), hub: new RunHub(() => {}),
+        db, runtime,
+        modelRouter: {
+            rank: (context, candidates) => context.stage === "build" ? [...candidates].reverse() : [...candidates],
+            record: (batch) => { observations.push(...batch); },
+        },
+        workflowAdvisorySteps,
+        enableEvolution: true,
+        tasteStore: createTasteStore(db),
+        broker: new PermissionBroker(() => {}, () => {}), hub: new RunHub(() => {}),
         emitState: () => {}, emitFlow: (event) => flows.push(event), pickProject: async () => repo,
         scratchRoot: path.join(repo, ".git", "scratch"), log: () => {},
     };
@@ -49,7 +83,25 @@ it("routes feedback across stages and runs another revision in the same feature"
         await git(repo, ["init", "-b", "main"]);
         await writeFile(path.join(repo, "README.md"), "# Sample\n");
         await commitAll(repo, "Initial commit");
+        db.insert(t.projects).values({ id: "project", name: "Fixture", path: repo, baseBranch: "main" }).run();
+        db.insert(t.workflowVersions).values([
+            { id: "original", createdBy: "suggestion", graph: applyWorkflowPatch(defaultWorkflowGraph(), {
+                kind: "add-step", step: {
+                    id: "consistency", label: "Consistency review", stage: "verify", placement: "after",
+                    handler: "advisory-review", advisory: true, readOnly: true,
+                    config: { focus: "Naming", rubric: "Check naming consistency." },
+                },
+            }) },
+            { id: "next", createdBy: "suggestion", graph: defaultWorkflowGraph() },
+        ]).run();
+        db.insert(t.settings).values([
+            { key: "currentProject", value: "project" },
+            { key: "onboarding.completedAt", value: 1 },
+            { key: "activeWorkflow:project", value: "original" },
+        ]).run();
         const arbiter = new Orchestrator(deps);
+        await arbiter.act({ type: "setWorkerModels", track: "build", models: ["Sonnet", "Hydrogen"] });
+        await arbiter.act({ type: "setWorkerModels", track: "test", models: ["Sonnet"] });
 
         await arbiter.act({ type: "setProviderEnabled", provider: "claude-code", enabled: false });
         await arbiter.act({ type: "start", prompt: "Add a feature" });
@@ -73,8 +125,15 @@ it("routes feedback across stages and runs another revision in the same feature"
         await arbiter.act({ type: "lockBehavior", optionId: "opt0" });
         expect(arbiter.view().modal?.kind).toBe("verifyFailed");
 
+        const pinnedVersion = db.select().from(t.features).get()?.workflowVersionId;
+        expect(pinnedVersion).toBeTruthy();
+        expect(db.select().from(t.workflowVersions).all().find(({ id }) => id === pinnedVersion)?.parentId).toBe("original");
+        db.insert(t.settings).values({ key: "activeWorkflow:project", value: "next" })
+            .onConflictDoUpdate({ target: t.settings.key, set: { value: "next" } }).run();
+        await arbiter.act({ type: "setWorkerModels", track: "test", models: ["Hydrogen"] });
         const reopened = new Orchestrator(deps);
         await reopened.init();
+        expect(reopened.view().workerModels).toEqual({ build: ["Sonnet", "Hydrogen"], test: ["Hydrogen"] });
         expect(reopened.view().modal?.kind).toBe("verifyFailed");
         failSpec = false;
         await sendBack(reopened, "spec", "Show an empty-state label");
@@ -96,11 +155,54 @@ it("routes feedback across stages and runs another revision in the same feature"
         await reopened.act({ type: "setProviderEnabled", provider: "claude-code", enabled: true });
         await reopened.act({ type: "retry" });
         expect(reopened.view().modal?.kind).toBe("review");
-        expect(calls.at(-1)).toMatchObject({ role: "verify:feature", prompt: expect.stringContaining("Recheck the empty-state label") });
+        expect(calls.filter(({ role }) => role === "verify:feature").at(-1)).toMatchObject({ role: "verify:feature", prompt: expect.stringContaining("Recheck the empty-state label") });
         expect(calls.filter(({ role }) => role.startsWith("build:"))).toHaveLength(builds);
+        expect(new Set(calls.filter(({ role }) => role.startsWith("build:")).map(({ modelKey }) => modelKey))).toEqual(new Set(["Hydrogen"]));
+        expect(new Set(calls.filter(({ role }) => role.startsWith("test:")).map(({ modelKey }) => modelKey))).toEqual(new Set(["Sonnet"]));
+        expect(db.select().from(t.features).get()?.workflowVersionId).toBe(pinnedVersion);
+        expect(reopened.view().modal).toMatchObject({
+            kind: "review",
+            chips: ["Tighten spacing"],
+            advisories: [
+                { stepId: "taste-review", title: "Taste review", summary: "The names fit the codebase." },
+                { stepId: "consistency", title: "Consistency review", summary: "The implementation is consistent." },
+            ],
+        });
+        expect(calls.at(-1)?.role).toBe("review-choices");
+        expect(observations).toEqual(expect.arrayContaining([
+            expect.objectContaining({ stage: "design", outcome: "win", modelKey: "Hydrogen" }),
+            expect.objectContaining({ stage: "build", outcome: "win", modelKey: "Hydrogen" }),
+            expect.objectContaining({ stage: "test", outcome: "win", modelKey: "Sonnet" }),
+        ]));
+        expect(observations.some(({ stage, outcome }) => (stage === "build" || stage === "test") && outcome === "loss")).toBe(false);
         expect(db.select().from(t.features).all()).toHaveLength(1);
         expect(db.select().from(t.tasks).all()).toHaveLength(3);
         expect(flows).toContainEqual(expect.objectContaining({ kind: "sendBack", rewindTo: "spec" }));
+
+        await reopened.act({ type: "pass" });
+        const review = reopened.view().modal;
+        if (review?.kind !== "review" || !review.evolution) throw new Error(JSON.stringify(review));
+        expect(review.evolution.title).toBe("Review keyboard access");
+        expect(deps.tasteStore?.list({ projectId: "project", workTypes: [] })).toContain("Prefer compact interfaces.");
+
+        const afterRestart = new Orchestrator(deps);
+        await afterRestart.init();
+        expect(afterRestart.view().modal).toMatchObject({ kind: "review", evolution: { fingerprint: review.evolution.fingerprint } });
+        await afterRestart.act({ type: "resolveEvolution", choice: "try-once", fingerprint: review.evolution.fingerprint });
+        await afterRestart.act({ type: "start", prompt: "Add a follow-up feature" });
+        const design = afterRestart.view().modal;
+        if (design?.kind !== "design") throw new Error(JSON.stringify(design));
+        await afterRestart.act({ type: "pickPrototype", id: design.prototypes[0]!.id });
+        await afterRestart.act({ type: "lockBehavior", optionId: "opt0" });
+        expect(afterRestart.view().modal).toMatchObject({
+            kind: "review",
+            advisories: expect.arrayContaining([{ stepId: "accessibility", title: "Accessibility review", summary: "The implementation is consistent." }]),
+        });
+        expect(db.select().from(t.settings).all().some(({ key }) => key === "nextWorkflow:project")).toBe(false);
+        expect(db.select().from(t.stageRuns).all()).toEqual(expect.arrayContaining([
+            expect.objectContaining({ stage: "build", promptVariantId: expect.stringMatching(/^build:v1:/) }),
+            expect.objectContaining({ stage: "test", promptVariantId: expect.stringMatching(/^test:v1:/) }),
+        ]));
     } finally {
         db.$client.close();
         await rm(repo, { recursive: true, force: true });

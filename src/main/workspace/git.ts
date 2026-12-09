@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { appendFile, lstat, mkdir, readFile, realpath, rm, symlink } from "node:fs/promises";
+import { appendFile, lstat, mkdir, readdir, readFile, readlink, realpath, rm, symlink, unlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -40,7 +40,10 @@ export async function addWorktree(repo: string, name: string, branch: string, ba
     await mkdir(worktreeRoot(repo), { recursive: true });
     const existing = await listWorktrees(repo);
     const resolvedDir = await realpath(dir).catch(() => dir);
-    if (existing.includes(dir) || existing.includes(resolvedDir)) return dir;
+    if (existing.includes(dir) || existing.includes(resolvedDir)) {
+        await shareDependencies(repo, dir);
+        return dir;
+    }
     const branchExists = await git(repo, ["branch", "--list", branch]);
     await git(repo, branchExists ? ["worktree", "add", dir, branch] : ["worktree", "add", "-b", branch, dir, base]);
     await excludeLocal(repo);
@@ -48,17 +51,38 @@ export async function addWorktree(repo: string, name: string, branch: string, ba
     return dir;
 }
 
-/**
- * A fresh worktree has no installed dependencies, so agents couldn't run the
- * project's tests or typecheck. Link the main checkout's node_modules in, and
- * exclude the link (in .git/info/exclude, shared by every worktree) so it is
- * never committed even where .gitignore only ignores the directory form.
- */
+/** A disposable committed view for planning, without shared dependency links. */
+export async function addPlanningWorktree(repo: string, name: string, commit: string): Promise<string> {
+    const dir = path.join(worktreeRoot(repo), name);
+    await mkdir(worktreeRoot(repo), { recursive: true });
+    const existing = await listWorktrees(repo);
+    const resolved = await realpath(dir).catch(() => dir);
+    if (existing.includes(dir) || existing.includes(resolved)) await removeWorktree(repo, dir);
+    await git(repo, ["worktree", "add", "--detach", dir, commit]);
+    return dir;
+}
+
+/** Reuse installed packages while keeping runner caches writable inside each worktree. */
 export async function shareDependencies(repo: string, dir: string): Promise<void> {
     const source = path.join(repo, "node_modules");
     const target = path.join(dir, "node_modules");
-    if (!(await exists(source)) || (await exists(target))) return;
-    await symlink(source, target, "dir");
+    if (!(await exists(source))) return;
+
+    const installed = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+    });
+    if (installed) {
+        // Older Arbiter worktrees pointed the entire directory at the base checkout.
+        // Replace only that known layout and preserve independently installed packages.
+        if (!installed.isSymbolicLink() || path.resolve(dir, await readlink(target)) !== source) return;
+        await unlink(target);
+    }
+
+    await mkdir(target);
+    const entries = await readdir(source);
+    await Promise.all(entries.filter((entry) => entry === ".bin" || !entry.startsWith("."))
+        .map((entry) => symlink(path.join(source, entry), path.join(target, entry))));
     await excludeLocal(repo);
 }
 
