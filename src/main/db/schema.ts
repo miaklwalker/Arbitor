@@ -1,4 +1,5 @@
 import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import type { CustomFlowDraft, CustomFlowOutput, CustomFlowRunState } from "../../shared/custom-flows.ts";
 
 /** PLAN §6. M1 writes projects → features → stage runs, artifacts, decisions and checkpoints. */
 
@@ -235,4 +236,32 @@ export const savedIdeas = sqliteTable(
         index("saved_ideas_project_idx").on(table.projectId),
         uniqueIndex("saved_ideas_promoted_feature_uidx").on(table.promotedFeatureId),
     ],
+);
+
+/** Approved custom flows. A row is one immutable version; a flow is the set sharing `flowId`. */
+export const customFlowVersions = sqliteTable(
+    "custom_flow_versions",
+    {
+        versionId: text("version_id").primaryKey(),
+        flowId: text("flow_id").notNull(),
+        draft: json<CustomFlowDraft>("draft").notNull(),
+        createdAt: createdAt(),
+    },
+    (table) => [index("custom_flow_versions_flow_idx").on(table.flowId, table.createdAt)],
+);
+
+/** One execution of a pinned version. Outputs and state change together, in one row. */
+export const customFlowRuns = sqliteTable(
+    "custom_flow_runs",
+    {
+        id: id(),
+        flowId: text("flow_id").notNull(),
+        versionId: text("version_id").notNull().references(() => customFlowVersions.versionId),
+        request: text("request").notNull(),
+        outputs: json<Record<string, CustomFlowOutput>>("outputs").notNull(),
+        state: json<CustomFlowRunState>("state").notNull(),
+        createdAt: createdAt(),
+        updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+    },
+    (table) => [index("custom_flow_runs_flow_idx").on(table.flowId, table.createdAt)],
 );

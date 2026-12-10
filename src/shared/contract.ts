@@ -1,3 +1,4 @@
+import type { CustomFlowAuthoring, CustomFlowRunState } from "./custom-flows.ts";
 import type { FeatureRunSummary, HistoryOverview, HistoryWindow, RunReplay } from "./history.ts";
 import type { Provider, StageConfigs, WorkerTrack } from "./models.ts";
 
@@ -201,7 +202,17 @@ export interface BehaviorAnswer {
 export type ModalView =
     | OnboardingView
     | { kind: "idea"; prompt: string; project: string | null; followUpIdea?: string; completedReview?: boolean; reviewHasProposal?: boolean; savedCount?: number; saved?: boolean; saveError?: string }
-    | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; error?: string }
+    | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; flows: { id: string; label: string; description: string }[]; error?: string }
+    | { kind: "planReview"; markdown: string }
+    | {
+          kind: "customFlow";
+          name: string;
+          stages: { id: string; title: string }[];
+          state: CustomFlowRunState;
+          question?: { promptId: string; text: string; inputs: { label: string; text: string }[] };
+          markdown?: string;
+          error?: string;
+      }
     | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string; /** Models that failed and have no prototypes here. */ failedModels?: string[] }
     | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
     | { kind: "behaviorAnswers"; specModel: string; protoName: string; items: BehaviorItem[] }
@@ -251,6 +262,7 @@ export interface WorkflowStepView {
 }
 
 export interface ViewState {
+    flowId?: "plan-flesh-out" | `custom:${string}`;
     featureId: string | null;
     stage: StageKey;
     status: string;
@@ -315,6 +327,9 @@ export type FlowEvent =
 /** Everything the renderer can ask the orchestrator to do. */
 export type Action =
     | { type: "start"; prompt: string }
+    | { type: "plan.finish" }
+    | { type: "customFlow.answer"; promptId: string; answer: string }
+    | { type: "customFlow.finish" }
     /** Save the project's preview command (and URL for web apps), then restart the preview. */
     | { type: "preview.configure"; command: string; url?: string }
     | { type: "preview.restart" }
@@ -374,6 +389,8 @@ export interface ArbiterBridge {
      * feature; background jobs can outlive it (after Pass), so they pass their own.
      */
     listRuns(nodeId: string, featureId?: string): Promise<RunSummary[]>;
+    customFlowPropose: CustomFlowAuthoring["propose"];
+    customFlowApprove: CustomFlowAuthoring["approve"];
     historyOverview(days?: HistoryWindow): Promise<HistoryOverview>;
     featureSummary(featureId: string): Promise<FeatureRunSummary | null>;
     runReplay(featureId: string): Promise<RunReplay>;
@@ -400,6 +417,8 @@ export const IPC = {
     end: "arbiter:end",
     hydrate: "arbiter:hydrate",
     listRuns: "arbiter:list-runs",
+    customFlowPropose: "arbiter:custom-flow-propose",
+    customFlowApprove: "arbiter:custom-flow-approve",
     historyOverview: "arbiter:history-overview",
     featureSummary: "arbiter:feature-summary",
     runReplay: "arbiter:run-replay",

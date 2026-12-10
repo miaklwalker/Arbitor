@@ -432,7 +432,8 @@ function RunCard({ run, summary, project, query }: {
     const stage = summary?.stage ?? segments.at(-1)?.stage;
     const stageName = stage ? stageLabels[stage] ?? stage : undefined;
     const when = runMeta(run.status, stage ?? "", run.startedAt, Date.now()).split(" · ").at(-1);
-    const title = summary?.summary.trim() || run.label;
+    const markdown = summary?.customMarkdown ?? summary?.planMarkdown;
+    const title = summary?.customMarkdown ? run.label : summary?.planMarkdown ? "Implementation plan" : summary?.summary.trim() || run.label;
     const request = summary?.request || run.label;
 
     return <article className="min-w-0 space-y-3.5 rounded-2xl quiet-box p-4 sm:p-5">
@@ -455,7 +456,7 @@ function RunCard({ run, summary, project, query }: {
             </p> : done ? <div className="max-w-lg space-y-1.5 text-center">
                 <p className={`font-mono text-[11px] ${muted}`}>You got</p>
                 <p className="line-clamp-3 wrap-anywhere text-[13px]">{summary?.summary.trim() ? <Hi text={summary.summary.trim()} query={query} /> : "No saved outcome summary."}</p>
-                <span className="inline-block rounded-full subtle-fill px-3 py-1 text-[11px]">{run.status === "merged" ? "Merged" : "Not merged"}</span>
+                <span className="inline-block rounded-full subtle-fill px-3 py-1 text-[11px]">{markdown && run.status === "ready" ? "Result saved" : run.status === "merged" ? "Merged" : "Not merged"}</span>
             </div> : <ol className="flex flex-wrap items-center justify-center gap-1.5 font-mono text-[11px]" aria-label="Stage progression">
                 {pipeline.map((key, position) => <li key={key} className="flex items-center gap-1.5">
                     {position > 0 && <span aria-hidden="true" className={muted}>→</span>}
@@ -482,6 +483,10 @@ function RunCard({ run, summary, project, query }: {
             </button>
             <span className={`tabular-nums ${muted}`}>Stage {formatTokens(run.stageTokens)} · Background {formatTokens(run.backgroundTokens)}</span>
         </div>
+        {markdown && <details className="rounded-xl subtle-fill px-3 py-2">
+            <summary className="cursor-pointer text-xs font-medium">{summary?.customMarkdown ? "Read result" : "Read plan"}</summary>
+            <pre className="mt-2 whitespace-pre-wrap wrap-anywhere font-mono text-xs">{markdown}</pre>
+        </details>}
         {replay?.truncated && <p className={`text-xs ${muted}`}>Showing the first 4,000 recorded events.</p>}
     </article>;
 }

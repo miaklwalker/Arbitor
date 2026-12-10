@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import type { CustomFlowAuthoring } from "#shared/custom-flows.ts";
 import type { Action, StageKey, ViewState } from "#shared/contract.ts";
 import { PROVIDER_LABELS, type Provider } from "#shared/models.ts";
 import { AgentStreams } from "./agent-streams.tsx";
@@ -11,11 +12,33 @@ import { verifyLabel } from "./verify-view.ts";
 import { BackgroundBar, BackgroundModels } from "./background-bar.tsx";
 import { activeBackgroundJobs } from "./background-runs.ts";
 import { isWide, ModalBody } from "./modal.tsx";
+import { CreateFlowDialog } from "./custom-flows/index.ts";
 import { CaptureIdea } from "./saved-ideas.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
 import { BRAND_CLASS, CLUSTER_CLASS, CONTROLS_CLASS, HEADER_CLASS, RULE_CLASS, STATUS_CLASS, STOP_CLASS, TOOL_CLASS } from "./header-layout.ts";
 
 import { STAGE_DESCRIPTIONS, ModelGroups } from "./stage-details.tsx";
+
+// The dev renderer can reload while the existing Electron window keeps its old preload.
+const flowAuthoring: CustomFlowAuthoring = {
+    propose: (request) => withFlowBridge(() => window.arbiter.customFlowPropose(request)),
+    approve: (draft) => withFlowBridge(() => window.arbiter.customFlowApprove(draft)),
+};
+
+async function withFlowBridge<T>(call: () => Promise<T>): Promise<T> {
+    const restart = "Finish or pause any active run, then quit and reopen Arbiter to enable custom flows.";
+    if (typeof window.arbiter?.customFlowPropose !== "function" || typeof window.arbiter?.customFlowApprove !== "function") {
+        throw new Error(restart);
+    }
+    try {
+        return await call();
+    } catch (error) {
+        if (error instanceof Error && error.message.includes("No handler registered for 'arbiter:custom-flow-")) {
+            throw new Error(restart);
+        }
+        throw error;
+    }
+}
 
 export function App() {
     const [view, setView] = useState<ViewState | null>(null);
@@ -23,6 +46,7 @@ export function App() {
     const [peeking, setPeeking] = useState(false);
     const [historyOpen, setHistoryOpen] = useState(false);
     const [capturing, setCapturing] = useState(false);
+    const [creatingFlow, setCreatingFlow] = useState(false);
     const [ideaNote, setIdeaNote] = useState("");
     const [expandedPanel, setExpandedPanel] = useState<string>();
     const [inspecting, setInspecting] = useState<string | null>(null);
@@ -198,7 +222,7 @@ export function App() {
     }, [view]);
 
     useEffect(() => {
-        if (!inspecting || capturing || historyOpen) return;
+        if (!inspecting || capturing || historyOpen || creatingFlow) return;
         const onKeyDown = (event: KeyboardEvent) => {
             if (event.key === "Escape") {
                 event.preventDefault();
@@ -207,10 +231,10 @@ export function App() {
         };
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
-    }, [inspecting, capturing, historyOpen]);
+    }, [inspecting, capturing, historyOpen, creatingFlow]);
 
     // A new modal always shows itself (v16 showCenteredModal resets peeking).
-    const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}` : "";
+    const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}:${view.modal?.kind === "customFlow" && view.modal.state.kind === "waiting" ? view.modal.state.promptId : ""}` : "";
     // biome-ignore lint/correctness/useExhaustiveDependencies: reset peeking whenever a different modal appears
     useEffect(() => setPeeking(false), [modalKey]);
     // A new feature has no runs behind the old selection.
@@ -228,7 +252,7 @@ export function App() {
     if (!view) return null;
     const hasModal = Boolean(view.modal || interrupt);
     const overlayHidden = !hasModal || peeking;
-    const canExpand = !interrupt && (view.modal?.kind === "design" || view.modal?.kind === "spec" || view.modal?.kind === "review");
+    const canExpand = !interrupt && (view.modal?.kind === "design" || view.modal?.kind === "spec" || view.modal?.kind === "review" || view.modal?.kind === "planReview" || view.modal?.kind === "customFlow");
     const expanded = canExpand && expandedPanel === modalKey;
 
     // Onboarding has no canvas peek: its card is the only way through.
@@ -297,6 +321,7 @@ export function App() {
                         <>
                             <span className={RULE_CLASS} aria-hidden="true" />
                             <div className={CLUSTER_CLASS}>
+                                <button type="button" onClick={() => setCreatingFlow(true)} className={TOOL_CLASS}>Create a flow</button>
                                 <button type="button" onClick={() => setCapturing(true)} className={TOOL_CLASS}>Save idea</button>
                                 <button type="button" aria-pressed={historyOpen} onClick={() => setHistoryOpen(true)} className={`${TOOL_CLASS} ${historyOpen ? "bg-[var(--foreground)]/9 text-[var(--foreground)]" : ""}`}>History</button>
                             </div>
@@ -327,8 +352,14 @@ export function App() {
             <div ref={hostRef} className="relative flex-1 w-full min-h-[480px]">
                 {/* Filling the host absolutely: an in-flow canvas sized to its own 2:1 default, so on wide
                     windows the network ran taller than the screen and sat low (or high on narrow ones). */}
-                <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block" />
-                <div className="pointer-events-none absolute inset-0" aria-hidden={!overlayHidden}>
+                <canvas ref={canvasRef} className={`absolute inset-0 w-full h-full block ${view.flowId ? "invisible" : ""}`} />
+                {view.flowId && (
+                    <div className="absolute inset-0 grid place-content-center gap-2 text-center">
+                        <h2 className="font-medium">{view.modal?.kind === "customFlow" ? view.modal.name : "Plan"}</h2>
+                        <p className="text-xs font-mono text-[var(--muted-foreground)]" role="status">{view.status}</p>
+                    </div>
+                )}
+                <div className="pointer-events-none absolute inset-0" aria-hidden={!overlayHidden || Boolean(view.flowId)} hidden={Boolean(view.flowId)}>
                     {nodeTargets.map((target) => {
                         const isSelected = inspecting === target.id;
                         const stateText = target.waiting
@@ -387,7 +418,7 @@ export function App() {
                         close={() => setInspecting(null)}
                     />
                 ) : null}
-                {editingStageKey ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
+                {editingStageKey && !view.flowId ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
             </div>
 
             {/* Gently Darkened Full-Screen Centered Modal Overlay */}
@@ -422,6 +453,12 @@ export function App() {
             ) : null}
             {modelsOpen && !onboarding ? <BackgroundModels view={view} act={act} close={() => setModelsOpen(false)} /> : null}
             {historyOpen && !interrupt && <HistoryPanel close={() => setHistoryOpen(false)} />}
+            {creatingFlow && <CreateFlowDialog
+                suspended={interrupt}
+                authoring={flowAuthoring}
+                close={() => setCreatingFlow(false)}
+                onApproved={() => setCreatingFlow(false)}
+            />}
             {capturing && !interrupt && <CaptureIdea prompt={ideaNote} setPrompt={setIdeaNote} close={() => setCapturing(false)} />}
         </>
     );

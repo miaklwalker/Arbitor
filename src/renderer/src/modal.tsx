@@ -65,6 +65,10 @@ export function ModalBody(props: {
             return <OnboardingCard modal={modal satisfies OnboardingView} act={act} />;
         case "idea":
             return <IdeaCard modal={modal} act={act} workflowSteps={props.workflowSteps ?? []} />;
+        case "planReview":
+            return <MarkdownReview title="Implementation plan" markdown={modal.markdown} done={() => act({ type: "plan.finish" })} />;
+        case "customFlow":
+            return <CustomFlowCard modal={modal} act={act} />;
         case "savedIdeas":
             return <SavedIdeasCard modal={modal} act={act} />;
         case "design":
@@ -89,7 +93,68 @@ export function ModalBody(props: {
 }
 
 export function isWide(modal: ModalView | null, interrupt: boolean): boolean {
-    return !interrupt && (modal?.kind === "design" || modal?.kind === "spec" || modal?.kind === "behaviorAnswers" || modal?.kind === "review" || modal?.kind === "savedIdeas");
+    return !interrupt && (modal?.kind === "design" || modal?.kind === "spec" || modal?.kind === "behaviorAnswers" || modal?.kind === "review" || modal?.kind === "savedIdeas" || modal?.kind === "planReview" || modal?.kind === "customFlow");
+}
+
+function MarkdownReview({ title, markdown, done }: { title: string; markdown: string; done: () => void }) {
+    const [copyStatus, setCopyStatus] = useState("");
+    return (
+        <section className="space-y-4">
+            <h2 className="font-medium">{title}</h2>
+            <pre className="quiet-box rounded-xl p-4 whitespace-pre-wrap break-words font-mono text-xs">{markdown}</pre>
+            <div className="flex flex-wrap items-center justify-end gap-2 text-xs font-mono">
+                {copyStatus && <span role="status">{copyStatus}</span>}
+                <button type="button" className="rounded-full quiet-box px-4 py-2" onClick={async () => {
+                    try {
+                        await navigator.clipboard.writeText(markdown);
+                        setCopyStatus("Copied");
+                    } catch {
+                        setCopyStatus("Copy failed. You can select the plan text.");
+                    }
+                }}>Copy Markdown</button>
+                <button type="button" className="rounded-full selected-fill px-4 py-2" onClick={done}>Done</button>
+            </div>
+        </section>
+    );
+}
+
+function CustomFlowCard({ modal, act }: { modal: Extract<ModalView, { kind: "customFlow" }>; act: Act }) {
+    const [answer, setAnswer] = useState("");
+    const { state, question } = modal;
+    const stageId = state.kind === "completed" ? state.finalStageId : state.stageId;
+    if (state.kind === "completed" && modal.markdown) {
+        return <MarkdownReview title={modal.name} markdown={modal.markdown} done={() => act({ type: "customFlow.finish" })} />;
+    }
+
+    return <section className="space-y-4">
+        <h2 className="font-medium">{modal.name}</h2>
+        <ol className="flex flex-wrap gap-2 text-xs font-mono" aria-label="Flow stages">
+            {modal.stages.map((stage) => <li key={stage.id} aria-current={stage.id === stageId ? "step" : undefined}
+                className={`rounded-full px-3 py-1 ${stage.id === stageId ? "selected-fill" : "quiet-box"}`}>
+                {stage.title}
+            </li>)}
+        </ol>
+        {state.kind === "running" && <p role="status" className="text-sm">Working…</p>}
+        {state.kind === "paused" && <div className="space-y-2">
+            <p role="alert" className="whitespace-pre-wrap text-sm">{state.reason}</p>
+            <button type="button" className="rounded-full selected-fill px-4 py-2 text-xs font-mono" onClick={() => act({ type: "retry" })}>Resume stage</button>
+        </div>}
+        {question && <form className="space-y-3" onSubmit={(event) => {
+            event.preventDefault();
+            if (answer.trim()) act({ type: "customFlow.answer", promptId: question.promptId, answer });
+        }}>
+            {question.inputs.map((input, index) => <details key={index} open className="rounded-lg quiet-box p-3 text-sm">
+                <summary className="cursor-pointer font-medium">{input.label}</summary>
+                <pre className="mt-2 whitespace-pre-wrap wrap-anywhere font-mono text-xs">{input.text}</pre>
+            </details>)}
+            <label className="block space-y-2 text-sm">
+                <span>{question.text}</span>
+                <textarea value={answer} maxLength={20_000} onChange={(event) => setAnswer(event.currentTarget.value)} rows={4} className="quiet-box w-full rounded-lg p-3" />
+            </label>
+            {modal.error && <p role="alert" className="text-xs">{modal.error}</p>}
+            <button type="submit" disabled={!answer.trim()} className="rounded-full selected-fill px-4 py-2 text-xs font-mono disabled:opacity-40">Send feedback</button>
+        </form>}
+    </section>;
 }
 
 // ── 01 · INTENT ──────────────────────────────────────────────────────────────

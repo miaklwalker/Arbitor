@@ -60,6 +60,8 @@ export interface AgentCall<S extends z.ZodType | undefined = undefined> {
     resumeSessionId?: string;
     /** Clean-room tracks may only write their task's files (see WriteScope). */
     writeScope?: WriteScope;
+    /** Text-only calls require a provider with a disabled-tool mode. */
+    textOnly?: boolean;
     signal?: AbortSignal;
 }
 
@@ -217,6 +219,7 @@ export class AgentRuntime {
     }
 
     private adapterFor(model: ModelInfo, call: AgentCall<z.ZodType | undefined>) {
+        if (call.textOnly && model.provider !== "claude-code") throw new Error("This flow needs an enabled Claude Code model.");
         if (model.provider === "openai") {
             // The Codex CLI on your `codex login` (ChatGPT plan), never an API key.
             // `codex exec` can't stop to ask, so Codex's own sandbox does the
@@ -227,7 +230,7 @@ export class AgentRuntime {
             // resolves its cwd inside that root.
             return codexText(model.modelId, {
                 authMode: "host",
-                sandboxMode: call.role === "behavior" ? "read-only" : "workspace-write",
+                sandboxMode: (call.role === "behavior" || call.role === "plan") ? "read-only" : "workspace-write",
                 approvalPolicy: "never",
                 skipGitRepoCheck: true,
             });
@@ -237,10 +240,10 @@ export class AgentRuntime {
                 // Claude Code streams thinking events with empty text unless
                 // thinking summaries are on; the run inspector shows them.
                 // (The adapter splits this on spaces into argv, no shell.)
-                claudeExecutable: `claude --settings ${CLAUDE_SETTINGS}`,
+                claudeExecutable: `claude ${call.textOnly ? "--tools= --strict-mcp-config " : ""}--settings ${CLAUDE_SETTINGS}`,
                 authMode: "host",
                 permissionMode: "default",
-                settingSources: ["project", "local"],
+                settingSources: call.textOnly ? [] : ["project", "local"],
                 ...(call.role === "behavior" ? { disallowedTools: BEHAVIOR_TOOLS } : {}),
                 streamPartials: true,
                 emitDiff: false,
@@ -290,6 +293,7 @@ export class AgentRuntime {
     }
 
     private async decideClaude(request: ClaudePermissionRequest, call: AgentCall<z.ZodType | undefined>, model: ModelInfo): Promise<ClaudePermissionAnswer> {
+        if (call.textOnly) return { behavior: "deny", message: "This flow accepts and returns text only." };
         if (call.role === "behavior") return { behavior: "deny", message: "Use the supplied prototype and requirements to write the behavior spec." };
         const toolName = request.tool_name ?? "tool";
         const input = (request.input ?? {}) as Record<string, unknown>;

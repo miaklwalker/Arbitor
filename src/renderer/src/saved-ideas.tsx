@@ -45,19 +45,20 @@ export function SavedIdeasCard({ modal, act }: { modal: SavedModal; act: Act }) 
                         {editing === idea.id ? <SavedIdeaEditor
                             idea={idea}
                             projects={modal.projects}
+                            flows={modal.flows}
                             act={act}
                             close={() => setEditing(undefined)}
                         /> : <div className="space-y-2">
                             <h3 className="font-medium break-words">{highlighted(idea.title, query)}</h3>
                             <p className={`text-xs font-mono ${muted}`}>
-                                {modal.projects.find(({ id }) => id === idea.projectId)?.name ?? "No project assigned"} · {idea.flowId && idea.flowId !== "feature-ui" ? idea.flowId : "UI Build"}
+                                {modal.projects.find(({ id }) => id === idea.projectId)?.name ?? "No project assigned"} · {modal.flows.find(({ id }) => id === (idea.flowId ?? "feature-ui"))?.label ?? idea.flowId}
                             </p>
                             {idea.prompt !== idea.title && <p className={`line-clamp-3 whitespace-pre-wrap break-words ${muted}`}>{highlighted(idea.prompt, query)}</p>}
                             <div className="flex flex-wrap gap-2 text-xs font-mono">
                                 {idea.status === "archived" ? (
                                     <button type="button" className={quiet} onClick={() => act({ type: "savedIdeas.restore", id: idea.id })}>Restore</button>
                                 ) : <>
-                                    <button type="button" className={`${quiet} selected-fill`} disabled={Boolean(idea.flowId && idea.flowId !== "feature-ui")} onClick={() => act({ type: "savedIdeas.start", id: idea.id })}>Start →</button>
+                                    <button type="button" className={`${quiet} selected-fill`} disabled={!modal.flows.some(({ id }) => id === (idea.flowId ?? "feature-ui"))} onClick={() => act({ type: "savedIdeas.start", id: idea.id })}>Start →</button>
                                     <button type="button" className={quiet} onClick={() => setEditing(idea.id)}>Edit</button>
                                     <button type="button" className={quiet} onClick={() => act({ type: "savedIdeas.archive", id: idea.id })}>Archive</button>
                                 </>}
@@ -70,9 +71,10 @@ export function SavedIdeasCard({ modal, act }: { modal: SavedModal; act: Act }) 
     );
 }
 
-function SavedIdeaEditor({ idea, projects, act, close }: {
+function SavedIdeaEditor({ idea, projects, flows, act, close }: {
     idea: SavedIdeaView;
     projects: SavedModal["projects"];
+    flows: SavedModal["flows"];
     act: Act;
     close: () => void;
 }) {
@@ -107,9 +109,10 @@ function SavedIdeaEditor({ idea, projects, act, close }: {
                 <label className="block space-y-1">Flow
                     <select className={field} value={flowId} onChange={(event) => setFlow(event.currentTarget.value)}>
                         <option value="">Default</option>
-                        <option value="feature-ui">UI Build</option>
-                        {idea.flowId && idea.flowId !== "feature-ui" && <option value={idea.flowId}>{idea.flowId} (unavailable)</option>}
+                        {flows.map((flow) => <option key={flow.id} value={flow.id}>{flow.label}</option>)}
+                        {idea.flowId && !flows.some(({ id }) => id === idea.flowId) && <option value={idea.flowId}>{idea.flowId} (unavailable)</option>}
                     </select>
+                    <span className={`block text-xs ${muted}`}>{flows.find(({ id }) => id === (flowId || "feature-ui"))?.description}</span>
                 </label>
             </div>
             <div className="flex justify-end gap-2 text-xs font-mono">

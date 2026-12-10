@@ -1,0 +1,6 @@
+# Codex integration
+
+- Add a structured, text-only Architect call using the existing AgentRuntime. Use the same main-process validator for initial drafts, revisions, and approval. Supply the current draft with revision feedback. Tell the model to retain IDs for unchanged stages and keep all references valid.
+- Wire renderer actions through the existing IPC and preload boundaries. Keep approval and execution separate. Show approved custom flows in the Saved Ideas dropdown, resolve promoted ideas by flow ID, and pin the chosen version when a run starts. Preserve null/default, UI Build, Plan, and the unavailable-flow behavior for old saved ideas.
+- Wire the injected executor to the existing model configuration and quota handling. Scope calls to isolated scratch with no tools or write access. Display custom run progress, the context requested by human stages, and a Markdown result that remains available after restart. Starting the authoring dialog while another run is active must leave that run alone.
+- Verify the real path from description to revised proposal, approval, Saved Ideas selection, run, feedback, and final result. Confirm that invalid proposals and stale feedback do not advance runs. Exercise the built-in paths with typecheck, tests, and a production build.

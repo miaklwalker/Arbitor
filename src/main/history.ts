@@ -101,6 +101,8 @@ export function loadHistoryOverview(db: Db, days?: unknown): HistoryOverview {
 const advisorySchema = z.object({ title: z.string(), summary: z.string() });
 const checkpointSummarySchema = z.object({
     summary: z.string().nullish().catch(undefined),
+    customMarkdown: z.string().optional().catch(undefined),
+    plan: z.object({ markdown: z.string().optional() }).optional().catch(undefined),
     tasteReview: advisorySchema.nullish().catch(undefined),
     workflowAdvisories: z.array(advisorySchema).optional().catch(undefined),
 });
@@ -117,7 +119,8 @@ export function loadFeatureSummary(db: Db, featureId: unknown): FeatureRunSummar
     const { checkpoint, ...run } = feature;
     const saved = checkpointSummarySchema.safeParse(checkpoint);
     const data = saved.success ? saved.data : undefined;
-    let summary = data?.summary ?? "";
+    const planMarkdown = data?.plan?.markdown;
+    let summary = data?.customMarkdown ?? planMarkdown ?? data?.summary ?? "";
     if (!summary) {
         const verdict = db.select({ data: t.artifacts.data }).from(t.artifacts)
             .where(and(eq(t.artifacts.featureId, featureId), eq(t.artifacts.kind, "verdict")))
@@ -127,6 +130,8 @@ export function loadFeatureSummary(db: Db, featureId: unknown): FeatureRunSummar
     }
     return {
         ...run, summary,
+        ...(planMarkdown ? { planMarkdown } : {}),
+        ...(data?.customMarkdown ? { customMarkdown: data.customMarkdown } : {}),
         advisories: [...(data?.tasteReview ? [data.tasteReview] : []), ...(data?.workflowAdvisories ?? [])],
     };
 }
