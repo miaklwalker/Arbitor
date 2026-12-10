@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useEffectEvent, useId, useMemo, useReducer, useRef, useState } from "react";
 import type { Action, BehaviorVerdict, ModalView } from "#shared/contract.ts";
-import { initialTriage, parseSummary, shouldAutoAdvance, toAnswers, triageCounts, triageReducer, validateSend, type TriageEvent } from "./behavior-answers.ts";
+import { initialTriage, parseSummary, shouldAutoAdvance, targetedCount, toAnswers, triageCounts, triageReducer, validateSend, type TriageEvent } from "./behavior-answers.ts";
 
 const verdictChoices = [
     { verdict: "agree", label: "Agree / True", shortcut: "1" },
@@ -28,7 +28,7 @@ const segmentColors: Record<BehaviorVerdict, string> = {
 const quietButton = "quiet-box rounded-full px-3 py-1.5 disabled:opacity-40 disabled:cursor-default";
 const sendButton = "selected-fill rounded-full px-4 py-2 font-medium disabled:opacity-40 disabled:cursor-default";
 
-/** Build a sandboxed srcDoc for an item's X-Ray slice with bidirectional part-hover messaging. */
+/** Build a sandboxed srcDoc for an item's X-Ray slice with part targeting and hover messaging. */
 export function buildXraySrcDoc(html: string, channel: string, nonce: string): string {
     const safeHtml = html.replace(/<script\b[\s\S]*?<\/script>/gi, "").replace(/<\/script>/gi, "");
     const script = `(function(){
@@ -54,12 +54,25 @@ function applyLit(part){
 }
 document.addEventListener('mouseover',function(e){postHover(partOf(e.target));});
 document.addEventListener('mouseout',function(e){postHover(partOf(e.relatedTarget));});
+document.addEventListener('click',function(e){
+  var part=partOf(e.target);
+  if(part===null)return;
+  e.preventDefault();
+  window.parent.postMessage({type:'xray-click',channel:channel,part:part},'*');
+},true);
 document.documentElement.addEventListener('mouseleave',function(){postHover(null);});
 window.addEventListener('message',function(e){
   if(e.source!==window.parent)return;
   var data=e.data;
-  if(!data||data.channel!==channel||data.type!=='xray-lit')return;
-  applyLit(typeof data.part==='string'?data.part:null);
+  if(!data||data.channel!==channel)return;
+  if(data.type==='xray-lit')applyLit(typeof data.part==='string'?data.part:null);
+  if(data.type==='xray-targets'&&Array.isArray(data.parts)){
+    var nodes=document.querySelectorAll('[data-part]');
+    for(var i=0;i<nodes.length;i++){
+      var n=nodes[i];
+      n.classList.toggle('xray-targeted',data.parts.includes(n.getAttribute('data-part')));
+    }
+  }
 });
 function reportHeight(){
   var h=document.body?document.body.scrollHeight:0;
@@ -80,6 +93,7 @@ reportHeight();
         + `body{display:flex;align-items:center;justify-content:center;min-height:100%;padding:8px}`
         + `[data-part]{cursor:pointer;transition:box-shadow 140ms ease,outline-color 140ms ease,border-color 140ms ease}`
         + `[data-part].xray-lit{outline:2px solid #22d3ee!important;outline-offset:2px;box-shadow:0 0 0 2px #22d3ee,0 0 18px rgba(34,211,238,0.35)!important}`
+        + `[data-part].xray-targeted{outline:2px solid #fb7185!important;outline-offset:2px}[data-part].xray-targeted.xray-lit{box-shadow:0 0 0 4px #22d3ee,0 0 18px rgba(34,211,238,0.35)!important}`
         + `</style></head><body>${safeHtml}<script nonce="${nonce}">${script}</script></body></html>`;
 }
 
@@ -95,9 +109,9 @@ export function BehaviorAnswersCard({ modal, act }: {
     const submissionPending = useRef(false);
     const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
     const card = useRef<HTMLElement>(null);
-    const note = useRef<HTMLInputElement>(null);
+    const pendingFocus = useRef<{ index: number; part: string } | null>(null);
+    const dock = useRef<HTMLDivElement>(null);
     const xrayFrame = useRef<HTMLIFrameElement>(null);
-    const noteErrorId = useId();
     const xrayChannel = useId();
     const xrayNonce = useMemo(
         () => (typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -109,7 +123,7 @@ export function BehaviorAnswersCard({ modal, act }: {
     const { agree, important, notNeeded, wrong, triaged, total } = triageCounts(state);
     const item = state.items[index];
     const verdict = state.verdicts[index];
-    const showNote = verdict === "wrong" && !overview && !sent;
+    const targets = state.targets[index];
     const summaryText = item?.summary?.trim() ? item.summary : undefined;
     const summarySegments = useMemo(
         () => (summaryText ? parseSummary(summaryText) : []),
@@ -123,12 +137,20 @@ export function BehaviorAnswersCard({ modal, act }: {
 
     useEffect(() => () => clearTimeout(timer.current), []);
     useEffect(() => {
-        if (showNote) note.current?.focus();
-    }, [index, showNote]);
+        const focus = pendingFocus.current;
+        pendingFocus.current = null;
+        if (focus?.index !== index) return;
+        const inputs = dock.current?.querySelectorAll<HTMLInputElement>("input");
+        Array.from(inputs ?? []).find((input) => input.dataset.dockInput === focus.part)?.focus();
+    }, [index, targets]);
     useEffect(() => {
         setLitPart(null);
         setXrayHeight(112);
     }, [index, overview, sent]);
+
+    const onXrayClick = useEffectEvent((part: string) => {
+        toggleTarget(part);
+    });
 
     useEffect(() => {
         const onMessage = (event: MessageEvent) => {
@@ -137,6 +159,8 @@ export function BehaviorAnswersCard({ modal, act }: {
             if (!data || data.channel !== xrayChannel) return;
             if (data.type === "xray-hover") {
                 setLitPart(typeof data.part === "string" ? data.part : null);
+            } else if (data.type === "xray-click" && typeof data.part === "string") {
+                onXrayClick(data.part);
             } else if (data.type === "xray-resize" && typeof data.height === "number" && Number.isFinite(data.height)) {
                 setXrayHeight(Math.max(88, Math.min(320, Math.ceil(data.height))));
             }
@@ -145,18 +169,34 @@ export function BehaviorAnswersCard({ modal, act }: {
         return () => window.removeEventListener("message", onMessage);
     }, [xrayChannel]);
 
-    useEffect(() => {
-        xrayFrame.current?.contentWindow?.postMessage(
+    function syncXray() {
+        const frame = xrayFrame.current?.contentWindow;
+        frame?.postMessage(
             { type: "xray-lit", channel: xrayChannel, part: litPart },
             "*",
         );
-    }, [litPart, xrayChannel]);
+        frame?.postMessage(
+            { type: "xray-targets", channel: xrayChannel, parts: targets?.map(({ part }) => part) ?? [] },
+            "*",
+        );
+    }
+
+    const syncXrayEffect = useEffectEvent(syncXray);
+    useEffect(() => {
+        syncXrayEffect();
+    }, [litPart, targets, xrayChannel]);
+
+    function toggleTarget(part: string) {
+        if (submissionPending.current) return;
+        pendingFocus.current = targets?.some((target) => target.part === part) ? null : { index, part };
+        transition({ type: "toggleTarget", part });
+    }
 
     function transition(event: TriageEvent) {
         if (submissionPending.current) return;
         clearTimeout(timer.current);
         dispatch(event);
-        if (event.type === "verdict" || event.type === "reviewAgain") {
+        if (event.type === "verdict" || event.type === "toggleTarget" || event.type === "reviewAgain") {
             setSendError(null);
         }
         if (shouldAutoAdvance(state, event)) {
@@ -270,6 +310,7 @@ export function BehaviorAnswersCard({ modal, act }: {
                 <ol className="quiet-box max-h-[42dvh] space-y-1 overflow-y-auto rounded-xl p-2">
                     {state.items.map(({ id, title }, i) => {
                         const status = state.verdicts[i] ?? "unreviewed";
+                        const count = targetedCount(state, i);
                         return (
                             <li key={id}>
                                 <button
@@ -282,7 +323,7 @@ export function BehaviorAnswersCard({ modal, act }: {
                                     <span className="min-w-0 flex-1 truncate" title={title}>{title}</span>
                                     <span className="subtle-fill inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-1 text-xs">
                                         <span className={`size-1.5 rounded-full ${segmentColors[status]}`} />
-                                        {badgeLabels[status]}
+                                        {count > 0 ? `${count} targeted · ` : ""}{badgeLabels[status]}
                                     </span>
                                 </button>
                             </li>
@@ -290,7 +331,7 @@ export function BehaviorAnswersCard({ modal, act }: {
                     })}
                 </ol>
             ) : (
-                <article className="quiet-box space-y-4 rounded-xl p-4 sm:p-5">
+                <article className="quiet-box @container space-y-4 rounded-xl p-4 sm:p-5">
                     <div className="flex items-center justify-between gap-2 text-xs font-mono text-[var(--muted-foreground)]">
                         <span className="shrink-0">#{index + 1} of {total}</span>
                         {item.category && <span className="subtle-fill rounded-full px-2.5 py-1 [overflow-wrap:anywhere]">{item.category}</span>}
@@ -304,23 +345,27 @@ export function BehaviorAnswersCard({ modal, act }: {
                                         if (!("part" in segment)) {
                                             return <Fragment key={segIndex}>{segment.text}</Fragment>;
                                         }
-                                        const isLit = litPart === segment.part;
+                                        const { part } = segment;
+                                        const isLit = litPart === part;
+                                        const isTargeted = targets?.some((target) => target.part === part);
                                         return (
                                             <button
                                                 key={`${segIndex}-${segment.part}`}
                                                 type="button"
-                                                data-part={segment.part}
+                                                data-part={part}
                                                 data-lit={isLit ? "true" : undefined}
+                                                aria-pressed={isTargeted}
+                                                disabled={sending}
                                                 className={`mx-0.5 inline rounded-md border px-1.5 py-0.5 text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-400 ${
-                                                    isLit
-                                                        ? "border-cyan-400 bg-cyan-400 font-semibold text-[#0d0e12]"
-                                                        : "border-cyan-400/35 bg-cyan-400/10 text-cyan-100 hover:border-cyan-400 hover:bg-cyan-400 hover:font-semibold hover:text-[#0d0e12]"
+                                                    isTargeted
+                                                        ? isLit ? "border-rose-400 bg-rose-400 text-[var(--background)]" : "border-rose-400/80 bg-rose-400/15 text-rose-100"
+                                                        : isLit ? "border-cyan-400 bg-cyan-400 text-[var(--background)]" : "border-cyan-400/35 bg-cyan-400/10 text-cyan-100"
                                                 }`}
-                                                onMouseEnter={() => setLitPart(segment.part)}
-                                                onMouseLeave={() => setLitPart((cur) => (cur === segment.part ? null : cur))}
-                                                onFocus={() => setLitPart(segment.part)}
-                                                onBlur={() => setLitPart((cur) => (cur === segment.part ? null : cur))}
+                                                onMouseEnter={() => setLitPart(part)}
+                                                onMouseLeave={() => setLitPart((cur) => cur === part ? null : cur)}
+                                                onClick={() => toggleTarget(part)}
                                             >
+                                                {isTargeted && <span aria-hidden="true" className="mr-1 inline-block size-1.5 rounded-full bg-current" />}
                                                 {segment.text}
                                             </button>
                                         );
@@ -347,38 +392,97 @@ export function BehaviorAnswersCard({ modal, act }: {
                         )}
                     </div>
 
-                    {item.xray && xraySrcDoc && (
-                        <div className="space-y-2.5 rounded-xl border border-dashed border-cyan-400/40 bg-[var(--background)] p-3.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-cyan-300">
-                                <span>1:1 UI X-RAY · {item.xray.scope}</span>
-                                <span className="text-cyan-300/80">Hover highlighted text or UI part</span>
+                    <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--background)]">
+                        {item.xray && xraySrcDoc && (
+                            <div className="space-y-2.5 border-b border-[var(--border)] p-3.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-cyan-300">
+                                    <span>1:1 UI X-RAY · {item.xray.scope}</span>
+                                    <span className="text-cyan-300/80">Click any phrase or UI part to dock it below</span>
+                                </div>
+                                <iframe
+                                    key={item.id}
+                                    ref={xrayFrame}
+                                    title={`UI X-Ray: ${item.xray.scope}`}
+                                    sandbox="allow-scripts"
+                                    srcDoc={xraySrcDoc}
+                                    style={{ height: `${xrayHeight}px` }}
+                                    className="block w-full border-0 bg-transparent"
+                                    onLoad={syncXray}
+                                />
                             </div>
-                            <iframe
-                                key={item.id}
-                                ref={xrayFrame}
-                                title={`UI X-Ray: ${item.xray.scope}`}
-                                sandbox="allow-scripts"
-                                srcDoc={xraySrcDoc}
-                                style={{ height: `${xrayHeight}px` }}
-                                className="block w-full border-0 bg-transparent"
-                                onLoad={() => {
-                                    xrayFrame.current?.contentWindow?.postMessage(
-                                        { type: "xray-lit", channel: xrayChannel, part: litPart },
-                                        "*",
-                                    );
-                                }}
-                            />
+                        )}
+                        <div ref={dock} role="group" aria-label="Pointed elements dock" className="space-y-2 bg-[var(--card)]/60 p-3">
+                            {!targets?.length ? (
+                                <p className="text-xs text-[var(--muted-foreground)]">
+                                    No elements pointed at yet — click a highlighted phrase or X-Ray part to mark what’s wrong without typing.
+                                </p>
+                            ) : (
+                                <>
+                                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                                        <span className="text-rose-300">Pointed elements ({targets.length})</span>
+                                        <span className="text-[var(--muted-foreground)]">
+                                            Notes optional{verdict === "wrong" && " · Verdict set to Wrong"}
+                                        </span>
+                                    </div>
+                                    {targets.map(({ part, phrase, note }) => (
+                                        <div
+                                            key={part}
+                                            className={`grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 rounded-lg border px-2 py-1.5 @min-[34rem]:grid-cols-[auto_minmax(0,1fr)_auto] ${
+                                                litPart === part ? "border-rose-400 bg-rose-400/10" : "border-rose-400/35 bg-[var(--background)]"
+                                            }`}
+                                            onMouseEnter={() => setLitPart(part)}
+                                            onMouseLeave={() => setLitPart((cur) => cur === part ? null : cur)}
+                                        >
+                                            <span className="col-start-1 row-start-1 inline-flex items-center gap-1.5 justify-self-start rounded-md bg-rose-400/15 px-2 py-1 font-mono text-[11px] text-rose-100 [overflow-wrap:anywhere]">
+                                                <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-rose-400" />
+                                                <span>{part}</span>
+                                            </span>
+                                            <input
+                                                type="text"
+                                                data-dock-input={part}
+                                                aria-label={`Optional note about “${phrase}”`}
+                                                placeholder={`Optional note about “${phrase}”…`}
+                                                value={note}
+                                                readOnly={sending}
+                                                className="col-span-full row-start-2 w-full min-w-0 rounded-md border border-transparent border-b-[var(--border)] px-2 py-1 text-xs focus:border-rose-400/60 focus:outline-none @min-[34rem]:col-[2/span_1] @min-[34rem]:row-start-1"
+                                                onChange={(event) => transition({ type: "targetNote", part, text: event.target.value })}
+                                                onKeyDown={(event) => {
+                                                    if (event.nativeEvent.isComposing || (event.key !== "Enter" && event.key !== "Escape")) return;
+                                                    event.preventDefault();
+                                                    event.currentTarget.blur();
+                                                }}
+                                            />
+                                            <button
+                                                type="button"
+                                                aria-label={`Remove ${part}`}
+                                                disabled={sending}
+                                                className="col-start-2 row-start-1 rounded-md px-2 text-[var(--muted-foreground)] hover:bg-rose-400/15 hover:text-rose-100 @min-[34rem]:col-start-3"
+                                                onClick={() => {
+                                                    setLitPart((cur) => cur === part ? null : cur);
+                                                    toggleTarget(part);
+                                                }}
+                                            >
+                                                ×
+                                            </button>
+                                        </div>
+                                    ))}
+                                </>
+                            )}
                         </div>
-                    )}
+                    </div>
 
-                    <div role="group" aria-label="Verdict" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <div role="group" aria-label="Verdict" className="grid grid-cols-2 gap-2 @min-[35rem]:grid-cols-4">
                         {verdictChoices.map((choice) => (
                             <button
                                 key={choice.verdict}
                                 type="button"
                                 aria-pressed={verdict === choice.verdict}
                                 aria-keyshortcuts={choice.shortcut}
-                                className={`quiet-box flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm ${verdict === choice.verdict ? "selected-fill" : ""}`}
+                                className={`flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm ${
+                                    verdict === choice.verdict && choice.verdict === "wrong"
+                                        ? "border border-rose-400 bg-rose-400 font-medium text-[var(--background)]"
+                                        : verdict === choice.verdict ? "quiet-box selected-fill" : "quiet-box"
+                                }`}
                                 disabled={sending}
                                 onClick={() => transition({ type: "verdict", verdict: choice.verdict })}
                             >
@@ -387,34 +491,6 @@ export function BehaviorAnswersCard({ modal, act }: {
                             </button>
                         ))}
                     </div>
-                    {showNote && (
-                        <div className="space-y-2">
-                            <label className="block space-y-1 text-sm">
-                                <span>Note (optional)</span>
-                                <input
-                                    ref={note}
-                                    type="text"
-                                    value={state.notes[index] ?? ""}
-                                    readOnly={sending}
-                                    aria-invalid={state.noteError ? true : undefined}
-                                    aria-describedby={state.noteError ? noteErrorId : undefined}
-                                    className="quiet-box w-full rounded-lg px-3 py-2"
-                                    onChange={(event) => transition({ type: "note", text: event.target.value })}
-                                    onKeyDown={(event) => {
-                                        if (event.nativeEvent.isComposing) return;
-                                        if (event.key === "Escape") {
-                                            event.preventDefault();
-                                            event.currentTarget.blur();
-                                        } else if (event.key === "Enter") {
-                                            event.preventDefault();
-                                            if (index < total - 1) transition({ type: "next" });
-                                        }
-                                    }}
-                                />
-                            </label>
-                            {state.noteError && <p id={noteErrorId} role="alert" className="text-xs text-rose-300">{state.noteError}</p>}
-                        </div>
-                    )}
                 </article>
             )}
 
