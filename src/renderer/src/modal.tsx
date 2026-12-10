@@ -250,7 +250,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
     return (
         <div className="space-y-4">
             <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs font-mono text-[var(--muted-foreground)]">
-                <p>Design · {modal.prototypes.length} {modal.prototypes.length === 1 ? "prototype" : "prototypes"}</p>
+                <p>{visible.length} of {modal.prototypes.length} prototypes</p>
                 <p>L loves the card under your pointer</p>
             </div>
             {(modal.revisionFeedback || !!modal.failedModels?.length) && <div className="flex flex-wrap items-baseline gap-2">
