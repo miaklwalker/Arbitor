@@ -18,6 +18,7 @@ import { type ModelInfo, modelByKey } from "#shared/models.ts";
 import type { PermissionBroker } from "./broker.ts";
 import { ARBITER_POLICY, classifyAcpRequest, classifyClaudeRequest, commandOf, outsideScope, pathsOf, shellScopeMiss, type WriteScope } from "./policy.ts";
 import { nodeForRole } from "./nodes.ts";
+import { strictOutputSchema } from "./strict-schema.ts";
 import type { RunHub } from "./run-hub.ts";
 import { changedPaths, revertPaths } from "../workspace/git.ts";
 import { withSessionModel } from "./session-model.ts";
@@ -109,6 +110,7 @@ export class AgentRuntime {
         let text = "";
         let data: unknown;
         const usage = { inputTokens: 0, outputTokens: 0 };
+        const output = call.schema ? strictOutputSchema(call.schema) : undefined;
 
         // A Claude Code run that hits an `ask` ends with a pending approval; we ask
         // you, then resume the same session with the decision. ACP never loops here.
@@ -127,7 +129,7 @@ export class AgentRuntime {
                     threadId,
                     runId,
                     stream: true,
-                    ...(call.schema ? { outputSchema: call.schema } : {}),
+                    ...(output ? { outputSchema: output.json } : {}),
                     ...(sessionId ? { modelOptions: { sessionId } } : {}),
                     ...(call.signal ? { abortController: abortFrom(call.signal) } : {}),
                     middleware: [withSandbox(this.sandboxFor(call.cwd, model.provider !== "openai"))],
@@ -174,7 +176,7 @@ export class AgentRuntime {
             if (pending.length === 0) {
                 if (model.provider === "openai" && call.writeScope) await this.enforceScopeAfter(call, model);
                 if (call.schema && data === undefined) data = parseTrailingJson(text);
-                const parsed = call.schema ? call.schema.parse(data) : undefined;
+                const parsed = call.schema && output ? call.schema.parse(output.restore(data)) : undefined;
                 return { data: parsed as never, text, sessionId, threadId, usage };
             }
 
