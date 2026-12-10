@@ -203,10 +203,17 @@ export interface BehaviorItem {
 
 export type BehaviorVerdict = "unreviewed" | "agree" | "important" | "notNeeded" | "wrong";
 
+export interface BehaviorTarget {
+    part: string;
+    phrase: string;
+    note?: string;
+}
+
 export interface BehaviorAnswer {
     id: string;
     verdict: BehaviorVerdict;
     note?: string;
+    targets?: BehaviorTarget[];
 }
 
 /** What the centered v16 modal is showing. `null` hides it (work is in flight). */

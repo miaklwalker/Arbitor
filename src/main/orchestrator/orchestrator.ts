@@ -1555,12 +1555,17 @@ export class Orchestrator {
         if (f?.stage !== "spec" || !f.pendingBehaviors?.length) return;
 
         const byId = new Map(answers.map((answer) => [answer.id, answer]));
-        const groups = { agree: [] as string[], important: [] as string[], notNeeded: [] as string[], wrong: [] as string[] };
+        const groups = { agree: [] as string[], important: [] as string[], notNeeded: [] as string[], wrong: [] as string[], unreviewed: [] as string[] };
         for (const item of f.pendingBehaviors) {
             const answer = byId.get(item.id);
-            if (!answer || answer.verdict === "unreviewed") continue;
+            if (!answer || (answer.verdict === "unreviewed" && !answer.targets?.length)) continue;
             const note = answer.verdict === "wrong" ? answer.note?.trim() : undefined;
-            groups[answer.verdict].push(`- ${item.title}${note ? `: ${note}` : ""}`);
+            const lines = [`- ${item.title}${note ? `: ${note}` : ""}`];
+            for (const target of answer.targets ?? []) {
+                const targetNote = target.note?.trim();
+                lines.push(`  - "${target.phrase}" [${target.part}]${targetNote ? `: ${targetNote}` : ""}`);
+            }
+            groups[answer.verdict].push(lines.join("\n"));
         }
         const counts = {
             agree: groups.agree.length,
@@ -1568,13 +1573,14 @@ export class Orchestrator {
             notNeeded: groups.notNeeded.length,
             wrong: groups.wrong.length,
         };
-        if (!counts.agree && !counts.important && !counts.notNeeded && !counts.wrong) return;
+        if (!counts.agree && !counts.important && !counts.notNeeded && !counts.wrong && !groups.unreviewed.length) return;
 
         const sections = [
             ["### Agree / True (confirmed as written)", ...groups.agree],
             ["### Important (must implement)", ...groups.important],
             ["### Not needed (out of scope — do not build)", ...groups.notNeeded],
             ["### Outright wrong (do not implement as written)", ...groups.wrong],
+            ["### Pointed elements (unreviewed)", ...groups.unreviewed],
         ];
         f.spec = [f.spec, "## Behavior triage", ...sections.filter((section) => section.length > 1).map((section) => section.join("\n"))].join("\n\n");
         delete f.pendingBehaviors;
