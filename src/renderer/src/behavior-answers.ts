@@ -3,18 +3,18 @@ import type { BehaviorAnswer, BehaviorItem, BehaviorVerdict } from "#shared/cont
 export interface TriageState {
     items: BehaviorItem[];
     verdicts: BehaviorVerdict[];
-    notes: string[];
+    targets: { part: string; phrase: string; note: string }[][];
     index: number;
     overview: boolean;
     fullSpec: boolean;
-    noteError: string | null;
     sendError: string | null;
     sent: boolean;
 }
 
 export type TriageEvent =
     | { type: "verdict"; verdict: Exclude<BehaviorVerdict, "unreviewed"> }
-    | { type: "note"; text: string }
+    | { type: "toggleTarget"; part: string }
+    | { type: "targetNote"; part: string; text: string }
     | { type: "prev" }
     | { type: "next" }
     | { type: "jump"; index: number }
@@ -80,11 +80,10 @@ export function initialTriage(items: BehaviorItem[]): TriageState {
     return {
         items,
         verdicts: items.map(() => "unreviewed"),
-        notes: items.map(() => ""),
+        targets: items.map(() => []),
         index: 0,
         overview: false,
         fullSpec: false,
-        noteError: null,
         sendError: null,
         sent: false,
     };
@@ -98,20 +97,38 @@ export function triageReducer(state: TriageState, event: TriageEvent): TriageSta
             const verdicts = [...state.verdicts];
             const verdict = verdicts[index] === event.verdict ? "unreviewed" : event.verdict;
             verdicts[index] = verdict;
-            return { ...state, verdicts, overview: false, noteError: verdict === "wrong" ? state.noteError : null, sendError: null };
+            return { ...state, verdicts, overview: false, sendError: null };
         }
-        case "note": {
-            if (!items[index]) return state;
-            const notes = [...state.notes];
-            notes[index] = event.text;
-            return { ...state, notes, noteError: null };
+        case "toggleTarget": {
+            const item = items[index];
+            if (!item) return state;
+            const targets = [...state.targets];
+            const current = targets[index] ?? [];
+            const { part } = event;
+            if (current.some((target) => target.part === part)) {
+                targets[index] = current.filter((target) => target.part !== part);
+                return { ...state, targets };
+            }
+            const segment = parseSummary(item.summary ?? "").find((segment) => "part" in segment && segment.part === part);
+            targets[index] = [...current, { part, phrase: segment?.text ?? part, note: "" }];
+            if (state.verdicts[index] !== "unreviewed") return { ...state, targets };
+            const verdicts = [...state.verdicts];
+            verdicts[index] = "wrong";
+            return { ...state, targets, verdicts };
+        }
+        case "targetNote": {
+            const current = state.targets[index];
+            if (!current?.some((target) => target.part === event.part)) return state;
+            const targets = [...state.targets];
+            targets[index] = current.map((target) => target.part === event.part ? { ...target, note: event.text } : target);
+            return { ...state, targets };
         }
         case "prev":
-            return { ...state, index: Math.max(0, index - 1), fullSpec: false, noteError: null };
+            return { ...state, index: Math.max(0, index - 1), fullSpec: false };
         case "next":
-            return { ...state, index: Math.min(index + 1, Math.max(0, items.length - 1)), fullSpec: false, noteError: null };
+            return { ...state, index: Math.min(index + 1, Math.max(0, items.length - 1)), fullSpec: false };
         case "jump":
-            return { ...state, index: Math.max(0, Math.min(event.index, items.length - 1)), overview: false, fullSpec: false, noteError: null };
+            return { ...state, index: Math.max(0, Math.min(event.index, items.length - 1)), overview: false, fullSpec: false };
         case "toggleOverview":
             return { ...state, overview: !state.overview };
         case "toggleFullSpec":
@@ -142,16 +159,24 @@ export function triageCounts(state: TriageState): { agree: number; important: nu
     return counts;
 }
 
+export function targetedCount(state: TriageState, index: number): number {
+    return state.targets[index]?.length ?? 0;
+}
+
 export function validateSend(state: TriageState): string | null {
     if (state.items.length === 0) return "There are no items to review.";
-    if (triageCounts(state).triaged === 0) return "Choose a verdict for at least one item before sending.";
-    return null;
+    if (triageCounts(state).triaged > 0 || state.targets.some((targets) => targets.length > 0)) return null;
+    return "Choose a verdict or point to an element before sending.";
 }
 
 export function toAnswers(state: TriageState): BehaviorAnswer[] {
-    return state.items.map(({ id }, index) => {
+    return state.items.flatMap<BehaviorAnswer>(({ id }, index) => {
         const verdict = state.verdicts[index] ?? "unreviewed";
-        const note = state.notes[index]?.trim();
-        return verdict === "wrong" && note ? { id, verdict, note } : { id, verdict };
+        const targets = (state.targets[index] ?? []).map(({ part, phrase, note }) => {
+            const trimmed = note.trim();
+            return trimmed ? { part, phrase, note: trimmed } : { part, phrase };
+        });
+        if (targets.length > 0) return [{ id, verdict, targets }];
+        return verdict === "unreviewed" ? [] : [{ id, verdict }];
     });
 }

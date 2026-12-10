@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Action, BehaviorItem, BehaviorVerdict, FlowEvent, ModalView, ViewState } from "#shared/contract.ts";
+import type { Action, BehaviorItem, BehaviorTarget, BehaviorVerdict,FlowEvent, ModalView, ViewState } from "#shared/contract.ts";
 import { PermissionBroker } from "../agents/broker.ts";
 import { RunHub } from "../agents/run-hub.ts";
 import type { AgentCall, AgentResult, AgentRuntime } from "../agents/runtime.ts";
@@ -145,10 +145,166 @@ function extractTriageSection(specText: string): string {
     return nextHeading >= 0 ? rest.slice(0, nextHeading) : rest;
 }
 
+/** Triage headings in order, each with the item and target lines listed under it. */
+function triageSections(specText: string): Array<[string, string[]]> {
+    const sections: Array<[string, string[]]> = [];
+    let open = false;
+    for (const line of extractTriageSection(specText).split("\n").slice(1)) {
+        if (line.startsWith("### ")) {
+            sections.push([line, []]);
+            open = true;
+        } else if (open && /^(  )?- /.test(line)) {
+            sections.at(-1)![1].push(line);
+        } else if (line.trim()) {
+            open = false;
+        }
+    }
+    return sections;
+}
+
+async function reachBehaviorCard(titles: string[]) {
+    const calls: Array<{ role: string; modelKey: string; prompt: string }> = [];
+    const { orch } = makeOrchestrator(
+        defaultDesignAndBuildHandler(calls, async () => ({
+            data: {
+                spec: "Targeted behavior specification.",
+                behaviors: titles.map((title) => ({ title, description: `${title} description` })),
+            },
+            text: "",
+            sessionId: undefined,
+            threadId: "t",
+            usage: { inputTokens: 1, outputTokens: 1 },
+        })),
+    );
+    await orch.init();
+    await orch.act({ type: "start", prompt: "Point at elements" });
+    const design = orch.view().modal as Extract<ModalView, { kind: "design" }>;
+    await orch.act({ type: "pickPrototype", id: design.prototypes[0]!.id });
+    expect(orch.view().modal?.kind).toBe("behaviorAnswers");
+    return { orch, calls };
+}
+
+function behaviorDecisions() {
+    return db.select().from(t.decisions).all().filter((row) => row.kind === "behavior-answers");
+}
+
 beforeEach(setupFixture);
 afterEach(async () => {
     db?.$client.close();
     if (root) await rm(root, { recursive: true, force: true });
+});
+
+describe("Targeted behavior answers", () => {
+    it("lists targets under their items in every section and adds unreviewed pointed items last without counting them", async () => {
+        const { orch, calls } = await reachBehaviorCard([
+            "Confirmed item",
+            "Important item",
+            "Dropped item",
+            "Wrong item",
+            "Pointed item",
+            "Untouched item",
+            "Second pointed item",
+        ]);
+        const mark: BehaviorTarget = { part: "mark", phrase: "wordmark" };
+
+        await orch.act({
+            type: "submitBehaviorAnswers",
+            answers: [
+                { id: "b1", verdict: "agree", targets: [mark] },
+                { id: "b2", verdict: "important", targets: [{ part: "run", phrase: "run button", note: "  Keep it one click  " }] },
+                { id: "b3", verdict: "notNeeded", targets: [{ part: "badge", phrase: "status badge", note: "   " }] },
+                {
+                    id: "b4",
+                    verdict: "wrong",
+                    note: "Ask first",
+                    targets: [
+                        { part: "delete", phrase: "deletes immediately", note: "Needs a confirmation" },
+                        { part: "row", phrase: "the row", note: "" },
+                    ],
+                },
+                { id: "b5", verdict: "unreviewed", targets: [{ part: "search", phrase: "search field", note: "Too narrow" }, mark] },
+                { id: "b6", verdict: "unreviewed" },
+                { id: "b7", verdict: "unreviewed", targets: [{ part: "tab", phrase: "Archived tab" }] },
+                { id: "b99", verdict: "unreviewed", targets: [{ part: "ghost", phrase: "no such item" }] },
+            ],
+        });
+
+        expect(orch.view().stage).toBe("review");
+        const prompt = calls.find((call) => call.role === "split")!.prompt;
+        expect(triageSections(prompt)).toEqual([
+            ["### Agree / True (confirmed as written)", ["- Confirmed item", '  - "wordmark" [mark]']],
+            ["### Important (must implement)", ["- Important item", '  - "run button" [run]: Keep it one click']],
+            [expect.stringMatching(/^### Not needed/), ["- Dropped item", '  - "status badge" [badge]']],
+            [
+                expect.stringMatching(/^### Outright wrong/),
+                ["- Wrong item: Ask first", '  - "deletes immediately" [delete]: Needs a confirmation', '  - "the row" [row]'],
+            ],
+            [
+                "### Pointed elements (unreviewed)",
+                [
+                    "- Pointed item",
+                    '  - "search field" [search]: Too narrow',
+                    '  - "wordmark" [mark]',
+                    "- Second pointed item",
+                    '  - "Archived tab" [tab]',
+                ],
+            ],
+        ]);
+        expect(prompt).not.toContain("Untouched item");
+        expect(prompt).not.toContain("no such item");
+        expect(behaviorDecisions()).toHaveLength(1);
+        expect(behaviorDecisions()[0]!.data).toMatchObject({ agree: 1, important: 1, notNeeded: 1, wrong: 1 });
+    });
+
+    it("proceeds when every answer is unreviewed but one has a target", async () => {
+        const { orch, calls } = await reachBehaviorCard(["Pointed item", "Untouched item"]);
+
+        await orch.act({
+            type: "submitBehaviorAnswers",
+            answers: [
+                { id: "b1", verdict: "unreviewed", targets: [{ part: "mark", phrase: "wordmark" }] },
+                { id: "b2", verdict: "unreviewed", targets: [] },
+            ],
+        });
+
+        expect(orch.view().stage).toBe("review");
+        const splitPrompt = calls.find((call) => call.role === "split")!.prompt;
+        const buildPrompt = calls.find((call) => call.role.startsWith("build:"))!.prompt;
+        for (const prompt of [splitPrompt, buildPrompt]) {
+            expect(prompt).toContain("## Behavior triage");
+            expect(prompt).toMatch(/^### Pointed elements \(unreviewed\)\n(?:[ \t]*\n)*- Pointed item\n  - "wordmark" \[mark\]$/m);
+            expect(prompt).not.toContain("Untouched item");
+        }
+        expect(behaviorDecisions()).toHaveLength(1);
+        expect(behaviorDecisions()[0]!.data).toMatchObject({ agree: 0, important: 0, notNeeded: 0, wrong: 0 });
+    });
+
+    it("waits when no matching item has a verdict or target, and omits the pointed section when it would be empty", async () => {
+        const { orch, calls } = await reachBehaviorCard(["Wrong item", "Untouched item"]);
+
+        await orch.act({
+            type: "submitBehaviorAnswers",
+            answers: [
+                { id: "b1", verdict: "unreviewed", targets: [] },
+                { id: "b2", verdict: "unreviewed" },
+                { id: "b99", verdict: "unreviewed", targets: [{ part: "ghost", phrase: "no such item" }] },
+            ],
+        });
+        expect(orch.view().modal?.kind).toBe("behaviorAnswers");
+        expect(calls.some((call) => call.role === "split")).toBe(false);
+        expect(behaviorDecisions()).toHaveLength(0);
+
+        // A target alone explains a wrong verdict; no note is required.
+        await orch.act({
+            type: "submitBehaviorAnswers",
+            answers: [{ id: "b1", verdict: "wrong", targets: [{ part: "delete", phrase: "deletes immediately" }] }],
+        });
+
+        expect(orch.view().stage).toBe("review");
+        const prompt = calls.find((call) => call.role === "split")!.prompt;
+        expect(prompt).toMatch(/^### Outright wrong[^\n]*\n(?:[ \t]*\n)*- Wrong item\n  - "deletes immediately" \[delete\]$/m);
+        expect(prompt).not.toContain("### Pointed elements");
+    });
 });
 
 describe("behaviorSchema and behaviorPrompt", () => {
