@@ -14,6 +14,8 @@ import { activeBackgroundJobs } from "./background-runs.ts";
 import { isWide, ModalBody } from "./modal.tsx";
 import { CreateFlowDialog } from "./custom-flows/index.ts";
 import { CaptureIdea } from "./saved-ideas.tsx";
+import { createFlowEditState, type FlowEditState, saveFlow, seedColumns, setMode } from "./flow-edit-state.ts";
+import { FlowEditWorkspace } from "./flow-edit-workspace.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
 import { BRAND_CLASS, CLUSTER_CLASS, CONTROLS_CLASS, HEADER_CLASS, RULE_CLASS, STATUS_CLASS, STOP_CLASS, TOOL_CLASS } from "./header-layout.ts";
 
@@ -57,6 +59,10 @@ export function App() {
     /** Set when inspecting a background job of a feature the view has already left (after Pass). */
     const [inspectFeature, setInspectFeature] = useState<string | null>(null);
     const [modelsOpen, setModelsOpen] = useState(false);
+    const [flowEditOpen, setFlowEditOpen] = useState(false);
+    /** Kept while closed so reopening resumes the draft; `key` names the flow it was seeded from. */
+    const [flowDraft, setFlowDraft] = useState<{ key: string; state: FlowEditState } | null>(null);
+    const modalCardRef = useRef<HTMLDivElement>(null);
     const [now, setNow] = useState(() => Date.now());
     const [nodeTargets, setNodeTargets] = useState<CanvasNodeTarget[]>([]);
     const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -226,7 +232,7 @@ export function App() {
     }, [view]);
 
     useEffect(() => {
-        if (!inspecting || capturing || historyOpen || creatingFlow) return;
+        if (!inspecting || capturing || historyOpen || creatingFlow || flowEditOpen) return;
         const onKeyDown = (event: KeyboardEvent) => {
             if (event.key === "Escape") {
                 event.preventDefault();
@@ -235,7 +241,7 @@ export function App() {
         };
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
-    }, [inspecting, capturing, historyOpen, creatingFlow]);
+    }, [inspecting, capturing, historyOpen, creatingFlow, flowEditOpen]);
 
     // A new modal always shows itself (v16 showCenteredModal resets peeking).
     const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}` : "";
@@ -267,12 +273,46 @@ export function App() {
         setPeeking((p) => !p);
     };
 
+    // Permission and spec-gap prompts take the screen back; the draft survives underneath.
+    const flowEdit = flowEditOpen && !interrupt && !onboarding ? (flowDraft?.state ?? null) : null;
+    const openFlowEdit = () => {
+        const stages = view.flowGraph?.stages ?? selectedFlow?.stages;
+        const key = `${view.flowGraph?.key ?? selectedFlow?.id ?? ""}:${stages?.map(({ id }) => id).join(",") ?? ""}`;
+        setFlowDraft((draft) => (draft?.key === key ? draft : { key, state: createFlowEditState(seedColumns(stages)) }));
+        setInspecting(null);
+        setEditingStageKey(null);
+        setModelsOpen(false);
+        setHistoryOpen(false);
+        setFlowEditOpen(true);
+    };
+    const updateFlowEdit = (transition: (state: FlowEditState) => FlowEditState) => {
+        setFlowDraft((draft) => (draft ? { ...draft, state: transition(draft.state) } : draft));
+    };
+    // The orchestrator opens saved ideas from the intent step only.
+    const savedIdeasReachable = view.modal?.kind === "savedIdeas" || (view.modal?.kind === "idea" && !view.moving);
+    const openSavedIdeas = () => {
+        if (view.modal?.kind === "idea") {
+            // Carry over whatever is typed in the intent box, so leaving for the list keeps it.
+            const draft = modalCardRef.current?.querySelector<HTMLInputElement>('input[type="text"]')?.value ?? view.modal.prompt;
+            act({ type: "savedIdeas.open", draft });
+        }
+        setPeeking(false);
+        setFlowEditOpen(false);
+    };
+    const branch = view.modal?.kind === "review" ? view.modal.branch
+        : view.featureId && !view.flowId ? `arbiter/${view.featureId}/feature${view.iteration > 1 ? `-r${view.iteration}` : ""}`
+        : null;
+    const modeClass = (mode: FlowEditState["mode"]) =>
+        `${TOOL_CLASS} border ${flowEdit?.mode === mode ? "border-sky-300/45 bg-sky-300/14 text-sky-100" : "border-transparent"}`;
+
     return (
         <>
             {/* v9 Constellation Logo & Monospace Header */}
             <header className={HEADER_CLASS}>
                 <div className={BRAND_CLASS}>
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="text-[var(--foreground)]" aria-hidden="true">
+                    {flowEdit ? (
+                        <span className="grid size-4 place-items-center rounded border-[1.5px] border-[var(--foreground)] text-[9px] font-bold" aria-hidden="true">A</span>
+                    ) : <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="text-[var(--foreground)]" aria-hidden="true">
                         <circle cx="2.2" cy="8" r="1.7" fill="currentColor" />
                         <circle cx="6.2" cy="4.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
                         <circle cx="6.2" cy="11.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
@@ -280,16 +320,48 @@ export function App() {
                         <circle cx="10.4" cy="8" r="1.4" fill="currentColor" fillOpacity="0.88" />
                         <circle cx="10.4" cy="12.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
                         <circle cx="14" cy="8" r="1.7" fill="currentColor" />
-                    </svg>
+                    </svg>}
                     <span className="font-semibold tracking-[0.14em] uppercase">Arbiter</span>
                 </div>
                 <div className={STATUS_CLASS}>
                     <strong className="font-medium text-[var(--foreground)]">{view.status}</strong>
                     {view.iteration > 1 ? <span>· round {view.iteration}</span> : null}
+                    {flowEdit ? <span role="status">· {flowEdit.mode === "diff" && flowEdit.status === "Suggest Flow Edit" ? "Compare Diff" : flowEdit.status}</span> : null}
                     {historyOpen && !interrupt ? <span>· history studio</span> : null}
                 </div>
 
                 <div className={CONTROLS_CLASS}>
+                    {flowEdit ? (
+                        <>
+                            <button type="button" onClick={() => setFlowEditOpen(false)} className={TOOL_CLASS}>✕ Close</button>
+                            <span className={RULE_CLASS} aria-hidden="true" />
+                            <div className={CLUSTER_CLASS}>
+                                <button type="button" aria-pressed={flowEdit.mode === "suggest"} onClick={() => updateFlowEdit((s) => setMode(s, "suggest"))} className={modeClass("suggest")}>Suggest Flow Edit</button>
+                                <button type="button" aria-pressed={flowEdit.mode === "diff"} onClick={() => updateFlowEdit((s) => setMode(s, "diff"))} className={modeClass("diff")}>Compare Diff</button>
+                            </div>
+                            <span className={RULE_CLASS} aria-hidden="true" />
+                            <div className={CLUSTER_CLASS}>
+                                <button type="button" disabled={!branch} title={branch ? `Copy branch name: ${branch}` : "No feature branch yet"}
+                                    onClick={() => { if (branch) void navigator.clipboard.writeText(branch).catch(() => {}); }}
+                                    className={`${TOOL_CLASS} max-w-60 disabled:cursor-default disabled:opacity-40`}>
+                                    <span className="truncate">{branch ?? "no branch"}</span>
+                                </button>
+                            </div>
+                            <span className={RULE_CLASS} aria-hidden="true" />
+                            <div className={CLUSTER_CLASS}>
+                                <button type="button" disabled={!savedIdeasReachable} title={savedIdeasReachable ? undefined : "Saved ideas open from the intent step"}
+                                    onClick={openSavedIdeas} className={`${TOOL_CLASS} disabled:cursor-default disabled:opacity-40`}>Saved Ideas</button>
+                            </div>
+                            <span className={RULE_CLASS} aria-hidden="true" />
+                            <div className={CLUSTER_CLASS}>
+                                {view.featureId && view.moving ? (
+                                    <button type="button" onClick={() => act({ type: "stop" })} className={STOP_CLASS}>■ Stop</button>
+                                ) : null}
+                                <button type="button" onClick={() => updateFlowEdit(saveFlow)} className="selected-fill rounded-full px-3 py-[5px] font-semibold">Save Flow</button>
+                            </div>
+                        </>
+                    ) : (
+                    <>
                     {!onboarding ? (
                         <div className={CLUSTER_CLASS}>
                             <details className="relative">
@@ -336,6 +408,7 @@ export function App() {
                             <span className={RULE_CLASS} aria-hidden="true" />
                             <div className={CLUSTER_CLASS}>
                                 <button type="button" onClick={() => setCreatingFlow(true)} className={TOOL_CLASS}>Create a flow</button>
+                                <button type="button" onClick={openFlowEdit} className={TOOL_CLASS}>Edit flow</button>
                                 <button type="button" onClick={() => setCapturing(true)} className={TOOL_CLASS}>Save idea</button>
                                 <button type="button" aria-pressed={historyOpen} onClick={() => setHistoryOpen(true)} className={`${TOOL_CLASS} ${historyOpen ? "bg-[var(--foreground)]/9 text-[var(--foreground)]" : ""}`}>History</button>
                             </div>
@@ -359,6 +432,8 @@ export function App() {
                             </div>
                         </>
                     ) : null}
+                    </>
+                    )}
                 </div>
             </header>
 
@@ -369,7 +444,7 @@ export function App() {
                 <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block"
                     aria-label={view.flowGraph ? `${view.flowGraph.title} flow. Idea, ${view.flowGraph.stages.map(({ title }) => title).join(", ")}` : undefined}
                 />
-                <div className="pointer-events-none absolute inset-0" aria-hidden={!overlayHidden}>
+                <div className="pointer-events-none absolute inset-0" aria-hidden={!overlayHidden} inert={flowEdit !== null}>
                     {nodeTargets.map((target) => {
                         const isSelected = inspecting === target.id;
                         const stateText = target.waiting
@@ -429,17 +504,19 @@ export function App() {
                     />
                 ) : null}
                 {editingStageKey && !view.flowGraph ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
+                {flowEdit ? <FlowEditWorkspace state={flowEdit} update={updateFlowEdit} /> : null}
             </div>
 
             {/* Gently Darkened Full-Screen Centered Modal Overlay */}
             {/* biome-ignore lint/a11y/useKeyWithClickEvents: v16 backdrop click peeks at the canvas */}
             <div
+                inert={flowEdit !== null}
                 className={`fixed inset-0 z-20 modal-scrim flex items-center justify-center p-4 sm:p-6 overflow-y-auto ${overlayHidden ? "scrim-hidden" : ""}`}
                 onClick={(e) => {
                     if (e.target === e.currentTarget) togglePeek();
                 }}
             >
-                <div data-expanded={expanded} className={`group modal-card rounded-2xl w-full ${expanded ? "max-w-none max-h-[94dvh]" : `${isWide(view.modal, interrupt) ? "max-w-5xl" : "max-w-xl"} max-h-[88dvh]`} p-5 sm:p-6 overflow-y-auto`}>
+                <div ref={modalCardRef} data-expanded={expanded} className={`group modal-card rounded-2xl w-full ${expanded ? "max-w-none max-h-[94dvh]" : `${isWide(view.modal, interrupt) ? "max-w-5xl" : "max-w-xl"} max-h-[88dvh]`} p-5 sm:p-6 overflow-y-auto`}>
                     {canExpand && <div className="mb-3 flex justify-end">
                         <button type="button" aria-pressed={expanded} className="rounded-full quiet-box px-3 py-1 text-xs font-mono" onClick={() => setExpandedPanel(expanded ? undefined : modalKey)}>
                             {expanded ? "Restore panel size" : "Expand panel"}
