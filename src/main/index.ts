@@ -17,6 +17,7 @@ import { workTypePrompt, workTypeSchema } from "./routing/work-types.ts";
 import { createTasteStore } from "./taste/store.ts";
 import { workflowAdvisorySteps } from "./orchestrator/workflow-execution.ts";
 import { loadFeatureSummary, loadHistoryOverview, loadRunReplay } from "./history.ts";
+import { loadLovedOverview } from "./loved.ts";
 import { TopologyRecorder } from "./topology.ts";
 import { createPreviewRunner } from "./preview/runner.ts";
 
@@ -219,6 +220,7 @@ app.whenReady().then(async () => {
     ipcMain.handle(IPC.historyOverview, (_e, days: unknown) => loadHistoryOverview(db, days));
     ipcMain.handle(IPC.featureSummary, (_e, featureId: unknown) => loadFeatureSummary(db, featureId));
     ipcMain.handle(IPC.runReplay, (_e, featureId: unknown) => loadRunReplay(db, featureId));
+    ipcMain.handle(IPC.lovedOverview, () => loadLovedOverview(db));
     // An inspector thread is "<threadId>#<runId>": it replays exactly that run.
     ipcMain.handle(IPC.hydrate, (_e, threadId: string) => {
         const [base = threadId, runId] = threadId.split("#");

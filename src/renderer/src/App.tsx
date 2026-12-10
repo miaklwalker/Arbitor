@@ -1,10 +1,12 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { CustomFlowAuthoring } from "#shared/custom-flows.ts";
+import type { HistoryWindow } from "#shared/history.ts";
 import type { Action, StageKey, ViewState } from "#shared/contract.ts";
 import { PROVIDER_LABELS, type Provider } from "#shared/models.ts";
 import { AgentStreams } from "./agent-streams.tsx";
 import { type CanvasNodeTarget, STAGES, StageCanvas } from "./canvas.ts";
 import { HistoryPanel } from "./history-panel.tsx";
+import { LovedView } from "./loved-view.tsx";
 import { RunInspector } from "./inspector.tsx";
 import { activeNodeIds, type NodeTimerState, reconcileNodeTimers, waitingNodeIds } from "./active-nodes.ts";
 import { formatDuration, heldElapsedMs } from "./run-duration.ts";
@@ -13,11 +15,11 @@ import { BackgroundBar, BackgroundModels } from "./background-bar.tsx";
 import { activeBackgroundJobs } from "./background-runs.ts";
 import { isWide, ModalBody } from "./modal.tsx";
 import { CreateFlowDialog } from "./custom-flows/index.ts";
-import { CaptureIdea } from "./saved-ideas.tsx";
+import { CaptureIdea, SavedIdeasCard } from "./saved-ideas.tsx";
 import { createFlowEditState, type FlowEditState, saveFlow, seedColumns, setMode } from "./flow-edit-state.ts";
 import { FlowEditWorkspace } from "./flow-edit-workspace.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
-import { BRAND_CLASS, CLUSTER_CLASS, CONTROLS_CLASS, HEADER_CLASS, RULE_CLASS, STATUS_CLASS, STOP_CLASS, TOOL_CLASS } from "./header-layout.ts";
+import { BRAND_CLASS, CLUSTER_CLASS, CONTROLS_CLASS, HEADER_CLASS, LOVED_ACTIVE_CLASS, RULE_CLASS, STATUS_CLASS, STOP_CLASS, TOOL_ACTIVE_CLASS, TOOL_CLASS } from "./header-layout.ts";
 
 import { STAGE_DESCRIPTIONS, ModelGroups } from "./stage-details.tsx";
 
@@ -51,6 +53,9 @@ export function App() {
     const [editingStageKey, setEditingStageKey] = useState<StageKey | null>(null);
     const [peeking, setPeeking] = useState(false);
     const [historyOpen, setHistoryOpen] = useState(false);
+    const [historyFocus, setHistoryFocus] = useState<{ view?: "usage" | "runs" | "fit"; days?: HistoryWindow | undefined; runId?: string } | null>(null);
+    const [lovedOpen, setLovedOpen] = useState(false);
+    const [searchQuery, setSearchQuery] = useState("");
     const [capturing, setCapturing] = useState(false);
     const [creatingFlow, setCreatingFlow] = useState(false);
     const [ideaNote, setIdeaNote] = useState("");
@@ -232,7 +237,7 @@ export function App() {
     }, [view]);
 
     useEffect(() => {
-        if (!inspecting || capturing || historyOpen || creatingFlow || flowEditOpen) return;
+        if (!inspecting || capturing || historyOpen || lovedOpen || creatingFlow || flowEditOpen) return;
         const onKeyDown = (event: KeyboardEvent) => {
             if (event.key === "Escape") {
                 event.preventDefault();
@@ -241,7 +246,7 @@ export function App() {
         };
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
-    }, [inspecting, capturing, historyOpen, creatingFlow, flowEditOpen]);
+    }, [inspecting, capturing, historyOpen, lovedOpen, creatingFlow, flowEditOpen]);
 
     // A new modal always shows itself (v16 showCenteredModal resets peeking).
     const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}` : "";
@@ -256,6 +261,7 @@ export function App() {
     useEffect(() => {
         if (interrupt) {
             setHistoryOpen(false);
+            setLovedOpen(false);
             setCapturing(false);
         }
     }, [interrupt]);
@@ -283,6 +289,7 @@ export function App() {
         setEditingStageKey(null);
         setModelsOpen(false);
         setHistoryOpen(false);
+        setLovedOpen(false);
         setFlowEditOpen(true);
     };
     const updateFlowEdit = (transition: (state: FlowEditState) => FlowEditState) => {
@@ -298,6 +305,27 @@ export function App() {
         }
         setPeeking(false);
         setFlowEditOpen(false);
+        setLovedOpen(false);
+        setHistoryOpen(false);
+    };
+    const toggleLoved = () => {
+        setHistoryOpen(false);
+        setModelsOpen(false);
+        setFlowEditOpen(false);
+        setEditingStageKey(null);
+        setLovedOpen((open) => !open);
+    };
+    const openHistory = () => {
+        setLovedOpen(false);
+        setModelsOpen(false);
+        setHistoryFocus(null);
+        setHistoryOpen(true);
+    };
+    const openRunFromLoved = (runId: string) => {
+        setLovedOpen(false);
+        setModelsOpen(false);
+        setHistoryFocus({ view: "runs", days: undefined, runId });
+        setHistoryOpen(true);
     };
     const branch = view.modal?.kind === "review" ? view.modal.branch
         : view.featureId && !view.flowId ? `arbiter/${view.featureId}/feature${view.iteration > 1 ? `-r${view.iteration}` : ""}`
@@ -328,6 +356,7 @@ export function App() {
                     {view.iteration > 1 ? <span>· round {view.iteration}</span> : null}
                     {flowEdit ? <span role="status">· {flowEdit.mode === "diff" && flowEdit.status === "Suggest Flow Edit" ? "Compare Diff" : flowEdit.status}</span> : null}
                     {historyOpen && !interrupt ? <span>· history studio</span> : null}
+                    {lovedOpen && !interrupt ? <span>· loved</span> : null}
                 </div>
 
                 <div className={CONTROLS_CLASS}>
@@ -407,10 +436,11 @@ export function App() {
                         <>
                             <span className={RULE_CLASS} aria-hidden="true" />
                             <div className={CLUSTER_CLASS}>
-                                <button type="button" onClick={() => setCreatingFlow(true)} className={TOOL_CLASS}>Create a flow</button>
+                                <button type="button" onClick={() => { setLovedOpen(false); setCreatingFlow(true); }} className={TOOL_CLASS}>Create a flow</button>
                                 <button type="button" onClick={openFlowEdit} className={TOOL_CLASS}>Edit flow</button>
-                                <button type="button" onClick={() => setCapturing(true)} className={TOOL_CLASS}>Save idea</button>
-                                <button type="button" aria-pressed={historyOpen} onClick={() => setHistoryOpen(true)} className={`${TOOL_CLASS} ${historyOpen ? "bg-[var(--foreground)]/9 text-[var(--foreground)]" : ""}`}>History</button>
+                                <button type="button" onClick={() => { setLovedOpen(false); setCapturing(true); }} className={TOOL_CLASS}>Save idea</button>
+                                <button type="button" aria-pressed={lovedOpen} onClick={toggleLoved} className={`${TOOL_CLASS} ${lovedOpen ? LOVED_ACTIVE_CLASS : ""}`}>♥ Loved</button>
+                                <button type="button" aria-pressed={historyOpen} onClick={openHistory} className={`${TOOL_CLASS} ${historyOpen ? TOOL_ACTIVE_CLASS : ""}`}>History</button>
                             </div>
                         </>
                     ) : null}
@@ -427,7 +457,7 @@ export function App() {
                                     <button type="button" onClick={() => act({ type: "stop" })} className={STOP_CLASS}>■ Stop</button>
                                 ) : null}
                                 {view.featureId ? (
-                                    <button type="button" onClick={() => act({ type: "reset" })} className={TOOL_CLASS}>Reset</button>
+                                    <button type="button" onClick={() => { setLovedOpen(false); act({ type: "reset" }); }} className={TOOL_CLASS}>Reset</button>
                                 ) : null}
                             </div>
                         </>
@@ -444,7 +474,7 @@ export function App() {
                 <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block"
                     aria-label={view.flowGraph ? `${view.flowGraph.title} flow. Idea, ${view.flowGraph.stages.map(({ title }) => title).join(", ")}` : undefined}
                 />
-                <div className="pointer-events-none absolute inset-0" aria-hidden={!overlayHidden} inert={flowEdit !== null}>
+                <div className="pointer-events-none absolute inset-0" aria-hidden={!overlayHidden} inert={flowEdit !== null || lovedOpen}>
                     {nodeTargets.map((target) => {
                         const isSelected = inspecting === target.id;
                         const stateText = target.waiting
@@ -505,12 +535,21 @@ export function App() {
                 ) : null}
                 {editingStageKey && !view.flowGraph ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
                 {flowEdit ? <FlowEditWorkspace state={flowEdit} update={updateFlowEdit} /> : null}
+                {lovedOpen && !interrupt && !onboarding ? (
+                    <LovedView
+                        query={searchQuery}
+                        setQuery={setSearchQuery}
+                        onOpenRun={openRunFromLoved}
+                        onNewRun={() => { setPeeking(false); setLovedOpen(false); }}
+                        close={() => setLovedOpen(false)}
+                    />
+                ) : null}
             </div>
 
             {/* Gently Darkened Full-Screen Centered Modal Overlay */}
             {/* biome-ignore lint/a11y/useKeyWithClickEvents: v16 backdrop click peeks at the canvas */}
             <div
-                inert={flowEdit !== null}
+                inert={flowEdit !== null || lovedOpen}
                 className={`fixed inset-0 z-20 modal-scrim flex items-center justify-center p-4 sm:p-6 overflow-y-auto ${overlayHidden ? "scrim-hidden" : ""}`}
                 onClick={(e) => {
                     if (e.target === e.currentTarget) togglePeek();
@@ -522,12 +561,14 @@ export function App() {
                             {expanded ? "Restore panel size" : "Expand panel"}
                         </button>
                     </div>}
-                    <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} workflowSteps={view.workflowSteps} selectedFlow={selectedFlow} act={act} />
+                    {view.modal?.kind === "savedIdeas" && !interrupt
+                        ? <SavedIdeasCard modal={view.modal} act={act} query={searchQuery} setQuery={setSearchQuery} />
+                        : <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} workflowSteps={view.workflowSteps} selectedFlow={selectedFlow} act={act} />}
                 </div>
             </div>
 
             <AgentStreams runs={view.agentRuns} />
-            {!onboarding ? (
+            {!onboarding && !lovedOpen ? (
                 <BackgroundBar
                     jobs={backgroundJobs}
                     open={(job) => {
@@ -539,7 +580,16 @@ export function App() {
                 />
             ) : null}
             {modelsOpen && !onboarding ? <BackgroundModels view={view} act={act} close={() => setModelsOpen(false)} /> : null}
-            {historyOpen && !interrupt && <HistoryPanel close={() => setHistoryOpen(false)} />}
+            {historyOpen && !interrupt && (
+                <HistoryPanel
+                    close={() => setHistoryOpen(false)}
+                    query={searchQuery}
+                    setQuery={setSearchQuery}
+                    initialView={historyFocus?.view ?? "usage"}
+                    initialDays={historyFocus ? historyFocus.days : 30}
+                    focusRunId={historyFocus?.runId ?? null}
+                />
+            )}
             {creatingFlow && <CreateFlowDialog
                 suspended={interrupt}
                 authoring={flowAuthoring}

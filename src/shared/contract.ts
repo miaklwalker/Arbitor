@@ -1,6 +1,7 @@
 import type { FlowCanvasView, FlowOption } from "./flows.ts";
 import type { CustomFlowAuthoring, FlowQuestionCard } from "./custom-flows.ts";
 import type { FeatureRunSummary, HistoryOverview, HistoryWindow, RunReplay } from "./history.ts";
+import type { LovedOverview } from "./loved.ts";
 import type { Provider, StageConfigs, WorkerTrack } from "./models.ts";
 
 /** v16's six visible stages. */
@@ -350,6 +351,8 @@ export type Action =
     /** `rejected`: cards you said No to (and didn't restore) before picking. */
     | { type: "pickPrototype"; id: string; rejected?: string[] }
     | { type: "lovePrototype"; id: string; loved: boolean; note?: string }
+    | { type: "loved.set"; featureId: string; protoId: string; loved: boolean; note?: string }
+    | { type: "loved.newRun"; items: { featureId: string; protoId: string }[] }
     | { type: "lockBehavior"; optionId: string }
     | { type: "submitBehaviorAnswers"; answers: BehaviorAnswer[] }
     | { type: "pass" }
@@ -397,6 +400,7 @@ export interface ArbiterBridge {
     historyOverview(days?: HistoryWindow): Promise<HistoryOverview>;
     featureSummary(featureId: string): Promise<FeatureRunSummary | null>;
     runReplay(featureId: string): Promise<RunReplay>;
+    lovedOverview(): Promise<LovedOverview>;
 }
 
 export interface RunSummary {
@@ -425,4 +429,5 @@ export const IPC = {
     historyOverview: "arbiter:history-overview",
     featureSummary: "arbiter:feature-summary",
     runReplay: "arbiter:run-replay",
+    lovedOverview: "arbiter:loved-overview",
 } as const;
