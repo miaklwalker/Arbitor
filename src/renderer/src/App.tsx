@@ -20,7 +20,25 @@ import { CaptureIdea, SavedIdeasCard } from "./saved-ideas.tsx";
 import { createFlowEditState, type FlowEditState, saveFlow, seedColumns, setMode } from "./flow-edit-state.ts";
 import { FlowEditWorkspace } from "./flow-edit-workspace.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
-import { BRAND_CLASS, CLUSTER_CLASS, CONTROLS_CLASS, HEADER_CLASS, LOVED_ACTIVE_CLASS, RULE_CLASS, STATUS_CLASS, STOP_CLASS, TOOL_ACTIVE_CLASS, TOOL_CLASS } from "./header-layout.ts";
+import {
+    BRAND_CLASS,
+    CLUSTER_CLASS,
+    HEADER_CLASS,
+    LIBRARY_ZONE_CLASS,
+    LOVED_ACTIVE_CLASS,
+    RAIL_CLASS,
+    RAIL_STEP_CLASS,
+    RUN_ACTIONS_CLASS,
+    RUN_TIER_CLASS,
+    RUN_TIER_EDIT_CLASS,
+    STOP_CLASS,
+    TOOL_ACTIVE_CLASS,
+    TOOL_CLASS,
+    TOP_TIER_CLASS,
+    ZONE_CLASS,
+    ZONE_LABEL_CLASS,
+} from "./header-layout.ts";
+import { buildHeaderRail, type RailAction, type RailMode, type RailStep, type RailStepState } from "./header-rail.ts";
 
 import { STAGE_DESCRIPTIONS, ModelGroups } from "./stage-details.tsx";
 
@@ -56,6 +74,203 @@ function syncCanvas(canvas: StageCanvas, view: ViewState, lit = view.lit): void 
     canvas.buildGraph(configs, view.parallelNodes, lit, view.workflowSteps, view.workerCandidates, view.flowGraph, view.designWinnerNodeId);
 }
 
+interface RunClockState {
+    featureId: string | null;
+    runStartedAt: number | null;
+    endedAt: number | null;
+    currentStepId: string | null;
+    stepStartedAt: number | null;
+    stepDurationsMs: Record<string, number>;
+}
+
+const EMPTY_RUN_CLOCK: RunClockState = {
+    featureId: null,
+    runStartedAt: null,
+    endedAt: null,
+    currentStepId: null,
+    stepStartedAt: null,
+    stepDurationsMs: {},
+};
+
+const STAGE_NODE_PREFIX: Partial<Record<StageKey, string>> = {
+    design: "d_",
+    spec: "s_",
+    parallel: "p_",
+    verify: "v_",
+};
+
+function resolveRailMode(view: ViewState, editing: boolean, interrupt: boolean): RailMode {
+    if (editing) return "editing";
+    if (view.featureId === null) return "idle";
+    if (view.modal?.kind === "error") {
+        const stopped = view.status === "stopped" || /^stopped\b|^automatic resume cancelled/i.test(view.modal.message);
+        return stopped ? "stopped" : "failed";
+    }
+    if (view.modal?.kind === "review" && view.modal.passed) return "finished";
+    if (view.flowGraph && !view.flowGraph.currentId && view.modal?.kind === "customFlowReview") return "finished";
+    if (interrupt || view.flowGraph?.currentState === "waiting") return "waiting";
+    if (view.flowGraph?.currentState === "paused") return "stopped";
+    if (view.moving) return "running";
+    if (view.modal) return "waiting";
+    return view.status === "stopped" ? "stopped" : "idle";
+}
+
+function resolveWaitingInfo(
+    view: ViewState,
+    steps: ReadonlyArray<{ id: string; label: string }>,
+    currentId: string | null,
+    waitingIds: readonly string[],
+): { waitingDetail?: string; waitingCount: number } {
+    const pendingPrompts = (view.permission ? 1 : 0) + (view.specGap ? 1 : 0);
+    const waitingCount = Math.max(pendingPrompts, waitingIds.length);
+    const currentLabel = steps.find((step) => step.id === currentId)?.label;
+    if (view.permission) {
+        return {
+            waitingDetail: `${currentLabel ? `${currentLabel}: ` : ""}${view.permission.title}`,
+            waitingCount,
+        };
+    }
+    if (view.specGap) {
+        return {
+            waitingDetail: view.specGap.source
+                ? `${view.specGap.source} needs an answer`
+                : currentLabel
+                  ? `${currentLabel} needs an answer`
+                  : "Needs an answer",
+            waitingCount,
+        };
+    }
+    switch (view.modal?.kind) {
+        case "design":
+            return { waitingDetail: "Choose a prototype", waitingCount };
+        case "spec":
+        case "behaviorAnswers":
+            return { waitingDetail: `${currentLabel ?? "Behavior"} needs an answer`, waitingCount };
+        case "planReview":
+        case "customFlowReview":
+            return { waitingDetail: "Ready for your review", waitingCount };
+        case "review":
+            return { waitingDetail: "Review final implementation", waitingCount };
+        case "verifyFailed":
+            return { waitingDetail: "Choose where to send findings", waitingCount };
+        default:
+            return { waitingCount };
+    }
+}
+
+function reconcileRunClock(
+    prev: RunClockState,
+    view: ViewState,
+    mode: RailMode,
+    currentId: string | null,
+    nowMs: number,
+): RunClockState {
+    if (view.featureId === null) return EMPTY_RUN_CLOCK;
+    const featureRuns = view.agentRuns.filter((run) => run.featureId === undefined || run.featureId === view.featureId);
+    const runStarts = featureRuns.map((run) => run.startedAt).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+    const earliestAgentStart = runStarts.length > 0 ? Math.min(...runStarts) : null;
+
+    const next: RunClockState = prev.featureId === view.featureId
+        ? { ...prev, stepDurationsMs: { ...prev.stepDurationsMs } }
+        : {
+              featureId: view.featureId,
+              runStartedAt: earliestAgentStart ?? nowMs,
+              endedAt: null,
+              currentStepId: currentId,
+              stepStartedAt: earliestAgentStart ?? nowMs,
+              stepDurationsMs: {},
+          };
+
+    if (earliestAgentStart !== null && (next.runStartedAt === null || earliestAgentStart < next.runStartedAt)) {
+        next.runStartedAt = earliestAgentStart;
+    }
+    if (currentId !== next.currentStepId) {
+        if (next.currentStepId !== null && next.stepStartedAt !== null) {
+            next.stepDurationsMs[next.currentStepId] = Math.max(0, nowMs - next.stepStartedAt);
+        }
+        next.currentStepId = currentId;
+        next.stepStartedAt = currentId ? nowMs : null;
+    }
+    if (mode === "finished" || mode === "stopped" || mode === "failed") {
+        if (next.endedAt === null) {
+            next.endedAt = nowMs;
+            if (mode === "finished" && next.currentStepId !== null && next.stepStartedAt !== null) {
+                next.stepDurationsMs[next.currentStepId] = Math.max(0, nowMs - next.stepStartedAt);
+            }
+        }
+    } else {
+        next.endedAt = null;
+    }
+    return next;
+}
+
+function currentStepElapsedMs(
+    timers: ReadonlyMap<string, NodeTimerState>,
+    currentId: string | null,
+    stepStartedAt: number | null,
+    nowMs: number,
+): number {
+    if (!currentId) return 0;
+    const prefix = STAGE_NODE_PREFIX[currentId as StageKey];
+    let earliestStart: number | null = null;
+    const matchingHolds: NodeTimerState["holds"] = [];
+    for (const [id, entry] of timers) {
+        if (id === currentId || (prefix && id.startsWith(prefix))) {
+            if (earliestStart === null || entry.startedAt < earliestStart) earliestStart = entry.startedAt;
+            matchingHolds.push(...entry.holds);
+        }
+    }
+    if (earliestStart !== null) {
+        return heldElapsedMs(earliestStart, nowMs, matchingHolds);
+    }
+    return stepStartedAt !== null ? Math.max(0, nowMs - stepStartedAt) : 0;
+}
+
+function railStepClass(state: RailStepState): string {
+    switch (state) {
+        case "done":
+            return `${RAIL_STEP_CLASS} border-emerald-400 text-[var(--foreground)]/85`;
+        case "active":
+            return `${RAIL_STEP_CLASS} border-sky-300 text-[var(--foreground)]`;
+        case "waiting":
+            return `${RAIL_STEP_CLASS} border-amber-400 text-[var(--foreground)]`;
+        case "stopped":
+            return `${RAIL_STEP_CLASS} border-amber-400/75 text-amber-200`;
+        case "failed":
+            return `${RAIL_STEP_CLASS} border-red-400/80 text-red-200`;
+        case "draft":
+            return `${RAIL_STEP_CLASS} border-dashed border-sky-300/60 text-sky-200`;
+        case "pending":
+            return `${RAIL_STEP_CLASS} border-[var(--border)] text-[var(--muted-foreground)] opacity-60`;
+    }
+}
+
+function railPillClass(step: RailStep): string {
+    const base = "duration-pill text-[10px]";
+    if (step.state === "active") {
+        return `${base} duration-pill-active${step.pulse ? " animate-pulse" : ""}`;
+    }
+    if (step.state === "waiting") {
+        return `${base} duration-pill-waiting`;
+    }
+    return base;
+}
+
+function railHeadlineClass(mode: RailMode): string {
+    switch (mode) {
+        case "waiting":
+            return "block text-[13.5px] font-semibold text-amber-200";
+        case "editing":
+            return "block text-[13.5px] font-semibold text-sky-200";
+        case "failed":
+            return "block text-[13.5px] font-semibold text-red-200";
+        case "stopped":
+            return "block text-[13.5px] font-semibold text-amber-200";
+        default:
+            return "block text-[13.5px] font-semibold text-[var(--foreground)]";
+    }
+}
+
 export function App() {
     const [view, setView] = useState<ViewState | null>(null);
     const [editingStageKey, setEditingStageKey] = useState<StageKey | null>(null);
@@ -77,12 +292,15 @@ export function App() {
     /** Kept while closed so reopening resumes the draft; `key` names the flow it was seeded from. */
     const [flowDraft, setFlowDraft] = useState<{ key: string; state: FlowEditState } | null>(null);
     const modalCardRef = useRef<HTMLDivElement>(null);
+    const providersRef = useRef<HTMLDetailsElement>(null);
     const [now, setNow] = useState(() => Date.now());
     const [nodeTargets, setNodeTargets] = useState<CanvasNodeTarget[]>([]);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const hostRef = useRef<HTMLDivElement>(null);
     const stageCanvas = useRef<StageCanvas | null>(null);
     const timersRef = useRef<Map<string, NodeTimerState>>(new Map());
+    const runClockRef = useRef<RunClockState>(EMPTY_RUN_CLOCK);
+    const clockSyncViewRef = useRef<ViewState | null>(null);
     const fetchedRunsRef = useRef<Set<string>>(new Set());
     const reconciledViewRef = useRef<ViewState | null>(null);
     const prevFeatureRef = useRef<string | null>(null);
@@ -119,6 +337,9 @@ export function App() {
     const waitingIds = view ? waitingNodeIds(view) : [];
     const backgroundJobs = view ? activeBackgroundJobs(view.agentRuns, now) : [];
     const hasLiveNodes = activeIds.length > 0 || waitingIds.length > 0 || backgroundJobs.length > 0;
+    const isRunRunning = view !== null && view.featureId !== null && view.modal?.kind !== "onboarding"
+        && (view.moving || Boolean(view.permission || view.specGap) || view.flowGraph?.currentState === "running");
+    const clockTicking = hasLiveNodes || isRunRunning;
     const nodeElapsed: Record<string, string> = {};
     for (const [id, entry] of timersRef.current) {
         nodeElapsed[id] = formatDuration(heldElapsedMs(entry.startedAt, now, entry.holds));
@@ -219,15 +440,15 @@ export function App() {
     }, [view, nodeElapsedKey]);
 
     useEffect(() => {
-        if (!hasLiveNodes) return;
+        if (!clockTicking) return;
         setNow(Date.now());
         const interval = setInterval(() => setNow(Date.now()), 1000);
         return () => clearInterval(interval);
-    }, [hasLiveNodes]);
+    }, [clockTicking]);
 
     // biome-ignore lint/correctness/useExhaustiveDependencies: snap displayed clock on active/waiting transitions without resetting the 1s interval
     useEffect(() => {
-        if (hasLiveNodes) setNow(Date.now());
+        if (clockTicking) setNow(Date.now());
     }, [transitionKey]);
 
     useEffect(() => {
@@ -254,6 +475,29 @@ export function App() {
             });
         }
     }, [view]);
+
+    useEffect(() => {
+        const onClick = (event: MouseEvent) => {
+            const details = providersRef.current;
+            if (!details?.open) return;
+            if (event.target instanceof Node && details.contains(event.target)) return;
+            details.open = false;
+        };
+        const onKeyDown = (event: KeyboardEvent) => {
+            const details = providersRef.current;
+            if (!details?.open) return;
+            if (event.key === "Escape") {
+                event.preventDefault();
+                details.open = false;
+            }
+        };
+        document.addEventListener("click", onClick);
+        document.addEventListener("keydown", onKeyDown);
+        return () => {
+            document.removeEventListener("click", onClick);
+            document.removeEventListener("keydown", onKeyDown);
+        };
+    }, []);
 
     useEffect(() => {
         if (!inspecting || capturing || historyOpen || lovedOpen || creatingFlow || flowEditOpen || flowModelEditor) return;
@@ -356,137 +600,300 @@ export function App() {
     const modeClass = (mode: FlowEditState["mode"]) =>
         `${TOOL_CLASS} border ${flowEdit?.mode === mode ? "border-sky-300/45 bg-sky-300/14 text-sky-100" : "border-transparent"}`;
 
+    const runInProgress = view.featureId !== null;
+    const runStages = view.flowGraph?.stages ?? (view.flowId ? view.flows.find(({ id }) => id === view.flowId)?.stages : undefined);
+    const railFlowStages = runInProgress ? runStages : selectedFlow?.stages;
+    const railSteps = railFlowStages?.length
+        ? railFlowStages.map(({ id, title }) => ({ id, label: title }))
+        : STAGES.map(({ key, title }) => ({ id: key, label: title }));
+
+    const underlyingMode = resolveRailMode(view, false, interrupt);
+    const railMode = resolveRailMode(view, flowEdit !== null, interrupt);
+    const currentStepId = runInProgress
+        ? (view.flowGraph ? (view.flowGraph.currentId ?? null) : view.stage)
+        : null;
+    const completedStepIds = runInProgress
+        ? (view.flowGraph ? view.flowGraph.completedIds : view.lit)
+        : [];
+
+    if (view !== clockSyncViewRef.current) {
+        clockSyncViewRef.current = view;
+        runClockRef.current = reconcileRunClock(runClockRef.current, view, underlyingMode, currentStepId, Date.now());
+    }
+
+    const stepDurationsMs: Record<string, number> = { ...runClockRef.current.stepDurationsMs };
+    let totalElapsedMs = runClockRef.current.runStartedAt !== null
+        ? Math.max(0, (runClockRef.current.endedAt ?? now) - runClockRef.current.runStartedAt)
+        : 0;
+    if (view.modal?.kind === "review") {
+        for (const entry of view.modal.durations) {
+            if (entry.label === "design") stepDurationsMs.design = entry.ms;
+            else if (entry.label === "build") stepDurationsMs.parallel = entry.ms;
+            else if (entry.label === "total") totalElapsedMs = entry.ms;
+        }
+    }
+    const currentElapsedMs = currentStepElapsedMs(timersRef.current, currentStepId, runClockRef.current.stepStartedAt, now);
+    const waitingInfo = resolveWaitingInfo(view, railSteps, currentStepId, waitingIds);
+    const draftedChanges = flowEdit
+        ? flowEdit.columns.flat().reduce((count, node) => count + (node.added ? 1 : 0) + node.splits.length, 0)
+        : 0;
+
+    const rail = buildHeaderRail({
+        mode: railMode,
+        steps: railSteps,
+        currentId: currentStepId,
+        completedIds: completedStepIds,
+        stepDurationsMs,
+        currentElapsedMs,
+        totalElapsedMs,
+        round: view.iteration,
+        activity: view.status,
+        ...waitingInfo,
+        draftedChanges,
+        hasBranch: Boolean(branch),
+        canRetry: view.modal?.kind === "error" ? view.modal.canRetry : false,
+    });
+
+    const answerWaiting = () => {
+        setPeeking(false);
+        setHistoryOpen(false);
+        setLovedOpen(false);
+        setCapturing(false);
+        setFlowEditOpen(false);
+        setFlowModelEditor(null);
+        setModelsOpen(false);
+        setInspecting(null);
+        requestAnimationFrame(() => {
+            modalCardRef.current?.querySelector<HTMLElement>("button, input, textarea, select")?.focus();
+        });
+    };
+
+    const viewFlow = () => {
+        setHistoryOpen(false);
+        setLovedOpen(false);
+        setCapturing(false);
+        setFlowEditOpen(false);
+        setFlowModelEditor(null);
+        setModelsOpen(false);
+        if (hasModal) togglePeek();
+    };
+
+    const renderRailAction = (action: RailAction) => {
+        switch (action) {
+            case "answer":
+                return (
+                    <button key={action} type="button" onClick={answerWaiting} className="selected-fill rounded-full px-3 py-[5px] font-semibold">
+                        Answer →
+                    </button>
+                );
+            case "viewFlow":
+                return (
+                    <button key={action} type="button" onClick={viewFlow} className={`${TOOL_CLASS} ${peeking ? TOOL_ACTIVE_CLASS : ""}`}>
+                        {peeking && hasModal ? "Show modal" : "View flow"}
+                    </button>
+                );
+            case "reset":
+                return (
+                    <button key={action} type="button" onClick={() => { setLovedOpen(false); act({ type: "reset" }); }} className={TOOL_CLASS}>
+                        Reset
+                    </button>
+                );
+            case "stop":
+                return (
+                    <button key={action} type="button" onClick={() => act({ type: "stop" })} className={STOP_CLASS}>
+                        ■ Stop
+                    </button>
+                );
+            case "retry":
+                return (
+                    <button key={action} type="button" onClick={() => act({ type: "retry" })} className={TOOL_CLASS}>
+                        Retry
+                    </button>
+                );
+            case "close":
+                return (
+                    <button key={action} type="button" onClick={() => setFlowEditOpen(false)} className={TOOL_CLASS}>
+                        ✕ Close
+                    </button>
+                );
+            case "suggest":
+                return (
+                    <button key={action} type="button" aria-pressed={flowEdit?.mode === "suggest"} onClick={() => updateFlowEdit((s) => setMode(s, "suggest"))} className={modeClass("suggest")}>
+                        Suggest Flow Edit
+                    </button>
+                );
+            case "diff":
+                return (
+                    <button key={action} type="button" aria-pressed={flowEdit?.mode === "diff"} onClick={() => updateFlowEdit((s) => setMode(s, "diff"))} className={modeClass("diff")}>
+                        Compare Diff
+                    </button>
+                );
+            case "branch":
+                return branch ? (
+                    <button
+                        key={action}
+                        type="button"
+                        title={`Copy branch name: ${branch}`}
+                        onClick={() => void navigator.clipboard.writeText(branch).catch(() => {})}
+                        className={`${TOOL_CLASS} max-w-60`}
+                    >
+                        <span className="truncate">{branch}</span>
+                    </button>
+                ) : null;
+            case "saveFlow":
+                return (
+                    <button key={action} type="button" onClick={() => updateFlowEdit(saveFlow)} className="selected-fill rounded-full px-3 py-[5px] font-semibold">
+                        Save Flow
+                    </button>
+                );
+        }
+    };
+
     return (
         <>
-            {/* v9 Constellation Logo & Monospace Header */}
+            {/* v9 Constellation Logo & Two-Tier Live Run Rail Header */}
             <header className={HEADER_CLASS}>
-                <div className={BRAND_CLASS}>
-                    {flowEdit ? (
-                        <span className="grid size-4 place-items-center rounded border-[1.5px] border-[var(--foreground)] text-[9px] font-bold" aria-hidden="true">A</span>
-                    ) : <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="text-[var(--foreground)]" aria-hidden="true">
-                        <circle cx="2.2" cy="8" r="1.7" fill="currentColor" />
-                        <circle cx="6.2" cy="4.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
-                        <circle cx="6.2" cy="11.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
-                        <circle cx="10.4" cy="3.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
-                        <circle cx="10.4" cy="8" r="1.4" fill="currentColor" fillOpacity="0.88" />
-                        <circle cx="10.4" cy="12.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
-                        <circle cx="14" cy="8" r="1.7" fill="currentColor" />
-                    </svg>}
-                    <span className="font-semibold tracking-[0.14em] uppercase">Arbiter</span>
-                </div>
-                <div className={STATUS_CLASS}>
-                    <strong className="font-medium text-[var(--foreground)]">{view.status}</strong>
-                    {view.iteration > 1 ? <span>· round {view.iteration}</span> : null}
-                    {flowEdit ? <span role="status">· {flowEdit.mode === "diff" && flowEdit.status === "Suggest Flow Edit" ? "Compare Diff" : flowEdit.status}</span> : null}
-                    {historyOpen && !interrupt ? <span>· history studio</span> : null}
-                    {lovedOpen && !interrupt ? <span>· loved</span> : null}
-                </div>
+                <div className={TOP_TIER_CLASS}>
+                    <div className={BRAND_CLASS}>
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="text-[var(--foreground)]" aria-hidden="true">
+                            <circle cx="2.2" cy="8" r="1.7" fill="currentColor" />
+                            <circle cx="6.2" cy="4.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
+                            <circle cx="6.2" cy="11.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
+                            <circle cx="10.4" cy="3.2" r="1.4" fill="currentColor" fillOpacity="0.72" />
+                            <circle cx="10.4" cy="8" r="1.4" fill="currentColor" fillOpacity="0.88" />
+                            <circle cx="10.4" cy="12.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
+                            <circle cx="14" cy="8" r="1.7" fill="currentColor" />
+                        </svg>
+                        <span className="font-semibold tracking-[0.14em] uppercase">Arbiter</span>
+                    </div>
 
-                <div className={CONTROLS_CLASS}>
-                    {flowEdit ? (
-                        <>
-                            <button type="button" onClick={() => setFlowEditOpen(false)} className={TOOL_CLASS}>✕ Close</button>
-                            <span className={RULE_CLASS} aria-hidden="true" />
-                            <div className={CLUSTER_CLASS}>
-                                <button type="button" aria-pressed={flowEdit.mode === "suggest"} onClick={() => updateFlowEdit((s) => setMode(s, "suggest"))} className={modeClass("suggest")}>Suggest Flow Edit</button>
-                                <button type="button" aria-pressed={flowEdit.mode === "diff"} onClick={() => updateFlowEdit((s) => setMode(s, "diff"))} className={modeClass("diff")}>Compare Diff</button>
-                            </div>
-                            <span className={RULE_CLASS} aria-hidden="true" />
-                            <div className={CLUSTER_CLASS}>
-                                <button type="button" disabled={!branch} title={branch ? `Copy branch name: ${branch}` : "No feature branch yet"}
-                                    onClick={() => { if (branch) void navigator.clipboard.writeText(branch).catch(() => {}); }}
-                                    className={`${TOOL_CLASS} max-w-60 disabled:cursor-default disabled:opacity-40`}>
-                                    <span className="truncate">{branch ?? "no branch"}</span>
-                                </button>
-                            </div>
-                            <span className={RULE_CLASS} aria-hidden="true" />
-                            <div className={CLUSTER_CLASS}>
-                                <button type="button" disabled={!savedIdeasReachable} title={savedIdeasReachable ? undefined : "Saved ideas open from the intent step"}
-                                    onClick={openSavedIdeas} className={`${TOOL_CLASS} disabled:cursor-default disabled:opacity-40`}>Saved Ideas</button>
-                            </div>
-                            <span className={RULE_CLASS} aria-hidden="true" />
-                            <div className={CLUSTER_CLASS}>
-                                {view.featureId && view.moving ? (
-                                    <button type="button" onClick={() => act({ type: "stop" })} className={STOP_CLASS}>■ Stop</button>
-                                ) : null}
-                                <button type="button" onClick={() => updateFlowEdit(saveFlow)} className="selected-fill rounded-full px-3 py-[5px] font-semibold">Save Flow</button>
-                            </div>
-                        </>
-                    ) : (
-                    <>
                     {!onboarding ? (
-                        <div className={CLUSTER_CLASS}>
-                            <details className="relative">
-                                <summary className={`${TOOL_CLASS} list-none [&::-webkit-details-marker]:hidden`}>
-                                    Providers
-                                    <span className="inline-flex gap-[3px]" aria-hidden="true">
-                                        {(Object.keys(PROVIDER_LABELS) as Provider[]).map((provider) => (
-                                            <span key={provider} className={`size-[5px] rounded-full ${view.disabledProviders.includes(provider) ? "bg-[#888]/35" : "bg-emerald-400"}`} />
-                                        ))}
-                                    </span>
-                                    {view.disabledProviders.length > 0 ? <span className="sr-only">({view.disabledProviders.length} off)</span> : null}
-                                </summary>
-                                <fieldset className="modal-card absolute right-0 mt-2 w-52 rounded-xl px-3 pb-3">
-                                    <legend className="px-1 text-[10px] uppercase tracking-[0.08em]">Enabled this session</legend>
-                                    {Object.entries(PROVIDER_LABELS).map(([key, label]) => {
-                                        const provider = key as Provider;
-                                        return (
-                                            <label key={provider} className="mt-2 flex cursor-pointer items-center justify-between gap-2 text-xs text-[var(--foreground)]">
-                                                {label}
-                                                <input
-                                                    type="checkbox"
-                                                    checked={!view.disabledProviders.includes(provider)}
-                                                    onChange={(event) => act({ type: "setProviderEnabled", provider, enabled: event.currentTarget.checked })}
-                                                />
-                                            </label>
-                                        );
-                                    })}
-                                </fieldset>
-                            </details>
-                            {!interrupt ? <button type="button" onClick={() => setModelsOpen((open) => !open)} className={TOOL_CLASS}>Models</button> : null}
+                        <div className={ZONE_CLASS}>
+                            <div className={ZONE_LABEL_CLASS}>Environment</div>
+                            <div className={CLUSTER_CLASS}>
+                                <details ref={providersRef} className="relative">
+                                    <summary className={`${TOOL_CLASS} list-none [&::-webkit-details-marker]:hidden`}>
+                                        Providers
+                                        <span className="inline-flex gap-[3px]" aria-hidden="true">
+                                            {(Object.keys(PROVIDER_LABELS) as Provider[]).map((provider) => (
+                                                <span key={provider} className={`size-[5px] rounded-full ${view.disabledProviders.includes(provider) ? "bg-[#888]/35" : "bg-emerald-400"}`} />
+                                            ))}
+                                        </span>
+                                        {view.disabledProviders.length > 0 ? <span className="sr-only">({view.disabledProviders.length} off)</span> : null}
+                                    </summary>
+                                    <fieldset className="modal-card absolute left-0 top-full z-40 mt-2 w-52 rounded-xl px-3 pb-3">
+                                        <legend className="px-1 text-[10px] uppercase tracking-[0.08em]">Enabled this session</legend>
+                                        {Object.entries(PROVIDER_LABELS).map(([key, label]) => {
+                                            const provider = key as Provider;
+                                            return (
+                                                <label key={provider} className="mt-2 flex cursor-pointer items-center justify-between gap-2 text-xs text-[var(--foreground)]">
+                                                    {label}
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={!view.disabledProviders.includes(provider)}
+                                                        onChange={(event) => act({ type: "setProviderEnabled", provider, enabled: event.currentTarget.checked })}
+                                                    />
+                                                </label>
+                                            );
+                                        })}
+                                    </fieldset>
+                                </details>
+                                {!interrupt ? <button type="button" onClick={() => setModelsOpen((open) => !open)} className={TOOL_CLASS}>Models</button> : null}
+                            </div>
                         </div>
                     ) : null}
-                    {!onboarding && selectedFlow && (
-                        <label className={`${CLUSTER_CLASS} font-mono text-[var(--muted-foreground)]`}>
-                            <span>{view.featureId ? "Next flow" : "Flow"}</span>
-                            <select className="quiet-box max-w-44 rounded-md px-2 py-1 text-[var(--foreground)]" value={selectedFlow.id}
-                                onChange={(event) => act({ type: "selectFlow", flowId: event.currentTarget.value })}>
-                                {view.flows.map((flow) => <option key={flow.id} value={flow.id}>{flow.label}</option>)}
-                            </select>
-                        </label>
-                    )}
-                    {!onboarding && !interrupt ? (
-                        <>
-                            <span className={RULE_CLASS} aria-hidden="true" />
+
+                    {!onboarding && (selectedFlow || !interrupt) ? (
+                        <div className={ZONE_CLASS}>
+                            <div className={ZONE_LABEL_CLASS}>Flow</div>
                             <div className={CLUSTER_CLASS}>
-                                {configurableFlow && <button type="button" onClick={() => setFlowModelEditor({ flowId: configurableFlow.id })} className={TOOL_CLASS}>Flow models</button>}
-                                <button type="button" onClick={() => { setLovedOpen(false); setCreatingFlow(true); }} className={TOOL_CLASS}>Create a flow</button>
-                                <button type="button" onClick={openFlowEdit} className={TOOL_CLASS}>Edit flow</button>
+                                {selectedFlow ? (
+                                    <select
+                                        aria-label={view.featureId ? "Next flow" : "Flow"}
+                                        className="quiet-box max-w-44 rounded-md px-2 py-1 text-[var(--foreground)]"
+                                        value={selectedFlow.id}
+                                        onChange={(event) => act({ type: "selectFlow", flowId: event.currentTarget.value })}
+                                    >
+                                        {view.flows.map((flow) => <option key={flow.id} value={flow.id}>{flow.label}</option>)}
+                                    </select>
+                                ) : null}
+                                {!interrupt ? (
+                                    <>
+                                        <button type="button" onClick={openFlowEdit} className={`${TOOL_CLASS} ${flowEdit ? TOOL_ACTIVE_CLASS : ""}`}>Edit flow</button>
+                                        {configurableFlow ? (
+                                            <button type="button" onClick={() => setFlowModelEditor({ flowId: configurableFlow.id })} className={TOOL_CLASS}>Flow models</button>
+                                        ) : null}
+                                        <button type="button" onClick={() => { setLovedOpen(false); setCreatingFlow(true); }} className={TOOL_CLASS}>＋ Create a flow</button>
+                                    </>
+                                ) : null}
+                            </div>
+                        </div>
+                    ) : null}
+
+                    {!onboarding && !interrupt ? (
+                        <div className={LIBRARY_ZONE_CLASS}>
+                            <div className={ZONE_LABEL_CLASS}>Library</div>
+                            <div className={CLUSTER_CLASS}>
                                 <button type="button" onClick={() => { setLovedOpen(false); setCapturing(true); }} className={TOOL_CLASS}>Save idea</button>
+                                <button
+                                    type="button"
+                                    disabled={!savedIdeasReachable}
+                                    title={savedIdeasReachable ? undefined : "Saved ideas open from the intent step"}
+                                    onClick={openSavedIdeas}
+                                    className={`${TOOL_CLASS} disabled:cursor-default disabled:opacity-40`}
+                                >
+                                    Saved Ideas
+                                </button>
                                 <button type="button" aria-pressed={lovedOpen} onClick={toggleLoved} className={`${TOOL_CLASS} ${lovedOpen ? LOVED_ACTIVE_CLASS : ""}`}>♥ Loved</button>
                                 <button type="button" aria-pressed={historyOpen} onClick={openHistory} className={`${TOOL_CLASS} ${historyOpen ? TOOL_ACTIVE_CLASS : ""}`}>History</button>
                             </div>
-                        </>
+                        </div>
                     ) : null}
-                    {(hasModal && !onboarding) || view.featureId ? (
+                </div>
+
+                <div className={`${RUN_TIER_CLASS}${flowEdit ? ` ${RUN_TIER_EDIT_CLASS}` : ""}`}>
+                    {!onboarding ? (
                         <>
-                            {!onboarding ? <span className={RULE_CLASS} aria-hidden="true" /> : null}
-                            <div className={CLUSTER_CLASS}>
-                                {hasModal && !onboarding ? (
-                                    <button type="button" onClick={togglePeek} className={TOOL_CLASS}>
-                                        {peeking ? "Show modal" : view.flowGraph ? "View flow" : "Peek canvas"}
-                                    </button>
-                                ) : null}
-                                {view.featureId && view.moving ? (
-                                    <button type="button" onClick={() => act({ type: "stop" })} className={STOP_CLASS}>■ Stop</button>
-                                ) : null}
-                                {view.featureId ? (
-                                    <button type="button" onClick={() => { setLovedOpen(false); act({ type: "reset" }); }} className={TOOL_CLASS}>Reset</button>
-                                ) : null}
+                            <div className="min-w-[165px] shrink-0">
+                                <strong className={railHeadlineClass(railMode)}>{rail.headline}</strong>
+                                <small className="block text-[11px] text-[var(--muted-foreground)]">
+                                    {rail.detail}
+                                    {flowEdit && (flowEdit.mode === "diff" || flowEdit.status !== "Suggest Flow Edit") ? (
+                                        <span role="status"> · {flowEdit.mode === "diff" && flowEdit.status === "Suggest Flow Edit" ? "Compare Diff" : flowEdit.status}</span>
+                                    ) : null}
+                                    {historyOpen && !interrupt ? <span> · history studio</span> : null}
+                                    {lovedOpen && !interrupt ? <span> · loved</span> : null}
+                                </small>
                             </div>
+
+                            <div className={RAIL_CLASS}>
+                                {rail.steps.map((step) => (
+                                    <div key={step.id} data-state={step.state} className={railStepClass(step.state)}>
+                                        <span className="mb-1 block whitespace-nowrap">
+                                            {step.state === "done" ? `✓ ${step.label}` : step.label}
+                                        </span>
+                                        {step.pill ? (
+                                            <span className={railPillClass(step)}>
+                                                {step.pill.map((part, index) => (
+                                                    <span key={`${index}:${part}`}>{part}</span>
+                                                ))}
+                                            </span>
+                                        ) : null}
+                                    </div>
+                                ))}
+                            </div>
+
+                            {rail.actions.length > 0 ? (
+                                <div className={RUN_ACTIONS_CLASS}>
+                                    {rail.actions.map((action) => renderRailAction(action))}
+                                </div>
+                            ) : null}
                         </>
-                    ) : null}
-                    </>
+                    ) : (
+                        <div className="min-w-[165px] shrink-0">
+                            <strong className="block text-[13.5px] font-semibold text-[var(--foreground)]">Setup</strong>
+                            <small className="block text-[11px] text-[var(--muted-foreground)]">{view.status}</small>
+                        </div>
                     )}
                 </div>
             </header>
