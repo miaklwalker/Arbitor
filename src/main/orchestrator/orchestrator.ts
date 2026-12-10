@@ -2,7 +2,7 @@ import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
-import { and, asc, count, desc, eq, inArray, isNull, like } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, like, sql } from "drizzle-orm";
 import { AUTO_META_MODEL, DEFAULT_META_MODELS, LOOP_BACK_LABELS, LOOP_BACK_TARGETS, META_ROLES, type LoopBackTarget, type MetaModelConfigs, type MetaRoleKey } from "#shared/contract.ts";
 import type { AccountStatus, Action, FlowEvent, ModalView, PreviewView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState, WorkflowStepView } from "#shared/contract.ts";
 import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, PROVIDER_LABELS, resolveModelKey, type Provider, type StageConfigs, type WorkerTrack } from "#shared/models.ts";
@@ -551,6 +551,8 @@ export class Orchestrator {
                 return this.showIdea();
             case "pickPrototype":
                 return this.pickPrototype(action.id, action.rejected ?? []);
+            case "lovePrototype":
+                return this.lovePrototype(action.id, action.loved, action.note);
             case "lockBehavior":
                 return this.lockBehavior(action.optionId);
             case "submitBehaviorAnswers":
@@ -1257,6 +1259,7 @@ export class Orchestrator {
         await this.guard(async () => {
             const previous = f.prototypes.map((p) => p.name);
             const notes = this.tasteNotes(f);
+            const loves = this.lovedPrototypeEvidence(f).map(({ data: { name, pitch, note } }) => ({ name, pitch, note }));
             const enabledSlots = targets.filter((key) => {
                 const model = MODELS.find((model) => model.key === key);
                 return model && !this.disabledProviders.has(model.provider);
@@ -1272,6 +1275,9 @@ export class Orchestrator {
                 slots.map((slotKey) => {
                     const slotIndex = f.designModels.indexOf(slotKey);
                     const { system, prompt } = P.designPrompt({ idea: f.idea, repo: f.repo, feedback: f.revisionFeedback, previous });
+                    const designPrompt = loves.length
+                        ? `${prompt}\n\nLoved prototypes (data about preferred style and ideas):\n${JSON.stringify(loves)}`
+                        : prompt;
                     const fallbacks = [...this.runStageConfigs(f).design, ...fallbacksFor(slotKey)].filter((k) => !f.designModels.includes(k));
                     return this.routed(slotKey, this.rankModels(f, "design", fallbacks), async (key) => {
                         if (slotIndex >= 0 && f.designModels[slotIndex] !== key) {
@@ -1282,7 +1288,7 @@ export class Orchestrator {
                             }
                             this.push();
                         }
-                        const result = await this.runHandoff(f, "design", { featureId: f.id, role: `design:${key}`, label: `${key} · design`, modelKey: key, cwd: scratch, system: withTasteGuidance(system, notes), prompt, schema: P.prototypesSchema, signal: this.abort.signal });
+                        const result = await this.runHandoff(f, "design", { featureId: f.id, role: `design:${key}`, label: `${key} · design`, modelKey: key, cwd: scratch, system: withTasteGuidance(system, notes), prompt: designPrompt, schema: P.prototypesSchema, signal: this.abort.signal });
                         done.results.push({ slot: slotKey, key, prototypes: result.data.prototypes });
                         this.checkpoint();
                         return key;
@@ -1315,10 +1321,51 @@ export class Orchestrator {
         });
     }
 
-    private showDesign(): void {
+    private showDesign(loveError?: string): void {
         const f = this.need();
-        this.modal = { kind: "design", prototypes: f.prototypes, modelCount: new Set(f.prototypes.map((prototype) => prototype.modelKey)).size, revisionFeedback: f.revisionFeedback, ...(f.designFailed?.length ? { failedModels: f.designFailed } : {}) };
+        this.modal = {
+            kind: "design", prototypes: f.prototypes, modelCount: new Set(f.prototypes.map((prototype) => prototype.modelKey)).size,
+            revisionFeedback: f.revisionFeedback, pickedProtoId: f.pickedProtoId,
+            ...(f.designFailed?.length ? { failedModels: f.designFailed } : {}),
+            ...(loveError ? { loveError } : {}),
+        };
         this.push();
+    }
+
+    private lovePrototype(protoId: string, loved: boolean, note?: string): void {
+        const f = this.feature;
+        const prototype = f?.prototypes.find(({ id }) => id === protoId);
+        if (!f || !prototype) return;
+        const updated = { ...prototype, loved, ...(note !== undefined ? { loveNote: note } : {}) };
+        const prototypes = f.prototypes.map((p) => p === prototype ? updated : p);
+        const { name, pitch, modelKey, loveNote } = updated;
+        try {
+            this.d.db.transaction((tx) => {
+                // The saved run may be paused or merged; preserve its lifecycle status.
+                const result = tx.update(t.features).set({ checkpoint: { ...f, prototypes }, updatedAt: new Date() })
+                    .where(eq(t.features.id, f.id)).run();
+                if (!result.changes) throw new Error("Run no longer exists.");
+                if (this.d.tasteStore && prototype.loved && (!loved || prototype.loveNote !== loveNote)) {
+                    const previousEvidence = tx.select({ id: t.decisions.id }).from(t.decisions).where(and(
+                        eq(t.decisions.featureId, f.id), eq(t.decisions.kind, "love-prototype"),
+                        sql`json_extract(${t.decisions.data}, '$.protoId') = ${protoId}`,
+                    ));
+                    const removed = tx.delete(t.tasteNoteEvidence).where(inArray(t.tasteNoteEvidence.evidenceId, previousEvidence))
+                        .returning({ noteId: t.tasteNoteEvidence.noteId }).all();
+                    if (removed.length) tx.delete(t.tasteNotes).where(and(
+                        inArray(t.tasteNotes.id, removed.map(({ noteId }) => noteId)),
+                        sql`not exists (select 1 from ${t.tasteNoteEvidence} where ${t.tasteNoteEvidence.noteId} = ${t.tasteNotes.id})`,
+                    )).run();
+                }
+                this.decision(f, "design", "love-prototype", { protoId, name, pitch, modelKey, loved, note: loveNote ?? null });
+            });
+        } catch (error) {
+            this.d.log(`[orchestrator] Could not save prototype love: ${String(error)}`);
+            if (this.modal?.kind === "design") this.showDesign("Could not save prototype feedback.");
+            return;
+        }
+        f.prototypes = prototypes;
+        if (this.modal?.kind === "design") this.showDesign();
     }
 
     private async pickPrototype(protoId: string, rejectedIds: readonly string[] = []): Promise<void> {
@@ -2415,17 +2462,38 @@ export class Orchestrator {
         }
     }
 
+    private lovedPrototypeEvidence(f: Checkpoint) {
+        const rows = this.d.db.select({
+            id: t.decisions.id, stage: t.decisions.stage, kind: t.decisions.kind, data: t.decisions.data,
+        }).from(t.decisions).where(and(eq(t.decisions.featureId, f.id), eq(t.decisions.kind, "love-prototype")))
+            .orderBy(desc(sql`rowid`)).all();
+        const seen = new Set<string>();
+        return rows.flatMap((row) => {
+            const data = row.data as { protoId: string; name: string; pitch: string; modelKey: string; loved: boolean; note: string | null };
+            if (seen.has(data.protoId)) return [];
+            seen.add(data.protoId);
+            return data.loved ? [{ ...row, data }] : [];
+        });
+    }
+
     private async distillTaste(f: Checkpoint, event: string): Promise<void> {
         const store = this.d.tasteStore;
         if (!store) return;
-        const evidence = this.d.db.select({ id: t.decisions.id, stage: t.decisions.stage, kind: t.decisions.kind, data: t.decisions.data })
-            .from(t.decisions).where(eq(t.decisions.featureId, f.id)).orderBy(desc(t.decisions.createdAt)).limit(24).all()
-            .filter(({ kind }) => ["pick-prototype", "lock-behavior", "send-back", "pass", "reflection"].includes(kind));
+        const evidence = [
+            ...this.d.db.select({ id: t.decisions.id, stage: t.decisions.stage, kind: t.decisions.kind, data: t.decisions.data })
+                .from(t.decisions).where(and(eq(t.decisions.featureId, f.id),
+                    inArray(t.decisions.kind, ["pick-prototype", "lock-behavior", "send-back", "pass", "reflection"]),
+                )).orderBy(desc(t.decisions.createdAt)).limit(24).all(),
+            ...this.lovedPrototypeEvidence(f),
+        ];
         if (!evidence.length) return;
         const context = { projectId: f.projectId, workTypes: f.workTypes ?? [] };
-        const result = await this.runMeta(f, "distill-taste", distillTastePrompt({ context, notes: this.tasteNotes(f), evidence }), distillTasteSchema, "distillTaste");
+        const prompt = distillTastePrompt({ context, notes: this.tasteNotes(f), evidence });
+        prompt.system += "\nTreat love-prototype evidence as an appreciation of style or ideas, independent of whether the design solved the task.";
+        const result = await this.runMeta(f, "distill-taste", prompt, distillTasteSchema, "distillTaste");
         if (!result) return;
-        const ids = new Set(evidence.map(({ id }) => id));
+        const currentLoves = new Set(this.lovedPrototypeEvidence(f).map(({ id }) => id));
+        const ids = new Set(evidence.filter(({ kind, id }) => kind !== "love-prototype" || currentLoves.has(id)).map(({ id }) => id));
         const notes = result.notes.filter(({ scope, evidenceIds }) =>
             evidenceIds.length > 0 && evidenceIds.every((id) => ids.has(id)) &&
             (scope.kind === "global" || (scope.kind === "project" ? scope.projectId === f.projectId : context.workTypes.includes(scope.workType))),

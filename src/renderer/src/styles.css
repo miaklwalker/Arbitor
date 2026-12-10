@@ -68,6 +68,26 @@
   background-color: color-mix(in srgb, var(--foreground) 5.5%, transparent);
 }
 
+.design-prototype {
+  --love-accent: #ff8da1;
+}
+.design-prototype[data-loved="true"] {
+  border-color: var(--love-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--love-accent) 40%, transparent);
+}
+.design-love-button[aria-pressed="true"] {
+  background-color: color-mix(in srgb, var(--love-accent) 18%, var(--background));
+  border-color: var(--love-accent);
+  color: var(--love-accent);
+}
+.design-love-note {
+  border-bottom: 1px solid var(--border);
+}
+.design-love-note:focus-visible {
+  outline: 1px solid var(--love-accent);
+  outline-offset: 2px;
+}
+
 /* Tailwind v4 resets buttons to the default cursor; v16 (Tailwind v3) used a pointer. */
 button { cursor: pointer; }
 
