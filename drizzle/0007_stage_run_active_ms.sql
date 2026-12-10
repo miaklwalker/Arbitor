@@ -1,0 +1,1 @@
+ALTER TABLE `stage_runs` ADD `active_ms` integer;

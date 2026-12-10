@@ -64,6 +64,8 @@ export const stageRuns = sqliteTable("stage_runs", {
     costUsd: real("cost_usd"),
     startedAt: createdAt(),
     finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
+    /** Time the model spent working, without time waiting on you (permissions, questions). */
+    activeMs: integer("active_ms"),
 });
 
 export const tasks = sqliteTable("tasks", {

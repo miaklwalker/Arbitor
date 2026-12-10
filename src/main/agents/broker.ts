@@ -26,6 +26,8 @@ export interface PermissionRecord {
 export class PermissionBroker {
     private readonly queue: Pending[] = [];
     private readonly remembered = new Map<string, Map<string, boolean>>();
+    /** Time each agent run (by its label) has spent waiting on you, so speed isn't blamed on the model. */
+    private readonly waits = new Map<string, number>();
 
     constructor(
         private readonly onChange: () => void,
@@ -37,7 +39,12 @@ export class PermissionBroker {
         const known = this.remembered.get(input.featureId)?.get(input.key);
         if (known !== undefined) return Promise.resolve(known);
         if (this.approvedCommand?.(input)) return Promise.resolve(true);
-        return new Promise((resolve) => {
+        const asked = Date.now();
+        return new Promise<boolean>((settle) => {
+            const resolve = (allow: boolean) => {
+                this.waits.set(input.agent, (this.waits.get(input.agent) ?? 0) + (Date.now() - asked));
+                settle(allow);
+            };
             this.queue.push({
                 prompt: {
                     id: randomUUID(),
@@ -52,6 +59,11 @@ export class PermissionBroker {
             });
             if (this.queue.length === 1) this.onChange();
         });
+    }
+
+    /** Total milliseconds the run labelled `agent` has waited on permission prompts. */
+    waitedMs(agent: string): number {
+        return this.waits.get(agent) ?? 0;
     }
 
     current(): PermissionPrompt | null {

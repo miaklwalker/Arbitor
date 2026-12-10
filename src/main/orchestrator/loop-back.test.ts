@@ -228,6 +228,8 @@ it("routes feedback across stages and runs another revision in the same feature"
         await vi.waitFor(() => expect(afterRestart.view().specGap).toMatchObject({
             question: "Which styling should I use?", source: expect.stringContaining("code"),
         }));
+        // You take a while to answer; the build's recorded time shouldn't include it.
+        await new Promise((resolve) => setTimeout(resolve, 150));
         await afterRestart.act({ type: "specGap", id: afterRestart.view().specGap!.id, answer: "Keep the default styling" });
         await vi.waitFor(() => expect(afterRestart.view().specGap).toMatchObject({
             question: "What belongs in the verification scope?", source: expect.stringContaining("verify"),
@@ -250,6 +252,11 @@ it("routes feedback across stages and runs another revision in the same feature"
             expect.objectContaining({ stage: "build", promptVariantId: expect.stringMatching(/^build:v1:/) }),
             expect.objectContaining({ stage: "test", promptVariantId: expect.stringMatching(/^test:v1:/) }),
         ]));
+        const build = db.select().from(t.stageRuns).all().find(({ role }) => role === "build:t1")!;
+        const wall = build.finishedAt!.getTime() - build.startedAt.getTime();
+        expect(wall).toBeGreaterThanOrEqual(150);
+        expect(build.activeMs).toBeGreaterThanOrEqual(0);
+        expect(build.activeMs).toBeLessThanOrEqual(wall - 140);
     } finally {
         db.$client.close();
         await rm(repo, { recursive: true, force: true });

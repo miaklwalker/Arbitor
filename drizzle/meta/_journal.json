@@ -50,6 +50,13 @@
       "when": 1796838838598,
       "tag": "0006_saved_ideas",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796860703499,
+      "tag": "0007_stage_run_active_ms",
+      "breakpoints": true
     }
   ]
 }

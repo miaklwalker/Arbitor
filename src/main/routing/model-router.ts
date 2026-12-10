@@ -2,6 +2,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { banditArms, routingObservations } from "../db/schema.ts";
 import type { ModelRouter, RoutingContext, RoutingObservation } from "../orchestrator/learning.ts";
+import { stageSpeedPenalties } from "./speed.ts";
 
 const GLOBAL_SCOPE = "global";
 const STAGE_WORK_TYPE = "";
@@ -26,6 +27,8 @@ export interface ModelRouterOptions {
     now?: () => number;
     /** Exponential decay half-life in milliseconds (default: 30 days). */
     halfLifeMs?: number;
+    /** Nudge away from models much slower than the rest of a stage (default: on). */
+    speedPenalty?: boolean;
 }
 
 export function createModelRouter(db: Db, options: ModelRouterOptions = {}): ModelRouter {
@@ -98,18 +101,27 @@ export function createModelRouter(db: Db, options: ModelRouterOptions = {}): Mod
         });
     }
 
+    /** Multiplier on each arm's score: 1, or a little less for a model much slower than the others. */
+    function speedFactors(context: RoutingContext): (arm: string) => number {
+        if (options.speedPenalty === false) return () => 1;
+        const penalties = stageSpeedPenalties(db, context.stage, options.now?.() ?? Date.now());
+        return (arm) => 1 - (penalties.get(arm) ?? 0);
+    }
+
     return {
         rank(context: RoutingContext, candidates: readonly string[]): string[] {
             const unique = dedupe(candidates);
             if (unique.length <= 1) return unique;
-            const scored = posteriors(context, unique).map(({ arm, alpha, beta }, index) => ({ arm, index, score: sampleBeta(alpha, beta, random) }));
+            const speed = speedFactors(context);
+            const scored = posteriors(context, unique).map(({ arm, alpha, beta }, index) => ({ arm, index, score: sampleBeta(alpha, beta, random) * speed(arm) }));
             scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index));
             return scored.map((entry) => entry.arm);
         },
 
         weights(context: RoutingContext, candidates: readonly string[]): Record<string, number> {
             const out: Record<string, number> = {};
-            for (const { arm, alpha, beta } of posteriors(context, dedupe(candidates))) out[arm] = alpha / (alpha + beta);
+            const speed = speedFactors(context);
+            for (const { arm, alpha, beta } of posteriors(context, dedupe(candidates))) out[arm] = (alpha / (alpha + beta)) * speed(arm);
             return out;
         },
 

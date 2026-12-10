@@ -264,6 +264,8 @@ export class Orchestrator {
     private moving = false;
     private modal: ModalView | null = null;
     private readonly clarifications = new ClarificationQueue(() => this.push());
+    /** Time each run (by label) spent waiting on your answers to its questions. */
+    private readonly questionWaits = new Map<string, number>();
     private readonly quotaWake: QuotaWake;
     private activeAdvisory?: { featureId: string; stepId: string };
     private readonly savedIdeas: SavedIdeasStore;
@@ -1879,7 +1881,9 @@ export class Orchestrator {
             const question = (typeof data?.question === "string" ? data.question
                 : !call.schema ? result.text?.trim().match(/^ASK_DEVELOPER:\s*([\s\S]+)$/)?.[1] : undefined)?.trim().slice(0, 1200);
             if (!question) return result;
+            const asked = this.now();
             const answer = (await this.clarifications.ask(question, signal, call.label)).trim();
+            this.questionWaits.set(call.label, (this.questionWaits.get(call.label) ?? 0) + (this.now() - asked));
             if (signal.aborted || !answer) break;
             answers.push({ question, answer });
             this.decision(f, f.stage, "clarification", { role: call.role, question, answer });
@@ -1901,14 +1905,20 @@ export class Orchestrator {
             trials[stage] = trial;
             this.checkpoint();
         }
+        // How long the model itself worked: wall time minus time spent waiting on you.
+        const waited = () => (this.questionWaits.get(call.label) ?? 0) + this.d.broker.waitedMs(call.label);
+        const started = this.now();
+        const waitedBefore = waited();
         const result = await run({ ...call, system: withPromptExperiment(call.system, trial.variant) });
+        const finished = this.now();
+        const activeMs = Math.max(0, finished - started - (waited() - waitedBefore));
         if (!trial.models.includes(call.modelKey)) trial.models.push(call.modelKey);
         if (result.threadId) this.d.db.insert(t.stageRuns).values({
             id: randomUUID(), featureId: f.id, stage, role: call.role, modelKey: call.modelKey,
             threadId: result.threadId, sessionId: result.sessionId,
             promptVariantId: trial.variant.id, status: "done",
             inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
-            finishedAt: new Date(),
+            startedAt: new Date(started), finishedAt: new Date(finished), activeMs,
         }).run();
         return result;
     }
