@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Action, FlowEvent, ModalView, ViewState } from "#shared/contract.ts";
+import type { Action, BehaviorItem, BehaviorVerdict, FlowEvent, ModalView, ViewState } from "#shared/contract.ts";
 import { PermissionBroker } from "../agents/broker.ts";
 import { RunHub } from "../agents/run-hub.ts";
 import type { AgentCall, AgentResult, AgentRuntime } from "../agents/runtime.ts";
@@ -17,6 +17,17 @@ let root = "";
 let repoDir = "";
 let scratchRoot = "";
 let db: Db;
+
+const agreeVerdict: BehaviorVerdict = "agree";
+const headerBehavior = {
+    title: "Keep the wordmark left",
+    description: "The ARBITER wordmark stays flush with the left edge of the header across every run stage.",
+    summary: "Keep the [[wordmark|mark]] flush left.",
+    xray: {
+        scope: "APP HEADER STRIP",
+        html: '<header style="padding:0"><span data-part="mark">ARBITER</span></header>',
+    },
+} satisfies Omit<BehaviorItem, "id">;
 
 function gitSync(cwd: string, args: string[]): string {
     return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -168,6 +179,34 @@ describe("behaviorSchema and behaviorPrompt", () => {
         });
         expect(`${system}\n${prompt}`).toMatch(/\bbehaviors\b/i);
     });
+
+    it("preserves the full description, linked summary, and X-Ray and accepts summary-only and legacy items", () => {
+        const nonVisual = {
+            title: "Retain the draft",
+            description: "Save draft text across restarts even if the user has not started a run.",
+            summary: "Keep drafts across restarts.",
+        };
+        const legacy = { title: "Record completion", description: "Record when a run finishes." };
+        const parsed = behaviorSchema.parse({
+            spec: "Header and persistence behavior.",
+            behaviors: [headerBehavior, nonVisual, legacy],
+        });
+
+        expect(parsed.behaviors).toEqual([headerBehavior, nonVisual, legacy]);
+    });
+
+    it("instructs the Behavior agent to link summary phrases to X-Ray parts", () => {
+        const { system } = behaviorPrompt({
+            idea: "Keep the wordmark left",
+            protoName: "Header",
+            protoHtml: "<header>ARBITER</header>",
+            feedback: "",
+        });
+
+        expect(system).toContain("[[");
+        expect(system).toMatch(/\[\[[^\]\n]+\|[^\]\n]+\]\]/);
+        expect(system).toContain("data-part");
+    });
 });
 
 describe("Behavior stage answers card routing", () => {
@@ -183,6 +222,7 @@ describe("Behavior stage answers card routing", () => {
                         { title: "Export CSV", description: "Downloads a CSV file", category: "Export" },
                         { title: "Delete without confirm", description: "Deletes immediately" },
                         { title: "Focus search on slash", description: "Press / to focus search" },
+                        headerBehavior,
                     ],
                     decision: {
                         question: "Esc rule",
@@ -220,6 +260,7 @@ describe("Behavior stage answers card routing", () => {
                 { id: "b3", title: "Export CSV", description: "Downloads a CSV file", category: "Export" },
                 { id: "b4", title: "Delete without confirm", description: "Deletes immediately" },
                 { id: "b5", title: "Focus search on slash", description: "Press / to focus search" },
+                { id: "b6", ...headerBehavior },
             ],
         });
 
@@ -232,6 +273,7 @@ describe("Behavior stage answers card routing", () => {
                 { id: "b3", verdict: "notNeeded" },
                 { id: "b4", verdict: "wrong", note: "Must show confirmation dialog first" },
                 { id: "b5", verdict: "unreviewed" },
+                { id: "b6", verdict: agreeVerdict },
             ],
         };
         await orch.act(submitAction);
@@ -239,6 +281,7 @@ describe("Behavior stage answers card routing", () => {
         const decisionRow = db.select().from(t.decisions).all().find((d) => d.kind === "behavior-answers");
         expect(decisionRow).toBeDefined();
         expect(decisionRow?.stage).toBe("spec");
+        expect(decisionRow?.data).toMatchObject({ agree: 1 });
         const numbers = collectNumbers(decisionRow?.data);
         expect(numbers).toEqual(expect.arrayContaining([2, 1]));
 
@@ -257,6 +300,12 @@ describe("Behavior stage answers card routing", () => {
         const splitCall = calls.find((c) => c.role === "split");
         expect(splitCall).toBeDefined();
         const triage = extractTriageSection(splitCall!.prompt);
+        const triageHeadings = triage.split("\n").filter((line) => line.startsWith("### "));
+        expect(triageHeadings.slice(0, 2)).toEqual([
+            "### Agree / True (confirmed as written)",
+            "### Important (must implement)",
+        ]);
+        expect(triage).toMatch(/^### Agree \/ True \(confirmed as written\)\n(?:[ \t]*\n)*- Keep the wordmark left$/m);
         expect(triage).toContain("Autosave draft");
         expect(triage).toContain("Offline indicator");
         expect(triage).toContain("Export CSV");
@@ -320,6 +369,54 @@ describe("Behavior stage answers card routing", () => {
 
         const decisionRow = db.select().from(t.decisions).all().find((d) => d.kind === "behavior-answers");
         expect(decisionRow).toBeDefined();
+    });
+
+    it("advances a partial review when Agree / True is the only verdict selected", async () => {
+        const calls: Array<{ role: string; modelKey: string; prompt: string }> = [];
+        const { orch } = makeOrchestrator(
+            defaultDesignAndBuildHandler(calls, async () => ({
+                data: {
+                    spec: "Draft behavior specification.",
+                    behaviors: [
+                        { title: "Keep the draft", description: "Restore unsent text after a restart." },
+                        { title: "Clear after sending", description: "Clear the draft after a successful send." },
+                    ],
+                },
+                text: "",
+                sessionId: undefined,
+                threadId: "t",
+                usage: { inputTokens: 1, outputTokens: 1 },
+            })),
+        );
+
+        await orch.init();
+        await orch.act({ type: "start", prompt: "Preserve drafts" });
+        const designModal = orch.view().modal as Extract<ModalView, { kind: "design" }>;
+        await orch.act({ type: "pickPrototype", id: designModal.prototypes[0]!.id });
+        expect(orch.view().modal?.kind).toBe("behaviorAnswers");
+
+        await orch.act({
+            type: "submitBehaviorAnswers",
+            answers: [{ id: "b1", verdict: "unreviewed" }, { id: "b2", verdict: "unreviewed" }],
+        });
+        expect(orch.view().modal?.kind).toBe("behaviorAnswers");
+        expect(calls.some((call) => call.role === "split")).toBe(false);
+        expect(db.select().from(t.decisions).all().some((row) => row.kind === "behavior-answers")).toBe(false);
+
+        await orch.act({
+            type: "submitBehaviorAnswers",
+            answers: [{ id: "b1", verdict: agreeVerdict }, { id: "b2", verdict: "unreviewed" }],
+        });
+
+        expect(orch.view().stage).toBe("review");
+        const splitCall = calls.find((call) => call.role === "split");
+        expect(splitCall).toBeDefined();
+        const triage = extractTriageSection(splitCall!.prompt);
+        expect(triage).toContain("### Agree / True (confirmed as written)");
+        expect(triage).toContain("- Keep the draft");
+        expect(triage).not.toContain("Clear after sending");
+        const decision = db.select().from(t.decisions).all().find((row) => row.kind === "behavior-answers");
+        expect(decision?.data).toMatchObject({ agree: 1 });
     });
 
     it("skips behaviorAnswers and proceeds as today when behaviors is absent or empty", async () => {

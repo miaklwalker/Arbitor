@@ -1555,17 +1555,23 @@ export class Orchestrator {
         if (f?.stage !== "spec" || !f.pendingBehaviors?.length) return;
 
         const byId = new Map(answers.map((answer) => [answer.id, answer]));
-        const groups = { important: [] as string[], notNeeded: [] as string[], wrong: [] as string[] };
+        const groups = { agree: [] as string[], important: [] as string[], notNeeded: [] as string[], wrong: [] as string[] };
         for (const item of f.pendingBehaviors) {
             const answer = byId.get(item.id);
             if (!answer || answer.verdict === "unreviewed") continue;
             const note = answer.verdict === "wrong" ? answer.note?.trim() : undefined;
             groups[answer.verdict].push(`- ${item.title}${note ? `: ${note}` : ""}`);
         }
-        const counts = { important: groups.important.length, notNeeded: groups.notNeeded.length, wrong: groups.wrong.length };
-        if (!counts.important && !counts.notNeeded && !counts.wrong) return;
+        const counts = {
+            agree: groups.agree.length,
+            important: groups.important.length,
+            notNeeded: groups.notNeeded.length,
+            wrong: groups.wrong.length,
+        };
+        if (!counts.agree && !counts.important && !counts.notNeeded && !counts.wrong) return;
 
         const sections = [
+            ["### Agree / True (confirmed as written)", ...groups.agree],
             ["### Important (must implement)", ...groups.important],
             ["### Not needed (out of scope — do not build)", ...groups.notNeeded],
             ["### Outright wrong (do not implement as written)", ...groups.wrong],
