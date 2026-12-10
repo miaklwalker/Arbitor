@@ -654,6 +654,10 @@ export function App() {
         canRetry: view.modal?.kind === "error" ? view.modal.canRetry : false,
     });
 
+    const hasOverlay = historyOpen || lovedOpen || capturing || flowEditOpen || Boolean(flowModelEditor) || modelsOpen;
+    const canPeek = hasModal && backdropPeeks(view, interrupt);
+    const canViewFlow = canPeek || hasOverlay;
+
     const answerWaiting = () => {
         setPeeking(false);
         setHistoryOpen(false);
@@ -675,8 +679,13 @@ export function App() {
         setFlowEditOpen(false);
         setFlowModelEditor(null);
         setModelsOpen(false);
-        if (hasModal) togglePeek();
+        if (canPeek) togglePeek();
     };
+
+    const visibleActions: RailAction[] =
+        hasModal && !onboarding && railMode !== "editing" && !rail.actions.includes("viewFlow")
+            ? ["viewFlow", ...rail.actions]
+            : rail.actions;
 
     const renderRailAction = (action: RailAction) => {
         switch (action) {
@@ -688,8 +697,15 @@ export function App() {
                 );
             case "viewFlow":
                 return (
-                    <button key={action} type="button" onClick={viewFlow} className={`${TOOL_CLASS} ${peeking ? TOOL_ACTIVE_CLASS : ""}`}>
-                        {peeking && hasModal ? "Show modal" : "View flow"}
+                    <button
+                        key={action}
+                        type="button"
+                        disabled={!canViewFlow}
+                        title={canViewFlow ? undefined : "Already viewing the flow"}
+                        onClick={viewFlow}
+                        className={`${TOOL_CLASS} ${peeking && hasModal ? TOOL_ACTIVE_CLASS : ""} disabled:cursor-default disabled:opacity-40`}
+                    >
+                        {peeking && hasModal ? "Show modal" : view.flowGraph ? "View flow" : "Peek canvas"}
                     </button>
                 );
             case "reset":
@@ -883,9 +899,9 @@ export function App() {
                                 ))}
                             </div>
 
-                            {rail.actions.length > 0 ? (
+                            {visibleActions.length > 0 ? (
                                 <div className={RUN_ACTIONS_CLASS}>
-                                    {rail.actions.map((action) => renderRailAction(action))}
+                                    {visibleActions.map((action) => renderRailAction(action))}
                                 </div>
                             ) : null}
                         </>
