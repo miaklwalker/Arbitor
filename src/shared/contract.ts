@@ -217,6 +217,15 @@ export type ModalView =
     | { kind: "behaviorAnswers"; specModel: string; protoName: string; items: BehaviorItem[] }
     | {
           kind: "review";
+          /** The first line of the request, shortened for the header. */
+          title: string;
+          /** Your original request, verbatim. */
+          request: string;
+          /** Discrete items from the locked behavior spec; empty when it lists none. */
+          requirements: { tag: string; text: string }[];
+          /** Active time; `total` is always present. */
+          durations: { label: "design" | "build" | "total"; ms: number }[];
+          specModel?: string;
           /** What Pass would merge: the real changes on the feature branch, not the Stage-2 sketch. */
           diff: ReviewDiff;
           protoName: string;

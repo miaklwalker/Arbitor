@@ -1,9 +1,9 @@
-import { ResultView } from "./review-preview.tsx";
 import type { FlowOption } from "#shared/flows.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type Prototype, type SpecGapPrompt, type WorkflowStepView } from "#shared/contract.ts";
 import { questionPreviewDocument } from "./question-preview.ts";
-import { splitPatch } from "./diff-view.ts";
+import { type ExpandedPreview, ReviewHeader, SendBackComposer, Triptych, VerificationDrawer } from "./final-review.tsx";
+import { escapeTarget } from "./final-review-state.ts";
 import { SavedIdeasCard } from "./saved-ideas.tsx";
 import { OnboardingCard } from "./onboarding.tsx";
 import { BehaviorAnswersCard } from "./behavior-answers-card.tsx";
@@ -382,95 +382,39 @@ function SpecCard({ modal, act }: { modal: Extract<ModalView, { kind: "spec" }>;
 // ── Review ───────────────────────────────────────────────────────────────────
 
 function ReviewCard({ modal, act }: { modal: Extract<ModalView, { kind: "review" }>; act: Act }) {
-    return (
-        <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[var(--muted-foreground)]">
-                <span>
-                    {modal.protoName} ({modal.designer}) · verified by <strong className="text-[var(--foreground)]">{modal.verifier}</strong>
-                </span>
-                <span>v{modal.iteration}</span>
-            </div>
-            <ReviewBody modal={modal} act={act} />
-            {modal.evolution && <EvolutionProposal proposal={modal.evolution} act={act} />}
-            <ReviewControls modal={modal} act={act} />
-        </div>
-    );
-}
+    const [expanded, setExpanded] = useState<ExpandedPreview | null>(null);
+    const [composerOpen, setComposerOpen] = useState(false);
+    const card = useRef<HTMLDivElement>(null);
 
-/**
- * What Pass would merge: the real changes on the feature branch first, with the
- * Stage-2 sketch one click away as the concept it was built from.
- */
-function ReviewBody({ modal, act }: { modal: Extract<ModalView, { kind: "review" }>; act: Act }) {
-    const files = modal.diff?.files ?? [];
-    const [view, setView] = useState<"result" | "changes" | "concept">(modal.preview ? "result" : files.length ? "changes" : "concept");
-    const [openFile, setOpenFile] = useState<string | null>(null);
-    const sections = splitPatch(modal.diff?.patch ?? "");
-    const added = files.reduce((n, f) => n + f.additions, 0);
-    const removed = files.reduce((n, f) => n + f.deletions, 0);
+    useEffect(() => {
+        function onKeyDown(event: KeyboardEvent) {
+            if (event.key !== "Escape" || event.isComposing) return;
+            const target = escapeTarget({ previewOpen: expanded !== null, composerOpen: composerOpen && !modal.passed });
+            // A hidden or covered card leaves Esc to whatever is on top of it.
+            if (!target || (target === "composer" && card.current?.closest("[inert], .scrim-hidden"))) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (target === "preview") setExpanded(null);
+            else setComposerOpen(false);
+        }
+        window.addEventListener("keydown", onKeyDown, true);
+        return () => window.removeEventListener("keydown", onKeyDown, true);
+    }, [expanded, composerOpen, modal.passed]);
+
     return (
-        <div className="rounded-xl p-5 quiet-box space-y-3">
-            <div className="flex items-center justify-between text-xs font-mono">
-                <div className="flex gap-1.5">
-                    {((modal.preview ? ["result", "changes", "concept"] : ["changes", "concept"]) as ("result" | "changes" | "concept")[]).map((v) => (
-                        <button key={v} type="button" onClick={() => setView(v)} className={`px-3 py-0.5 rounded-full quiet-box ${view === v ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}>
-                            {v}
-                        </button>
-                    ))}
-                </div>
-                <span className="text-[var(--muted-foreground)]">
-                    {files.length} file{files.length === 1 ? "" : "s"} · +{added} −{removed}
-                </span>
-            </div>
-            {view === "result" ? (
-                <ResultView preview={modal.preview} protoHtml={modal.protoHtml} protoName={modal.protoName} act={act} />
-            ) : view === "concept" ? (
-                <Mockup html={modal.protoHtml} title={modal.protoName} className="h-[clamp(18rem,42vh,32rem)] group-data-[expanded=true]:h-[62dvh]" />
-            ) : files.length === 0 ? (
-                <p className="text-xs font-mono text-[var(--muted-foreground)]">No recorded changes. Check branch {modal.branch} before passing.</p>
-            ) : (
-                <div className="max-h-[42dvh] group-data-[expanded=true]:max-h-[65dvh] overflow-y-auto space-y-1 font-mono text-[11px]">
-                    {files.map((f) => (
-                        <div key={f.path}>
-                            <button type="button" onClick={() => setOpenFile((o) => (o === f.path ? null : f.path))} className="w-full flex items-baseline justify-between gap-2 text-left px-2 py-1 rounded-md hover:bg-[var(--border)]/40">
-                                <span className="truncate">
-                                    <span className="text-[var(--muted-foreground)] inline-block w-4">{f.status}</span>
-                                    {f.path}
-                                </span>
-                                <span className="shrink-0 text-[var(--muted-foreground)]">
-                                    +{f.additions} −{f.deletions}
-                                </span>
-                            </button>
-                            {openFile === f.path ? <PatchView text={sections.get(f.path) ?? ""} /> : null}
-                        </div>
-                    ))}
-                    {modal.diff?.truncated ? <p className="px-2 pt-1 text-[var(--muted-foreground)]">diff cut for size; the full patch is on the branch</p> : null}
-                </div>
-            )}
-            {modal.summary ? <p className="text-xs font-mono text-[var(--muted-foreground)] whitespace-pre-line">{modal.summary}</p> : null}
+        <div ref={card} className="space-y-4">
+            <ReviewHeader modal={modal} />
+            <Triptych modal={modal} act={act} expanded={expanded} setExpanded={setExpanded} />
+            <VerificationDrawer modal={modal} />
             {modal.advisories?.map((advisory) => (
                 <section key={advisory.stepId} className="space-y-1 rounded-xl quiet-box px-3 py-2 text-xs">
                     <h3 className="font-medium">{advisory.title}</h3>
                     <p className="whitespace-pre-line text-[var(--muted-foreground)]">{advisory.summary}</p>
                 </section>
             ))}
+            {modal.evolution && <EvolutionProposal proposal={modal.evolution} act={act} />}
+            <ReviewControls modal={modal} act={act} composerOpen={composerOpen} setComposerOpen={setComposerOpen} />
         </div>
-    );
-}
-
-/** One file's hunks, monochrome like the rest of v16: additions bright, removals dim. */
-function PatchView({ text }: { text: string }) {
-    if (!text) return <p className="px-2 py-1 text-[var(--muted-foreground)]">no text diff (binary or cut)</p>;
-    const lines = text.split("\n").filter((l) => !/^(diff --git|index |--- |\+\+\+ )/.test(l));
-    return (
-        <pre className="mx-2 my-1 px-3 py-2 rounded-md bg-[var(--background)]/60 overflow-x-auto leading-relaxed">
-            {lines.map((l, i) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: diff lines are positional
-                <div key={i} className={l.startsWith("+") ? "text-[var(--foreground)]" : l.startsWith("-") ? "text-[var(--muted-foreground)] opacity-70" : l.startsWith("@@") ? "text-[var(--muted-foreground)] opacity-60 pt-1" : "text-[var(--muted-foreground)]"}>
-                    {l || " "}
-                </div>
-            ))}
-        </pre>
     );
 }
 
@@ -493,8 +437,12 @@ function EvolutionProposal({ proposal, act }: {
     );
 }
 
-function ReviewControls({ modal, act }: { modal: Extract<ModalView, { kind: "review" }>; act: Act }) {
-    const [askingFeedback, setAskingFeedback] = useState(false);
+function ReviewControls({ modal, act, composerOpen, setComposerOpen }: {
+    modal: Extract<ModalView, { kind: "review" }>;
+    act: Act;
+    composerOpen: boolean;
+    setComposerOpen: (open: boolean) => void;
+}) {
     const [picked, setPicked] = useState(0);
 
     if (modal.passed) {
@@ -535,21 +483,25 @@ function ReviewControls({ modal, act }: { modal: Extract<ModalView, { kind: "rev
         );
     }
 
-    if (askingFeedback) {
-        return <LoopBackForm targets={LOOP_BACK_TARGETS.review} options={modal.chips} act={act} cancel={() => setAskingFeedback(false)} />;
-    }
-
     return (
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs font-mono">
-            <button type="button" onClick={() => setAskingFeedback(true)} className="px-4 py-2 rounded-full quiet-box text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
-                Not quite right...
-            </button>
-            <button type="button" onClick={() => act({ type: "pass" })} className="px-5 py-2 rounded-full selected-fill font-medium">
-                Pass ✓
-            </button>
-        </div>
+        <footer className="review-strip hairline-t pt-3">
+            {composerOpen ? (
+                <SendBackComposer act={act} cancel={() => setComposerOpen(false)} />
+            ) : (
+                <div className="flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
+                    <button type="button" onClick={() => setComposerOpen(true)} className="px-4 py-2 rounded-full quiet-box text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                        Not quite right…
+                    </button>
+                    <button type="button" onClick={() => act({ type: "pass" })} className="px-5 py-2 rounded-full selected-fill font-medium">
+                        Pass ✓
+                    </button>
+                </div>
+            )}
+        </footer>
     );
 }
+
+// ── Sending work back from other stages ─────────────────────────────────────
 
 function LoopBackForm({ targets, options = [], suggested, act, cancel }: {
     targets: readonly LoopBackTarget[];

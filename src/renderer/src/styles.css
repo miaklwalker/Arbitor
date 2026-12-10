@@ -178,3 +178,66 @@ button { cursor: pointer; }
     max-width: 260px;
   }
 }
+
+/* ── Final review: request, prototype and built UI in three beats. ── */
+/* Strips and the triptych run to the edges of the modal card's padding. */
+.review-strip,
+.review-triptych { margin-inline: -1.25rem; }
+.review-strip { padding-inline: 1.25rem; }
+.review-triptych {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 1px;
+  background-color: color-mix(in srgb, var(--border) 55%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 52%, transparent);
+}
+.review-beat {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  background-color: var(--card);
+}
+.review-beat-number {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--foreground);
+  font-size: 10px;
+}
+.review-quote { border-left: 2px solid var(--foreground); }
+.review-requirement[data-active="true"] {
+  border-color: var(--foreground);
+  background-color: color-mix(in srgb, var(--foreground) 9%, transparent);
+}
+.review-stage[data-spotlight="true"] {
+  border-color: var(--foreground);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--foreground) 35%, transparent);
+}
+.duration-pill {
+  display: inline-flex;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+.duration-pill > span { padding: 1px 8px; }
+.duration-pill > span:first-child {
+  border-right: 1px solid var(--border);
+  background-color: color-mix(in srgb, var(--foreground) 3%, transparent);
+}
+.duration-pill > span:last-child { color: var(--foreground); }
+
+@media (min-width: 640px) {
+  .review-strip,
+  .review-triptych { margin-inline: -1.5rem; }
+  .review-strip { padding-inline: 1.5rem; }
+}
+@media (max-width: 900px) {
+  .review-triptych { grid-template-columns: minmax(0, 1fr); }
+}
