@@ -34,13 +34,23 @@ import { createChallengerPromptCandidate, gardenerPrompt, gardenerProposalSchema
 import { assignPrompt, baselinePrompt, evaluateExperiment, gardenerDue, tunableStages, withPromptExperiment, type PromptExperiments, type TunableStage } from "./prompt-experiments.ts";
 import * as P from "./prompts.ts";
 import { customFlowNodeId, FLOWS, flowDefinition, PLAN_STAGES, type FlowCanvasStage, type FlowCanvasView, type FlowOption } from "#shared/flows.ts";
-import type { CustomFlowRun } from "#shared/custom-flows.ts";
+import type { CustomFlowRun, CustomFlowVersion, FlowArchitectReply, FlowEditSource } from "#shared/custom-flows.ts";
+import { PLAN_EDIT_DRAFT, UI_BUILD_SEED_DRAFT } from "./flow-edit-sources.ts";
 import {
     createCustomFlowRunner, createCustomFlowStore, customFlowDraftSchema, CUSTOM_FLOW_LIMITS, finalMarkdown, flowQuestionCardSchema,
     requireText, validateCustomFlowDraft, type CustomFlowAgentCall, type CustomFlowRunner, type CustomFlowStore,
 } from "../custom-flows/index.ts";
 
 const CUSTOM_FLOW_PROJECT = "local-custom-flows";
+const FLOW_ARCHITECT_RULES = "Design a sequential workflow for the requested text deliverable. Arbiter already starts every run with a single Intent field. The first proposed stage must do useful work with that text, or ask a specific decision question the work genuinely needs. Never add a generic intake, initial prompt, seed idea, or restatement stage. Declare the original request as an input wherever it is needed. Use agent stages for text work and user stages for decisions or feedback. For a user stage, optionally supply card.choices for meaningful alternatives or card.html for a compact visual comparison using static HTML with inline styles. Keep the written question understandable on its own. Each stage receives only its declared inputs. Preserve IDs for unchanged stages when revising, and refer only to stages earlier in the sequence. End with an agent stage that produces the requested artifact. Tools, data writes, external connections, and parallel branches are unavailable. If a request depends on those capabilities, describe the text-only deliverable and its limits clearly.";
+const FLOW_EDITOR_RULES = `You are the Flow Architect, editing an existing flow together with the developer. The developer's latest message says what to change; earlier messages are context. Change only what the message asks for and keep every other stage, field and ID exactly as it is. If the message is only a question, answer it and return the draft unchanged. Stage IDs listed in focus are the stages the message points at. In reply, say in one or two plain sentences what you changed and why, or answer the question. ${FLOW_ARCHITECT_RULES}`;
+const flowArchitectReplySchema = z.object({ reply: z.string().trim().min(1).max(2_000), draft: customFlowDraftSchema });
+const flowArchitectTurnSchema = z.object({
+    draft: z.unknown(),
+    message: z.string(),
+    conversation: z.array(z.object({ role: z.enum(["you", "architect"]), text: z.string().max(CUSTOM_FLOW_LIMITS.answer) })).max(200),
+    focus: z.array(z.string().max(CUSTOM_FLOW_LIMITS.stageId)).max(CUSTOM_FLOW_LIMITS.stages).optional(),
+});
 const customOutputSchema = z.object({
     markdown: z.string().trim().min(1).max(CUSTOM_FLOW_LIMITS.markdown).optional(),
     question: z.string().trim().min(1).max(CUSTOM_FLOW_LIMITS.question).optional(),
@@ -296,6 +306,8 @@ export class Orchestrator {
     private activeAdvisory?: { featureId: string; stepId: string };
     private readonly savedIdeas: SavedIdeasStore;
     private readonly customFlows: CustomFlowStore;
+    /** The model each running custom stage is on, by `${featureId}:${role}`. */
+    private readonly runningFlowModels = new Map<string, string>();
     private flows: FlowOption[] = [...FLOWS];
     private selectedFlowId = "feature-ui";
     private lastFlowGraph?: FlowCanvasView | undefined;
@@ -466,10 +478,18 @@ export class Orchestrator {
             const version = this.customFlows.getVersion(customRun.versionId);
             if (!version) return undefined;
             const { state } = customRun;
+            const pools = f?.customStageModels ?? this.customStagePools(customRun.flowId);
+            const stageModels: Record<string, string> = {};
+            for (const [stageId, output] of Object.entries(customRun.outputs)) {
+                if (output.kind === "agent") stageModels[customFlowNodeId(stageId)] = output.modelKey;
+            }
+            const running = state.kind === "running" && f ? this.runningFlowModels.get(`${f.id}:custom-flow:${state.stageId}`) : undefined;
+            if (running && state.kind === "running") stageModels[customFlowNodeId(state.stageId)] = running;
             return {
                 key: customRun.id, title: version.draft.name,
-                stages: this.customFlowStages(version.draft.stages),
+                stages: this.customFlowStages(version.draft.stages, pools),
                 completedIds: Object.keys(customRun.outputs).map(customFlowNodeId),
+                stageModels,
                 ...(state.kind === "completed" ? {} : { currentId: customFlowNodeId(state.stageId), currentState: this.clarifications.current() ? "waiting" : state.kind }),
             };
         }
@@ -490,8 +510,11 @@ export class Orchestrator {
         return undefined;
     }
 
-    private customFlowStages(stages: readonly FlowCanvasStage[]): FlowCanvasStage[] {
-        return stages.map(({ id, title, kind }) => ({ id: customFlowNodeId(id), title, kind }));
+    private customFlowStages(stages: readonly FlowCanvasStage[], pools: Record<string, readonly string[]> = {}): FlowCanvasStage[] {
+        return stages.map(({ id, title, kind }) => {
+            const models = kind === "agent" ? pools[id] : undefined;
+            return { id: customFlowNodeId(id), title, kind, ...(models?.length ? { models: [...models] } : {}) };
+        });
     }
 
     /** What routing has learned about every model the canvas can show, for the run's project and work types. */
@@ -1043,7 +1066,7 @@ export class Orchestrator {
             : { draft: validateCustomFlowDraft(input.draft), feedback: requireText(input.feedback, "feedback", CUSTOM_FLOW_LIMITS.answer) };
         const result = await this.runCustomText({
             featureId: `architect-${randomUUID()}`, role: "flow-architect", title: "Flow Architect",
-            system: "Design a sequential workflow for the requested text deliverable. Arbiter already starts every run with a single Intent field. The first proposed stage must do useful work with that text, or ask a specific decision question the work genuinely needs. Never add a generic intake, initial prompt, seed idea, or restatement stage. Declare the original request as an input wherever it is needed. Use agent stages for text work and user stages for decisions or feedback. For a user stage, optionally supply card.choices for meaningful alternatives or card.html for a compact visual comparison using static HTML with inline styles. Keep the written question understandable on its own. Each stage receives only its declared inputs. Preserve IDs for unchanged stages when revising, and refer only to stages earlier in the sequence. End with an agent stage that produces the requested artifact. Tools, data writes, external connections, and parallel branches are unavailable. If a request depends on those capabilities, describe the text-only deliverable and its limits clearly.",
+            system: FLOW_ARCHITECT_RULES,
             prompt: JSON.stringify(prompt), schema: customFlowDraftSchema,
         });
         return validateCustomFlowDraft(result.data);
@@ -1058,11 +1081,56 @@ export class Orchestrator {
         return version;
     }
 
+    /** What the flow editor opens: a custom flow's latest draft, or a starting copy of a built-in flow. */
+    customFlowEditSource(flowId: unknown): FlowEditSource {
+        const id = z.string().parse(flowId);
+        if (id === "plan-flesh-out") return { flowId: null, draft: structuredClone(PLAN_EDIT_DRAFT), note: "Plan is built in. Saving creates your own copy; the original Plan stays as it is." };
+        if (id === "feature-ui") return { flowId: null, draft: null, seed: structuredClone(UI_BUILD_SEED_DRAFT), note: "UI Build writes and tests code, which custom flows can’t do: their stages only produce text. You can start a text-only flow from its stages instead." };
+        const version = this.customFlows.latestVersion(id);
+        if (!version) throw new Error("This flow no longer exists.");
+        return { flowId: version.flowId, draft: version.draft };
+    }
+
+    /** One message to the Flow Architect about the draft open in the editor. */
+    async converseCustomFlow(turn: unknown): Promise<FlowArchitectReply> {
+        if (this.onboarding) throw new Error("Finish onboarding before editing a flow.");
+        const input = flowArchitectTurnSchema.parse(turn);
+        const prompt = {
+            draft: validateCustomFlowDraft(input.draft),
+            message: requireText(input.message, "message", CUSTOM_FLOW_LIMITS.answer),
+            // Recent turns are enough context; the draft itself carries every decision made so far.
+            conversation: input.conversation.slice(-12).map(({ role, text }) => ({ role, text: text.slice(0, 2_000) })),
+            ...(input.focus?.length ? { focus: input.focus } : {}),
+        };
+        const result = await this.runCustomText({
+            featureId: `architect-${randomUUID()}`, role: "flow-architect", title: "Flow Architect",
+            system: FLOW_EDITOR_RULES, prompt: JSON.stringify(prompt), schema: flowArchitectReplySchema,
+        });
+        return { reply: result.data.reply, draft: validateCustomFlowDraft(result.data.draft) };
+    }
+
+    /** Saves an edited draft as the flow's next version, or as a new flow (then selected). */
+    saveCustomFlow(draft: unknown, flowId: unknown): CustomFlowVersion {
+        if (this.onboarding) throw new Error("Finish onboarding before saving a flow.");
+        const id = z.string().nullable().parse(flowId);
+        if (id !== null && !id.startsWith("custom:")) throw new Error("Only custom flows can be versioned.");
+        const version = this.customFlows.approve(draft, id === null ? {} : { flowId: id });
+        this.refreshFlows();
+        if (id === null) {
+            this.setSetting("selectedFlow", version.flowId);
+            this.selectedFlowId = version.flowId;
+        }
+        if (this.modal?.kind === "savedIdeas") this.showSavedIdeas();
+        else this.push();
+        return version;
+    }
+
     private refreshFlows(): void {
         this.flows = [
             ...FLOWS,
             ...this.customFlows.listFlows().map(({ flowId, draft }) => ({
-                id: flowId, label: draft.name, description: draft.description, stages: this.customFlowStages(draft.stages),
+                id: flowId, label: draft.name, description: draft.description,
+                stages: this.customFlowStages(draft.stages, this.customStagePools(flowId)),
                 stageModelPools: this.customStagePools(flowId),
             })),
         ];
@@ -1096,7 +1164,12 @@ export class Orchestrator {
         try {
             const [preferred, ...fallbacks] = candidates;
             if (!preferred) throw new Error("Choose an eligible model for this stage.");
+            const running = input.role.startsWith("custom-flow:") ? `${input.featureId}:${input.role}` : undefined;
             return await this.routed(preferred, fallbacks, async (key) => {
+                if (running) {
+                    this.runningFlowModels.set(running, key);
+                    this.push();
+                }
                 const agentCall: AgentCall<S> = {
                     ...input, cwd, modelKey: key, label: `${key} · ${title}`, textOnly: true,
                     writeScope: { patterns: [], outside: "deny" },
@@ -1105,6 +1178,7 @@ export class Orchestrator {
                 return { ...result, modelKey: key };
             });
         } finally {
+            if (input.role.startsWith("custom-flow:")) this.runningFlowModels.delete(`${input.featureId}:${input.role}`);
             await rm(cwd, { recursive: true, force: true }).catch((error) => this.d.log(`[custom-flows] Scratch cleanup failed: ${String(error)}`));
         }
     }

@@ -9,8 +9,6 @@ export type RailAction =
     | "stop"
     | "retry"
     | "close"
-    | "suggest"
-    | "diff"
     | "branch"
     | "saveFlow";
 
@@ -165,8 +163,8 @@ function buildActions(input: HeaderRailInput): RailAction[] {
             return ["answer", "viewFlow", "reset", "stop"];
         case "editing":
             return input.hasBranch
-                ? ["close", "suggest", "diff", "branch", "saveFlow"]
-                : ["close", "suggest", "diff", "saveFlow"];
+                ? ["close", "branch", "saveFlow"]
+                : ["close", "saveFlow"];
         case "finished":
         case "stopped":
         case "failed":

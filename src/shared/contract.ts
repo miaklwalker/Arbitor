@@ -1,5 +1,5 @@
 import type { FlowCanvasView, FlowOption } from "./flows.ts";
-import type { CustomFlowAuthoring, FlowQuestionCard } from "./custom-flows.ts";
+import type { CustomFlowAuthoring, CustomFlowDraft, CustomFlowVersion, FlowArchitectReply, FlowArchitectTurn, FlowEditSource, FlowQuestionCard } from "./custom-flows.ts";
 import type { FeatureRunSummary, HistoryOverview, HistoryWindow, RunReplay } from "./history.ts";
 import type { LovedOverview } from "./loved.ts";
 import type { Provider, StageConfigs, WorkerTrack } from "./models.ts";
@@ -422,6 +422,12 @@ export interface ArbiterBridge {
     listRuns(nodeId: string, featureId?: string): Promise<RunSummary[]>;
     customFlowPropose: CustomFlowAuthoring["propose"];
     customFlowApprove: CustomFlowAuthoring["approve"];
+    /** The flow as the editor opens it. */
+    customFlowEditSource(flowId: string): Promise<FlowEditSource>;
+    /** One message to the Flow Architect about the draft being edited. */
+    customFlowConverse(turn: FlowArchitectTurn): Promise<FlowArchitectReply>;
+    /** Saves an edited draft: the flow's next version, or a new custom flow when `flowId` is null. */
+    customFlowSave(draft: CustomFlowDraft, flowId: string | null): Promise<CustomFlowVersion>;
     historyOverview(days?: HistoryWindow): Promise<HistoryOverview>;
     featureSummary(featureId: string): Promise<FeatureRunSummary | null>;
     runReplay(featureId: string): Promise<RunReplay>;
@@ -451,6 +457,9 @@ export const IPC = {
     listRuns: "arbiter:list-runs",
     customFlowPropose: "arbiter:custom-flow-propose",
     customFlowApprove: "arbiter:custom-flow-approve",
+    customFlowEditSource: "arbiter:custom-flow-edit-source",
+    customFlowConverse: "arbiter:custom-flow-converse",
+    customFlowSave: "arbiter:custom-flow-save",
     historyOverview: "arbiter:history-overview",
     featureSummary: "arbiter:feature-summary",
     runReplay: "arbiter:run-replay",

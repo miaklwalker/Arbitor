@@ -2,6 +2,8 @@ export interface FlowCanvasStage {
     id: string;
     title: string;
     kind: "agent" | "user";
+    /** Candidate models of an agent stage, drawn stacked in its column like Design's. */
+    models?: readonly string[] | undefined;
 }
 
 export interface FlowCanvasView {
@@ -11,6 +13,8 @@ export interface FlowCanvasView {
     completedIds: readonly string[];
     currentId?: string | undefined;
     currentState?: "running" | "waiting" | "paused" | undefined;
+    /** The model that did (or is doing) each stage, by stage id. */
+    stageModels?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface FlowOption {
@@ -38,4 +42,9 @@ export function flowDefinition(id: string | null) {
 
 export function customFlowNodeId(stageId: string): string {
     return `custom-flow:${stageId}`;
+}
+
+/** Canvas node id of one candidate model inside a flow stage's column. */
+export function flowModelNodeId(stageId: string, model: string): string {
+    return `${stageId}@${model}`;
 }

@@ -277,7 +277,7 @@ describe("buildHeaderRail", () => {
 
             expect(withoutBranch.headline).toBe("Editing flow");
             expect(withoutBranch.detail).toBe("1 change drafted");
-            expect(withoutBranch.actions).toEqual(["close", "suggest", "diff", "saveFlow"] satisfies RailAction[]);
+            expect(withoutBranch.actions).toEqual(["close", "saveFlow"] satisfies RailAction[]);
             expect(withoutBranch.steps).toEqual([
                 { id: "spec", label: "Spec", state: "draft", pill: null, pulse: false },
                 { id: "build", label: "Build", state: "draft", pill: null, pulse: false },
@@ -294,13 +294,7 @@ describe("buildHeaderRail", () => {
 
             expect(withBranch.headline).toBe("Editing flow");
             expect(withBranch.detail).toBe("3 changes drafted");
-            expect(withBranch.actions).toEqual([
-                "close",
-                "suggest",
-                "diff",
-                "branch",
-                "saveFlow",
-            ] satisfies RailAction[]);
+            expect(withBranch.actions).toEqual(["close", "branch", "saveFlow"] satisfies RailAction[]);
 
             const zeroChanges = buildHeaderRail({
                 mode: "editing",
@@ -308,7 +302,7 @@ describe("buildHeaderRail", () => {
                 draftedChanges: 0,
             });
             expect(zeroChanges.detail).toBe("0 changes drafted");
-            expect(zeroChanges.actions).toEqual(["close", "suggest", "diff", "saveFlow"]);
+            expect(zeroChanges.actions).toEqual(["close", "saveFlow"]);
         });
     });
 

@@ -1,0 +1,297 @@
+import { Fragment, useEffect, useEffectEvent, useRef } from "react";
+import type { CustomFlowDraft, CustomFlowStage } from "#shared/custom-flows.ts";
+import {
+    acceptProposal,
+    addStage,
+    canAsk,
+    discardProposal,
+    draftIssues,
+    type FlowEditorState,
+    inputKey,
+    moveStage,
+    removeStage,
+    selectStage,
+    setFlowText,
+    setMessage,
+    setStageKind,
+    type StageChange,
+    stageChanges,
+    startFromSeed,
+    toggleFocus,
+    toggleInput,
+    undo,
+    updateStage,
+} from "./flow-editor-state.ts";
+
+type Update = (transition: (state: FlowEditorState) => FlowEditorState) => void;
+
+const muted = "text-[var(--muted-foreground)]";
+const label = `font-mono text-[10.5px] uppercase tracking-[0.08em] ${muted}`;
+const field = "w-full rounded-lg border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-[12.5px] text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--foreground)]/60 disabled:opacity-50";
+const tiny = "rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-[3px] font-mono text-[10.5px] text-[var(--muted-foreground)] hover:border-sky-300 hover:text-sky-300 disabled:opacity-35 disabled:hover:border-[var(--border)] disabled:hover:text-[var(--muted-foreground)]";
+const marker: Record<StageChange, { text: string; className: string }> = {
+    added: { text: "new", className: "border-sky-300/60 text-sky-300" },
+    changed: { text: "edited", className: "border-amber-300/60 text-amber-300" },
+    removed: { text: "removed", className: "border-red-300/60 text-red-300" },
+};
+
+export function FlowEditor({ state, update, ask }: { state: FlowEditorState; update: Update; ask: () => void }) {
+    const onKey = useEffectEvent((event: KeyboardEvent) => {
+        if (event.isComposing || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== "z") return;
+        if (event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable]")) return;
+        event.preventDefault();
+        update(undo);
+    });
+    useEffect(() => {
+        const listener = (event: KeyboardEvent) => onKey(event);
+        window.addEventListener("keydown", listener);
+        return () => window.removeEventListener("keydown", listener);
+    }, []);
+
+    return (
+        <main className="dot-field absolute inset-0 z-[25] flex gap-4 overflow-hidden bg-[var(--background)] px-6 pt-5 pb-20 max-[900px]:flex-col max-[900px]:overflow-y-auto max-[720px]:px-3.5" aria-label="Flow editor">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto">
+                {state.note ? <p className="rounded-xl border border-sky-300/35 bg-sky-300/8 px-3.5 py-2.5 text-xs">{state.note}</p> : null}
+                {state.draft ? <DraftEditor state={state} draft={state.draft} update={update} />
+                    : state.seed ? (
+                        <div className="grid flex-1 place-items-center">
+                            <button type="button" className="selected-fill rounded-full px-4 py-2 text-xs font-semibold" onClick={() => update(startFromSeed)}>
+                                Start a text-only flow from these stages
+                            </button>
+                        </div>
+                    ) : <p className={`text-sm ${muted}`} role={state.error ? "alert" : "status"}>{state.error ?? "Loading flow…"}</p>}
+            </div>
+            <ArchitectPanel state={state} update={update} ask={ask} />
+        </main>
+    );
+}
+
+function DraftEditor({ state, draft, update }: { state: FlowEditorState; draft: CustomFlowDraft; update: Update }) {
+    // While the Architect's revision waits for an answer, the strip previews it.
+    const previewing = state.proposal?.draft ?? null;
+    const shown = previewing ?? draft;
+    const changes = previewing ? stageChanges(draft, previewing) : stageChanges(state.base, draft);
+    const removed = [...changes].filter(([, change]) => change === "removed")
+        .map(([id]) => (previewing ? draft : state.base)?.stages.find((stage) => stage.id === id)?.title ?? id);
+    const selected = previewing ? null : draft.stages.find((stage) => stage.id === state.selectedId) ?? null;
+    const issues = previewing ? [] : draftIssues(draft);
+
+    return (
+        <>
+            <div className="grid shrink-0 gap-2.5 sm:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
+                <label className="space-y-1">
+                    <span className={label}>Flow name</span>
+                    <input type="text" className={field} value={draft.name} disabled={Boolean(previewing)}
+                        onChange={(event) => { const { value } = event.currentTarget; update((s) => setFlowText(s, "name", value)); }} />
+                </label>
+                <label className="space-y-1">
+                    <span className={label}>What it makes</span>
+                    <input type="text" className={field} value={draft.description} disabled={Boolean(previewing)}
+                        onChange={(event) => { const { value } = event.currentTarget; update((s) => setFlowText(s, "description", value)); }} />
+                </label>
+            </div>
+
+            {previewing ? (
+                <p className="shrink-0 rounded-xl border border-emerald-300/45 bg-emerald-300/8 px-3.5 py-2 text-xs text-emerald-300" role="status">
+                    Previewing the Architect’s revision{removed.length ? ` · removes ${removed.join(", ")}` : ""}. Accept or discard it in the Architect panel.
+                </p>
+            ) : null}
+
+            <div className="shrink-0 overflow-x-auto py-1" aria-label="Stages">
+                <ol className="flex w-max min-w-full items-stretch gap-1.5">
+                    <li className="flex items-center"><Endpoint text="Request" /></li>
+                    {shown.stages.map((stage, index) => (
+                        <Fragment key={stage.id}>
+                            <li className="flex items-center"><Insert index={index} disabled={Boolean(previewing)} update={update} /></li>
+                            <li className="flex">
+                                <StageCard stage={stage} index={index} count={shown.stages.length} change={changes.get(stage.id)}
+                                    selected={stage.id === selected?.id} focused={state.focus.includes(stage.id)} readOnly={Boolean(previewing)} update={update} />
+                            </li>
+                        </Fragment>
+                    ))}
+                    <li className="flex items-center"><Insert index={shown.stages.length} disabled={Boolean(previewing)} update={update} /></li>
+                    <li className="flex items-center"><Endpoint text="Result" /></li>
+                </ol>
+            </div>
+
+            {issues.length ? (
+                <ul className="shrink-0 space-y-0.5 rounded-xl border border-amber-300/35 bg-amber-300/8 px-3.5 py-2 text-xs text-amber-200" aria-label="Before you can save">
+                    {issues.map((issue) => <li key={issue}>{issue}</li>)}
+                </ul>
+            ) : null}
+
+            {selected ? <StageDetails key={selected.id} draft={draft} stage={selected} update={update} /> : null}
+        </>
+    );
+}
+
+function Endpoint({ text }: { text: string }) {
+    return <span className={`rounded-full border border-dashed border-[var(--border)] px-2.5 py-1 font-mono text-[10.5px] ${muted}`}>{text}</span>;
+}
+
+function Insert({ index, disabled, update }: { index: number; disabled: boolean; update: Update }) {
+    return (
+        <span className="flex flex-col gap-1">
+            <button type="button" className={tiny} disabled={disabled} title="Add an agent stage here" onClick={() => update((s) => addStage(s, index, "agent"))}>+ agent</button>
+            <button type="button" className={tiny} disabled={disabled} title="Add a stage where you answer a question here" onClick={() => update((s) => addStage(s, index, "user"))}>+ you</button>
+        </span>
+    );
+}
+
+function StageCard({ stage, index, count, change, selected, focused, readOnly, update }: {
+    stage: CustomFlowStage; index: number; count: number; change: StageChange | undefined;
+    selected: boolean; focused: boolean; readOnly: boolean; update: Update;
+}) {
+    const you = stage.kind === "user";
+    return (
+        <article className={`flex w-48 flex-col gap-2 rounded-xl border p-3 ${you ? "border-amber-300/45 bg-amber-300/5" : "border-[var(--border)] bg-[var(--card)]/95"} ${selected ? "outline-2 outline-offset-2 outline-[var(--foreground)] outline-solid" : ""}`}>
+            <button type="button" className="min-w-0 text-left disabled:cursor-default" disabled={readOnly} aria-pressed={selected} onClick={() => update((s) => selectStage(s, stage.id))}>
+                <span className={`block font-mono text-[10px] ${muted}`}>{index + 1}</span>
+                <span className="block text-[13px] font-semibold [overflow-wrap:anywhere]">{stage.title || "Untitled"}</span>
+                <span className={`block text-[11px] ${you ? "text-amber-300" : muted} [overflow-wrap:anywhere]`}>{you ? "You answer" : stage.role || "Agent"}</span>
+            </button>
+            {change ? <span className={`self-start rounded-full border px-2 py-px font-mono text-[10px] ${marker[change].className}`}>{marker[change].text}</span> : null}
+            {readOnly ? null : (
+                <div className="mt-auto flex flex-wrap gap-1">
+                    <button type="button" className={`${tiny} ${focused ? "!border-sky-300 !text-sky-300" : ""}`} aria-pressed={focused} title="Point your next Architect message at this stage"
+                        onClick={() => update((s) => toggleFocus(s, stage.id))}>@</button>
+                    <button type="button" className={tiny} disabled={index === 0} aria-label={`Move ${stage.title} earlier`} onClick={() => update((s) => moveStage(s, stage.id, -1))}>←</button>
+                    <button type="button" className={tiny} disabled={index === count - 1} aria-label={`Move ${stage.title} later`} onClick={() => update((s) => moveStage(s, stage.id, 1))}>→</button>
+                    <button type="button" className={`${tiny} hover:!border-red-300 hover:!text-red-300`} disabled={count <= 1} aria-label={`Remove ${stage.title}`} onClick={() => update((s) => removeStage(s, stage.id))}>×</button>
+                </div>
+            )}
+        </article>
+    );
+}
+
+function StageDetails({ draft, stage, update }: { draft: CustomFlowDraft; stage: CustomFlowStage; update: Update }) {
+    const earlier = draft.stages.slice(0, draft.stages.findIndex(({ id }) => id === stage.id));
+    const has = new Set(stage.inputs.map(inputKey));
+    const set = (patch: Parameters<typeof updateStage>[2]) => update((s) => updateStage(s, stage.id, patch));
+
+    return (
+        <section className="modal-card shrink-0 space-y-3 rounded-2xl px-4 py-3.5" aria-label={`${stage.title} details`}>
+            <div className="flex flex-wrap items-end gap-3">
+                <label className="min-w-48 flex-1 space-y-1">
+                    <span className={label}>Stage title</span>
+                    <input type="text" className={field} value={stage.title} onChange={(event) => set({ title: event.currentTarget.value })} />
+                </label>
+                <div className="flex gap-1" role="radiogroup" aria-label="Who does this stage">
+                    {(["agent", "user"] as const).map((kind) => (
+                        <button key={kind} type="button" role="radio" aria-checked={stage.kind === kind} onClick={() => update((s) => setStageKind(s, stage.id, kind))}
+                            className={`rounded-full border px-3 py-1.5 font-mono text-[11px] ${stage.kind === kind ? "border-emerald-300 bg-emerald-300/9 text-emerald-300" : `border-[var(--border)] ${muted}`}`}>
+                            {kind === "agent" ? "An agent does it" : "You answer"}
+                        </button>
+                    ))}
+                </div>
+            </div>
+            {stage.kind === "agent" ? (
+                <>
+                    <label className="block space-y-1">
+                        <span className={label}>Role</span>
+                        <input type="text" className={field} value={stage.role} placeholder="e.g. Copy editor" onChange={(event) => set({ role: event.currentTarget.value })} />
+                    </label>
+                    <label className="block space-y-1">
+                        <span className={label}>Instructions</span>
+                        <textarea rows={4} className={field} value={stage.instructions} placeholder="What this stage should do with its inputs." onChange={(event) => set({ instructions: event.currentTarget.value })} />
+                    </label>
+                    <label className="block space-y-1">
+                        <span className={label}>It produces</span>
+                        <input type="text" className={field} value={stage.output} placeholder="e.g. A Markdown outline" onChange={(event) => set({ output: event.currentTarget.value })} />
+                    </label>
+                </>
+            ) : (
+                <label className="block space-y-1">
+                    <span className={label}>Question for you</span>
+                    <textarea rows={3} className={field} value={stage.question} placeholder="What you’ll be asked at this point." onChange={(event) => set({ question: event.currentTarget.value })} />
+                </label>
+            )}
+            <fieldset className="space-y-1.5">
+                <legend className={label}>It reads</legend>
+                <div className="flex flex-wrap gap-1.5">
+                    {[{ input: { kind: "request" as const }, title: "Your request" }, ...earlier.map((other) => ({ input: { kind: "stage" as const, stageId: other.id }, title: other.title }))]
+                        .map(({ input, title }) => {
+                            const on = has.has(inputKey(input));
+                            return (
+                                <button key={inputKey(input)} type="button" aria-pressed={on} onClick={() => update((s) => toggleInput(s, stage.id, input))}
+                                    className={`rounded-full border px-2.5 py-1 font-mono text-[11px] ${on ? "border-sky-300/60 bg-sky-300/10 text-sky-100" : `border-[var(--border)] ${muted}`}`}>
+                                    {on ? "✓ " : ""}{title}
+                                </button>
+                            );
+                        })}
+                </div>
+            </fieldset>
+        </section>
+    );
+}
+
+function ArchitectPanel({ state, update, ask }: { state: FlowEditorState; update: Update; ask: () => void }) {
+    const log = useRef<HTMLOListElement>(null);
+    const count = state.conversation.length;
+    useEffect(() => {
+        if (count) log.current?.lastElementChild?.scrollIntoView({ block: "end" });
+    }, [count, state.pending]);
+    const changes = state.proposal && state.draft ? [...stageChanges(state.draft, state.proposal.draft)] : [];
+    const titleOf = (id: string) => state.proposal?.draft.stages.find((stage) => stage.id === id)?.title
+        ?? state.draft?.stages.find((stage) => stage.id === id)?.title ?? id;
+    const focus = state.focus.map((id) => ({ id, title: state.draft?.stages.find((stage) => stage.id === id)?.title ?? id }));
+
+    return (
+        <aside className="modal-card flex min-h-0 w-[24rem] shrink-0 flex-col rounded-2xl max-[900px]:w-full max-[900px]:min-h-80" aria-label="Flow Architect">
+            <header className="hairline-b px-4 py-3">
+                <h2 className="text-sm font-semibold">Flow Architect</h2>
+                <p className={`text-xs ${muted}`}>Ask for changes or questions. Mark stages with @ to point at them.</p>
+            </header>
+            <ol ref={log} className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 py-3 text-[12.5px]" aria-live="polite">
+                {count === 0 && state.pending === null ? (
+                    <li className={`text-xs ${muted}`}>For example: “Add a fact-check stage before the final draft” or “Why does the outline need my answers?”</li>
+                ) : null}
+                {state.conversation.map((message, index) => (
+                    <li key={index} className={message.role === "you" ? "ml-6 rounded-xl subtle-fill px-3 py-2" : "mr-6 whitespace-pre-wrap"}>
+                        <span className={`block font-mono text-[10px] ${muted}`}>{message.role === "you" ? "You" : "Architect"}</span>
+                        <span className="[overflow-wrap:anywhere]">{message.text}</span>
+                    </li>
+                ))}
+                {state.pending === "architect" ? <li className={`font-mono text-xs ${muted}`} role="status">Architect is revising the flow…</li> : null}
+            </ol>
+            {state.proposal ? (
+                <div className="mx-3 mb-2 space-y-2 rounded-xl border border-emerald-300/45 bg-emerald-300/8 px-3 py-2.5 text-xs">
+                    <ul className="space-y-0.5">
+                        {changes.map(([id, change]) => <li key={id}><span className={marker[change].className.split(" ")[1]}>{marker[change].text}</span> · {titleOf(id)}</li>)}
+                        {changes.length === 0 ? <li>Renames or redescribes the flow.</li> : null}
+                    </ul>
+                    <div className="flex gap-2">
+                        <button type="button" className="selected-fill rounded-full px-3 py-1 font-semibold" onClick={() => update(acceptProposal)}>Accept</button>
+                        <button type="button" className={tiny} onClick={() => update(discardProposal)}>Discard</button>
+                    </div>
+                </div>
+            ) : null}
+            {state.error ? <p className="mx-3 mb-2 rounded-xl border border-amber-300/35 bg-amber-300/10 px-3 py-2 text-xs" role="alert">{state.error}</p> : null}
+            <form className="hairline-t space-y-2 px-3 py-3" onSubmit={(event) => { event.preventDefault(); ask(); }}>
+                {focus.length ? (
+                    <div className="flex flex-wrap gap-1.5">
+                        {focus.map(({ id, title }) => (
+                            <span key={id} className="inline-flex items-center gap-1.5 rounded-full border border-sky-300/45 bg-sky-300/10 px-2 py-px font-mono text-[11px] text-sky-100">
+                                @{title}<button type="button" aria-label={`Stop pointing at ${title}`} onClick={() => update((s) => toggleFocus(s, id))}>×</button>
+                            </span>
+                        ))}
+                    </div>
+                ) : null}
+                <textarea rows={3} className={field} value={state.message} disabled={!state.draft || state.pending !== null}
+                    placeholder={state.draft ? "Tell the Architect what to change…" : "Start a flow first."}
+                    aria-label="Message to the Flow Architect"
+                    onChange={(event) => { const { value } = event.currentTarget; update((s) => setMessage(s, value)); }}
+                    onKeyDown={(event) => {
+                        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                            event.preventDefault();
+                            ask();
+                        }
+                    }} />
+                <div className="flex items-center justify-between gap-2">
+                    <span className={`font-mono text-[10.5px] ${muted}`}>⌘↵ sends</span>
+                    <button type="submit" disabled={!canAsk(state)} className="selected-fill rounded-full px-4 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40">Send</button>
+                </div>
+            </form>
+        </aside>
+    );
+}

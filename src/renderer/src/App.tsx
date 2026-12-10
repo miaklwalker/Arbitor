@@ -17,8 +17,8 @@ import { activeBackgroundJobs } from "./background-runs.ts";
 import { isWide, ModalBody } from "./modal.tsx";
 import { CreateFlowDialog } from "./custom-flows/index.ts";
 import { CaptureIdea, SavedIdeasCard } from "./saved-ideas.tsx";
-import { createFlowEditState, type FlowEditState, saveFlow, seedColumns, setMode } from "./flow-edit-state.ts";
-import { FlowEditWorkspace } from "./flow-edit-workspace.tsx";
+import { architectFailed, ask as askArchitect, canSave, changeCount, type FlowEditorState, openFlowEditor, receiveReply, saved, saveFailed, saving } from "./custom-flows/flow-editor-state.ts";
+import { FlowEditor } from "./custom-flows/FlowEditor.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
 import {
     BRAND_CLASS,
@@ -48,6 +48,12 @@ const flowAuthoring: CustomFlowAuthoring = {
     approve: (draft) => withFlowBridge(() => window.arbiter.customFlowApprove(draft)),
 };
 
+/** The error main threw, without Electron's "Error invoking remote method …" wrapper. */
+function ipcMessage(error: unknown): string {
+    const text = error instanceof Error ? error.message : String(error);
+    return text.replace(/^Error invoking remote method '[^']+': (?:\w*Error: )?/, "");
+}
+
 async function withFlowBridge<T>(call: () => Promise<T>): Promise<T> {
     const restart = "Finish or pause any active run, then quit and reopen Arbiter to enable custom flows.";
     if (typeof window.arbiter?.customFlowPropose !== "function" || typeof window.arbiter?.customFlowApprove !== "function") {
@@ -56,6 +62,7 @@ async function withFlowBridge<T>(call: () => Promise<T>): Promise<T> {
     try {
         return await call();
     } catch (error) {
+        if (error instanceof TypeError && error.message.includes("is not a function")) throw new Error(restart);
         if (error instanceof Error && error.message.includes("No handler registered for 'arbiter:custom-flow-")) {
             throw new Error(restart);
         }
@@ -290,7 +297,7 @@ export function App() {
     const [modelsOpen, setModelsOpen] = useState(false);
     const [flowEditOpen, setFlowEditOpen] = useState(false);
     /** Kept while closed so reopening resumes the draft; `key` names the flow it was seeded from. */
-    const [flowDraft, setFlowDraft] = useState<{ key: string; state: FlowEditState } | null>(null);
+    const [flowDraft, setFlowDraft] = useState<{ key: string; state: FlowEditorState } | null>(null);
     const modalCardRef = useRef<HTMLDivElement>(null);
     const providersRef = useRef<HTMLDetailsElement>(null);
     const [now, setNow] = useState(() => Date.now());
@@ -549,9 +556,16 @@ export function App() {
     // Permission and spec-gap prompts take the screen back; the draft survives underneath.
     const flowEdit = flowEditOpen && !interrupt && !onboarding ? (flowDraft?.state ?? null) : null;
     const openFlowEdit = () => {
-        const stages = view.flowGraph?.stages ?? selectedFlow?.stages;
-        const key = `${view.flowGraph?.key ?? selectedFlow?.id ?? ""}:${stages?.map(({ id }) => id).join(",") ?? ""}`;
-        setFlowDraft((draft) => (draft?.key === key ? draft : { key, state: createFlowEditState(seedColumns(stages)) }));
+        // The flow on the canvas: the loaded run's, else the selected one.
+        const key = view.featureId ? (view.flowId ?? "feature-ui") : (selectedFlow?.id ?? "feature-ui");
+        // An unsaved draft of the same flow is kept across closing and reopening.
+        if (flowDraft?.key !== key) {
+            setFlowDraft(null);
+            void withFlowBridge(() => window.arbiter.customFlowEditSource(key)).then(
+                (source) => setFlowDraft((draft) => (draft?.key === key ? draft : { key, state: openFlowEditor(source) })),
+                (error: unknown) => setFlowDraft({ key, state: { ...openFlowEditor({ flowId: null, draft: null }), error: ipcMessage(error) } }),
+            );
+        }
         setInspecting(null);
         setEditingStageKey(null);
         setModelsOpen(false);
@@ -559,8 +573,33 @@ export function App() {
         setLovedOpen(false);
         setFlowEditOpen(true);
     };
-    const updateFlowEdit = (transition: (state: FlowEditState) => FlowEditState) => {
+    const updateFlowEdit = (transition: (state: FlowEditorState) => FlowEditorState) => {
         setFlowDraft((draft) => (draft ? { ...draft, state: transition(draft.state) } : draft));
+    };
+    const askFlowArchitect = () => {
+        if (!flowDraft) return;
+        const sent = askArchitect(flowDraft.state);
+        if (!sent) return;
+        const { key } = flowDraft;
+        setFlowDraft({ key, state: sent.state });
+        void withFlowBridge(() => window.arbiter.customFlowConverse(sent.turn)).then(
+            (reply) => setFlowDraft((draft) => (draft?.key === key ? { key, state: receiveReply(draft.state, reply) } : draft)),
+            (error: unknown) => setFlowDraft((draft) => (draft?.key === key ? { key, state: architectFailed(draft.state, ipcMessage(error)) } : draft)),
+        );
+    };
+    const saveFlowEdit = () => {
+        const draft = flowDraft?.state.draft;
+        if (!flowDraft || !draft || !canSave(flowDraft.state)) return;
+        const { key, state } = flowDraft;
+        setFlowDraft({ key, state: saving(state) });
+        void withFlowBridge(() => window.arbiter.customFlowSave(draft, state.flowId)).then(
+            (version) => {
+                // Saved: the canvas now shows the new version, so the editor steps aside.
+                setFlowDraft({ key: version.flowId, state: saved({ ...state, draft: version.draft }, version.flowId) });
+                setFlowEditOpen(false);
+            },
+            (error: unknown) => setFlowDraft((current) => (current?.key === key ? { key, state: saveFailed(current.state, ipcMessage(error)) } : current)),
+        );
     };
     // The orchestrator opens saved ideas from the intent step only.
     const savedIdeasReachable = view.modal?.kind === "savedIdeas" || (view.modal?.kind === "idea" && !view.moving);
@@ -597,12 +636,11 @@ export function App() {
     const branch = view.modal?.kind === "review" ? view.modal.branch
         : view.featureId && !view.flowId ? `arbiter/${view.featureId}/feature${view.iteration > 1 ? `-r${view.iteration}` : ""}`
         : null;
-    const modeClass = (mode: FlowEditState["mode"]) =>
-        `${TOOL_CLASS} border ${flowEdit?.mode === mode ? "border-sky-300/45 bg-sky-300/14 text-sky-100" : "border-transparent"}`;
 
     const runInProgress = view.featureId !== null;
     const runStages = view.flowGraph?.stages ?? (view.flowId ? view.flows.find(({ id }) => id === view.flowId)?.stages : undefined);
-    const railFlowStages = runInProgress ? runStages : selectedFlow?.stages;
+    // While editing, the rail shows the stages being drafted.
+    const railFlowStages = flowEdit?.draft ? flowEdit.draft.stages : runInProgress ? runStages : selectedFlow?.stages;
     const railSteps = railFlowStages?.length
         ? railFlowStages.map(({ id, title }) => ({ id, label: title }))
         : STAGES.map(({ key, title }) => ({ id: key, label: title }));
@@ -634,9 +672,7 @@ export function App() {
     }
     const currentElapsedMs = currentStepElapsedMs(timersRef.current, currentStepId, runClockRef.current.stepStartedAt, now);
     const waitingInfo = resolveWaitingInfo(view, railSteps, currentStepId, waitingIds);
-    const draftedChanges = flowEdit
-        ? flowEdit.columns.flat().reduce((count, node) => count + (node.added ? 1 : 0) + node.splits.length, 0)
-        : 0;
+    const draftedChanges = flowEdit ? changeCount(flowEdit) : 0;
 
     const rail = buildHeaderRail({
         mode: railMode,
@@ -732,18 +768,6 @@ export function App() {
                         ✕ Close
                     </button>
                 );
-            case "suggest":
-                return (
-                    <button key={action} type="button" aria-pressed={flowEdit?.mode === "suggest"} onClick={() => updateFlowEdit((s) => setMode(s, "suggest"))} className={modeClass("suggest")}>
-                        Suggest Flow Edit
-                    </button>
-                );
-            case "diff":
-                return (
-                    <button key={action} type="button" aria-pressed={flowEdit?.mode === "diff"} onClick={() => updateFlowEdit((s) => setMode(s, "diff"))} className={modeClass("diff")}>
-                        Compare Diff
-                    </button>
-                );
             case "branch":
                 return branch ? (
                     <button
@@ -758,8 +782,10 @@ export function App() {
                 ) : null;
             case "saveFlow":
                 return (
-                    <button key={action} type="button" onClick={() => updateFlowEdit(saveFlow)} className="selected-fill rounded-full px-3 py-[5px] font-semibold">
-                        Save Flow
+                    <button key={action} type="button" onClick={saveFlowEdit} disabled={!flowEdit || !canSave(flowEdit)}
+                        title={flowEdit?.flowId === null ? "Saves a new custom flow" : undefined}
+                        className="selected-fill rounded-full px-3 py-[5px] font-semibold disabled:cursor-not-allowed disabled:opacity-40">
+                        {flowEdit?.pending === "save" ? "Saving…" : flowEdit?.flowId === null ? "Save as new flow" : "Save Flow"}
                     </button>
                 );
         }
@@ -874,9 +900,7 @@ export function App() {
                                 <strong className={railHeadlineClass(railMode)}>{rail.headline}</strong>
                                 <small className="block text-[11px] text-[var(--muted-foreground)]">
                                     {rail.detail}
-                                    {flowEdit && (flowEdit.mode === "diff" || flowEdit.status !== "Suggest Flow Edit") ? (
-                                        <span role="status"> · {flowEdit.mode === "diff" && flowEdit.status === "Suggest Flow Edit" ? "Compare Diff" : flowEdit.status}</span>
-                                    ) : null}
+                                    {flowEdit?.pending ? <span role="status"> · {flowEdit.pending === "save" ? "saving" : "Architect revising"}</span> : null}
                                     {historyOpen && !interrupt ? <span> · history studio</span> : null}
                                     {lovedOpen && !interrupt ? <span> · loved</span> : null}
                                 </small>
@@ -981,7 +1005,10 @@ export function App() {
                     />
                 ) : null}
                 {editingStageKey && !view.flowGraph ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
-                {flowEdit ? <FlowEditWorkspace state={flowEdit} update={updateFlowEdit} /> : null}
+                {flowEditOpen && !interrupt && !onboarding ? (
+                    flowEdit ? <FlowEditor state={flowEdit} update={updateFlowEdit} ask={askFlowArchitect} />
+                        : <main className="dot-field absolute inset-0 z-[25] grid place-items-center bg-[var(--background)] text-sm text-[var(--muted-foreground)]" role="status">Loading flow…</main>
+                ) : null}
                 {lovedOpen && !interrupt && !onboarding ? (
                     <LovedView
                         query={searchQuery}

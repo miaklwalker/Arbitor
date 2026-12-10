@@ -41,8 +41,6 @@ const RUN_TIER_LABELS = [
     "Reset",
     "■ Stop",
     "✕ Close",
-    "Suggest Flow Edit",
-    "Compare Diff",
     "Save Flow",
 ] as const;
 

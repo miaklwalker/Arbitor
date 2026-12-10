@@ -5,7 +5,7 @@
  * orchestrator's stage configs and tasks, and lights are sent when real work moves.
  */
 import type { StageKey, TrackNode, WorkflowStepView } from "#shared/contract.ts";
-import type { FlowCanvasView } from "#shared/flows.ts";
+import { flowModelNodeId, type FlowCanvasView } from "#shared/flows.ts";
 import type { StageConfigs, WorkerTrack } from "#shared/models.ts";
 import { nodePhase, rippleTelemetry } from "./active-nodes.ts";
 import { NEUTRAL_WEIGHT, restingLineStyle } from "./route-weights.ts";
@@ -37,7 +37,7 @@ interface Mote { u: number; offset: number; phase: number; speed: number; r: num
 interface WispMeta { phaseA: number; phaseB: number; motes: Mote[] }
 /** The routing arm behind a model node: which stage's weights and which model. */
 type RouteKey = { stage: "design" | "spec" | "build" | "test"; model: string };
-interface GraphNode { id: string; stage: StageKey | null; x: number; y: number; model: string; lit: boolean; current: boolean; pinned: boolean; revealAlpha: number; workflowStep?: WorkflowStepView; part?: string; route?: RouteKey; flowKind?: "agent" | "user" | "input" }
+interface GraphNode { id: string; stage: StageKey | null; x: number; y: number; model: string; lit: boolean; current: boolean; pinned: boolean; revealAlpha: number; workflowStep?: WorkflowStepView; part?: string; route?: RouteKey; flowKind?: "agent" | "user" | "input"; /** A candidate model node inside this flow stage's column. */ flowStage?: string }
 interface Edge { from: string; to: string; progress: number; meta: WispMeta }
 interface Light { edge: Edge; startTime: number; duration: number; pos: { x: number; y: number } | null; wake: Array<{ x: number; y: number; vx: number; vy: number; r: number; a: number }>; onDone: (() => void) | null }
 type Palette = { fg: number[]; muted: number[]; card: number[]; border: number[]; isDark: boolean; silk: number[]; orb: number[]; core: number[] };
@@ -111,7 +111,7 @@ export class StageCanvas {
     };
     private nodes: GraphNode[] = [];
     private flowGraphKey: string | null = null;
-    private flowColumns: { id: string; title: string; x: number }[] = [];
+    private flowColumns: { id: string; title: string; x: number; kind: "agent" | "user" | "input" }[] = [];
     private edges: Edge[] = [];
     private activeLights: Light[] = [];
     private pendingLights: Array<{ pair: { from: string; to: string }; duration: number; onDone: (() => void) | null }> = [];
@@ -183,7 +183,7 @@ export class StageCanvas {
         const key = flowGraph?.key ?? null;
         if (key !== this.flowGraphKey) this.reset();
         this.flowGraphKey = key;
-        const reached = flowGraph ? ["idea", ...flowGraph.completedIds, ...(flowGraph.currentId ? [flowGraph.currentId] : [])] : lit;
+        const reached = flowGraph ? ["idea", ...flowGraph.completedIds, ...(flowGraph.currentId ? [flowGraph.currentId] : [])] : [...lit];
         const keep = new Map(this.nodes.map((n) => [n.id, n]));
         const inFlightEdges = new Set(this.activeLights.map((l) => `${l.edge.from}>${l.edge.to}`));
         const inFlightTargets = new Set([
@@ -202,11 +202,27 @@ export class StageCanvas {
         };
 
         if (flowGraph) {
-            const stages = [{ id: "idea", title: "Idea", kind: "input" as const }, ...flowGraph.stages];
-            this.flowColumns = stages.map(({ id, title, kind }, index) => {
+            // Laid out like the pipeline: one evenly spaced column per stage, its candidate models
+            // stacked in it the way Design stacks its models. A stage you answer is a single node.
+            const stages = [{ id: "idea", title: "Idea", kind: "input" as const, models: undefined }, ...flowGraph.stages];
+            this.flowColumns = stages.map(({ id, title, kind, models }, index) => {
                 const x = 0.06 + 0.88 * index / Math.max(1, stages.length - 1);
-                node(id, null, x, index === 0 ? 0.51 : 0.5 + Math.sin(index * 2.2) * 0.12, title, true, kind);
-                return { id, title, x };
+                if (kind === "agent" && models?.length) {
+                    const stageReached = reached.includes(id);
+                    const chosen = flowGraph.stageModels?.[id];
+                    const lead = chosen && models.includes(chosen) ? chosen : models[0];
+                    models.forEach((model, i) => {
+                        const modelId = flowModelNodeId(id, model);
+                        // Only the model that did the stage lights up, as in Design after the pick.
+                        if (stageReached && model === lead) reached.push(modelId);
+                        node(modelId, null, x, columnY(models.length, i), model, models.length === 1, kind);
+                        const placed = nodes.at(-1);
+                        if (placed) placed.flowStage = id;
+                    });
+                } else {
+                    node(id, null, x, 0.51, title, true, kind);
+                }
+                return { id, title, x, kind };
             });
         } else {
             node("idea", "idea", 0.06, 0.51, "", true);
@@ -274,7 +290,10 @@ export class StageCanvas {
             for (let index = 1; index < this.flowColumns.length; index++) {
                 const from = this.flowColumns[index - 1];
                 const to = this.flowColumns[index];
-                if (from && to) connect(from.id, to.id);
+                if (!from || !to) continue;
+                for (const source of this.columnNodes(from.id, nodes)) {
+                    for (const target of this.columnNodes(to.id, nodes)) connect(source.id, target.id);
+                }
             }
         } else {
             const inStage = (stage: StageKey) => nodes.filter((node) => node.stage === stage && !node.workflowStep);
@@ -324,8 +343,15 @@ export class StageCanvas {
     }
 
     /** v16 `sendLight`: one travelling wisp per pair; `onComplete` after the last. */
-    sendLight(pairs: Array<{ from: string; to: string }>, onComplete: (() => void) | null = null, duration = 880): void {
+    sendLight(stagePairs: Array<{ from: string; to: string }>, onComplete: (() => void) | null = null, duration = 880): void {
         this.nodes.forEach((n) => { n.current = false; });
+        // A flow light names stages; it travels between the models that did them.
+        const pairs = stagePairs.flatMap(({ from, to }) => {
+            const sources = this.litColumnNodes(from);
+            const targets = this.litColumnNodes(to);
+            if (!sources.length || !targets.length) return [{ from, to }];
+            return sources.flatMap((a) => targets.map((b) => ({ from: a.id, to: b.id })));
+        });
         pairs.forEach((pair, idx) => {
             const onDone = idx === pairs.length - 1 ? onComplete : null;
             if (!this.findEdge(pair.from, pair.to)) {
@@ -556,10 +582,10 @@ export class StageCanvas {
             if (!this.isInspectableNode(n)) continue;
             const p = this.ptOf(n);
             const r = n.lit ? 9.0 : n.pinned ? 6.0 : 4.8;
-            const waiting = Boolean(waitingNodeIds?.includes(n.id));
-            const active = !waiting && (activeNodeIds.includes(n.id) || n.workflowStep?.status === "active");
+            const waiting = this.named(n, waitingNodeIds);
+            const active = !waiting && (this.named(n, activeNodeIds) || n.workflowStep?.status === "active");
             const label = this.nodeLabel(n, stage) ?? n.model;
-            const elapsed = active || waiting ? (nodeElapsed?.[n.id] ?? "0s") : null;
+            const elapsed = active || waiting ? (nodeElapsed?.[n.id] ?? (n.flowStage ? nodeElapsed?.[n.flowStage] : undefined) ?? "0s") : null;
             let capsule: { x: number; y: number; w: number; h: number } | null = null;
             if ((active || waiting) && label) {
                 const existing = this.capsuleRects.get(n.id);
@@ -571,7 +597,7 @@ export class StageCanvas {
                 }
             }
             targets.push({
-                id: n.id,
+                id: n.flowStage ?? n.id,
                 label,
                 marker: { x: p.x, y: p.y, r },
                 capsule,
@@ -584,6 +610,21 @@ export class StageCanvas {
     }
 
     private find(id: string) { return this.nodes.find((n) => n.id === id); }
+    /** The nodes standing for a flow column: its model nodes, or the stage node itself. */
+    private columnNodes(id: string, nodes: readonly GraphNode[] = this.nodes): GraphNode[] {
+        const models = nodes.filter((n) => n.flowStage === id);
+        return models.length ? models : nodes.filter((n) => n.id === id);
+    }
+    private litColumnNodes(id: string): GraphNode[] {
+        const all = this.columnNodes(id);
+        const lit = all.filter((n) => n.lit);
+        return lit.length ? lit : all;
+    }
+    /** Whether `ids` names this node, or names the flow stage this lit model node did. */
+    private named(n: GraphNode, ids: readonly string[] | undefined): boolean {
+        if (!ids) return false;
+        return ids.includes(n.id) || Boolean(n.flowStage && n.lit && ids.includes(n.flowStage));
+    }
     private findEdge(from: string, to: string) { return this.edges.find((e) => e.from === from && e.to === to); }
     private ptOf(n: GraphNode) { return { x: n.x * this.cw, y: n.y * this.ch }; }
     /** The split planner has no node; its arcs start where Build & Test fans out. */
@@ -967,8 +1008,8 @@ export class StageCanvas {
             const p = this.ptOf(n);
             const r = n.lit ? 9.0 : n.pinned ? 6.0 : 4.8;
             if (n.lit && n.revealAlpha < 1) n.revealAlpha = Math.min(1, n.revealAlpha + 0.06);
-            const waiting = n.lit && waitingNodeIds?.includes(n.id);
-            const active = n.lit && !waiting && (activeNodeIds.includes(n.id) || n.workflowStep?.status === "active");
+            const waiting = n.lit && this.named(n, waitingNodeIds);
+            const active = n.lit && !waiting && (this.named(n, activeNodeIds) || n.workflowStep?.status === "active");
             const telemetry = active
                 ? rippleTelemetry(this.frameTick * 0.016, r, nodePhase(n.id), 1, this.prefersReducedMotion)
                 : null;
@@ -1011,7 +1052,7 @@ export class StageCanvas {
                 ctx.fill();
             }
             // Inspector affordance: a hairline ring on the hovered / selected node.
-            const ring = n.id === selectedNodeId ? 0.42 : n.id === this.hoveredNodeId ? 0.2 : 0;
+            const ring = this.named(n, selectedNodeId ? [selectedNodeId] : undefined) ? 0.42 : n.id === this.hoveredNodeId ? 0.2 : 0;
             if (ring > 0) {
                 ctx.beginPath();
                 ctx.arc(p.x, p.y, r + 6, 0, Math.PI * 2);
@@ -1028,7 +1069,7 @@ export class StageCanvas {
                     p,
                     r,
                     label,
-                    nodeElapsed?.[n.id] ?? "0s",
+                    nodeElapsed?.[n.id] ?? (n.flowStage ? nodeElapsed?.[n.flowStage] : undefined) ?? "0s",
                     pal,
                     Boolean(active),
                     Boolean(waiting),
@@ -1046,7 +1087,7 @@ export class StageCanvas {
                 ctx.textAlign = "center";
                 ctx.fillStyle = rgb(pal.fg, n.lit ? 0.85 : 0.66);
                 ctx.fillText(label, p.x, p.y + r + 15, this.cw * 0.16);
-            } else if (!n.flowKind && n.lit && label) {
+            } else if ((!n.flowKind || n.flowStage) && n.lit && label) {
                 ctx.font = "400 13px ui-monospace, SFMono-Regular, Menlo, monospace";
                 ctx.textAlign = "center";
                 ctx.fillStyle = rgb(pal.fg, 0.78 * n.revealAlpha);
@@ -1070,7 +1111,7 @@ export class StageCanvas {
         if (my <= 38) {
             let nearest = 44;
             const columns = this.flowGraphKey === null ? STAGES.map(({ key, x }) => ({ id: key, x }))
-                : this.flowColumns.filter(({ id }) => this.find(id)?.flowKind === "agent" && id.startsWith("custom-flow:"));
+                : this.flowColumns.filter(({ id, kind }) => kind === "agent" && id.startsWith("custom-flow:"));
             for (const column of columns) {
                 const distance = Math.abs(mx - column.x * this.cw);
                 if (distance < nearest) {
@@ -1118,6 +1159,6 @@ export class StageCanvas {
         const stageHit = stage ?? this.hoveredStageKey;
         const nodeHit = node ?? this.hoveredNodeId;
         if (stageHit) this.onStageClick(stageHit);
-        else if (nodeHit) this.onNodeClick(nodeHit);
+        else if (nodeHit) this.onNodeClick(this.find(nodeHit)?.flowStage ?? nodeHit);
     };
 }

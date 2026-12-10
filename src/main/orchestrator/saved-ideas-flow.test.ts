@@ -227,6 +227,8 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
         });
         expect(events).toContainEqual({ kind: "light", pairs: [{ from: "idea", to: "custom-flow:draft" }] });
         expect(events).toContainEqual({ kind: "light", pairs: [{ from: "custom-flow:draft", to: "custom-flow:feedback" }] });
+        // The stage's column lights the model that did it.
+        expect(orch.view().flowGraph?.stageModels).toEqual({ "custom-flow:draft": "Sonnet" });
         await orch.act({ type: "selectFlow", flowId: "plan-flesh-out" });
         expect(orch.view()).toMatchObject({
             selectedFlowId: "plan-flesh-out", flowId: approved.flowId, flowGraph: { currentState: "waiting" },
