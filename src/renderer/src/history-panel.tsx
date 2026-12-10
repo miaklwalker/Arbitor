@@ -24,18 +24,36 @@ type Summaries = Record<string, FeatureRunSummary | null>;
 const tokensOf = (row: { inputTokens: number; outputTokens: number }) => row.inputTokens + row.outputTokens;
 const totalOf = <T,>(rows: readonly T[], value: (row: T) => number) => rows.reduce((sum, row) => sum + value(row), 0);
 
-export function HistoryPanel({ close }: { close: () => void }) {
+export function HistoryPanel({
+    close,
+    query: controlledQuery,
+    setQuery: setControlledQuery,
+    initialView = "usage",
+    initialDays = 30,
+    focusRunId = null,
+}: {
+    close: () => void;
+    query?: string;
+    setQuery?: (query: string) => void;
+    initialView?: View;
+    initialDays?: HistoryWindow | undefined;
+    focusRunId?: string | null;
+}) {
     const dialog = useRef<HTMLDialogElement>(null);
-    const [view, setView] = useState<View>("usage");
+    const [view, setView] = useState<View>(initialView);
     const [overview, setOverview] = useState<HistoryOverview>();
     const [failed, setFailed] = useState(false);
-    const [days, setDays] = useState<HistoryWindow | undefined>(30);
+    const [days, setDays] = useState<HistoryWindow | undefined>(initialDays);
     const [project, setProject] = useState("");
-    const [query, setQuery] = useState("");
+    const [localQuery, setLocalQuery] = useState("");
+    const query = controlledQuery ?? localQuery;
+    const setQuery = setControlledQuery ?? setLocalQuery;
+    const [focusedRunId, setFocusedRunId] = useState<string | null>(focusRunId);
     const [stageChip, setStageChip] = useState("");
     const [workChip, setWorkChip] = useState("");
     const [summaries, setSummaries] = useState<Summaries>({});
     const requested = useRef(new Set<string>());
+    const scrolledFocusRef = useRef<string | null>(null);
 
     useEffect(() => { dialog.current?.showModal(); }, []);
 
@@ -55,13 +73,27 @@ export function HistoryPanel({ close }: { close: () => void }) {
 
     // Run titles come from each run's saved summary, which search needs before a card is shown.
     useEffect(() => {
-        for (const { id } of overview?.replays ?? []) {
+        const ids = [
+            ...(focusedRunId ? [focusedRunId] : []),
+            ...(overview?.replays.map(({ id }) => id) ?? []),
+        ];
+        for (const id of ids) {
             if (requested.current.has(id)) continue;
             requested.current.add(id);
             const save = (summary: FeatureRunSummary | null) => setSummaries((current) => ({ ...current, [id]: summary }));
             void window.arbiter.featureSummary(id).then(save, () => save(null));
         }
-    }, [overview]);
+    }, [overview, focusedRunId]);
+
+    useEffect(() => {
+        if (!focusedRunId || view !== "runs" || !overview || scrolledFocusRef.current === focusedRunId) return;
+        const target = [...(dialog.current?.querySelectorAll<HTMLElement>("[data-feature-id]") ?? [])]
+            .find((element) => element.dataset.featureId === focusedRunId);
+        if (target) {
+            target.scrollIntoView({ block: "nearest" });
+            scrolledFocusRef.current = focusedRunId;
+        }
+    }, [focusedRunId, view, overview]);
 
     const names = new Map(overview?.projects.map(({ id, name }) => [id, name]));
     const nameOf = (id: string) => names.get(id) ?? id;
@@ -76,9 +108,17 @@ export function HistoryPanel({ close }: { close: () => void }) {
 
     // Runs
     const since = days === undefined ? 0 : Date.now() - days * 86_400_000;
-    const runs = (overview?.replays ?? []).filter((run) => inProject(run) && run.startedAt >= since && matchesQuery(
-        [run.label, summaries[run.id]?.summary, summaries[run.id]?.request, nameOf(run.projectId), run.status], query,
-    ));
+    const replayList = overview?.replays ?? [];
+    const focusedSummaryRun = focusedRunId && !replayList.some((run) => run.id === focusedRunId)
+        ? overview?.summaries.find((run) => run.id === focusedRunId)
+        : undefined;
+    const candidateRuns = focusedSummaryRun ? [focusedSummaryRun, ...replayList] : replayList;
+    const runs = candidateRuns.filter((run) =>
+        (focusedRunId !== null && run.id === focusedRunId)
+        || (inProject(run) && run.startedAt >= since && matchesQuery(
+            [run.label, summaries[run.id]?.summary, summaries[run.id]?.request, nameOf(run.projectId), run.status], query,
+        )),
+    );
 
     // Fit & findings
     const observations = overview?.modelOutcomes.filter(inProject) ?? [];
@@ -126,7 +166,7 @@ export function HistoryPanel({ close }: { close: () => void }) {
                     </div>
                     <label className="block space-y-2">
                         <span className={railTitle}>Search</span>
-                        <input type="search" value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder="Filter anything..." className={field} />
+                        <input type="search" value={query} onChange={(event) => { setFocusedRunId(null); setQuery(event.currentTarget.value); }} placeholder="Filter anything..." className={field} />
                     </label>
                     <div className="space-y-2">
                         <p className={railTitle}>Period</p>
@@ -438,7 +478,7 @@ function RunCard({ run, summary, project, query }: {
     const title = summary?.customMarkdown ? run.label : summary?.planMarkdown ? "Implementation plan" : summary?.summary.trim() || run.label;
     const request = summary?.request || run.label;
 
-    return <article className="min-w-0 space-y-3.5 rounded-2xl quiet-box p-4 sm:p-5">
+    return <article data-feature-id={run.id} className="min-w-0 space-y-3.5 rounded-2xl quiet-box p-4 sm:p-5">
         <header className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
             <div className="min-w-0 flex-[1_1_14rem] space-y-1">
                 <p className={`truncate font-mono text-[11px] ${muted}`}>

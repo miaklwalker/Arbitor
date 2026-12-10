@@ -15,10 +15,17 @@ function highlighted(text: string, query: string) {
     );
 }
 
-export function SavedIdeasCard({ modal, act }: { modal: SavedModal; act: Act }) {
+export function SavedIdeasCard({ modal, act, query: controlledQuery, setQuery: setControlledQuery }: {
+    modal: SavedModal;
+    act: Act;
+    query?: string;
+    setQuery?: (query: string) => void;
+}) {
     const [showArchived, setShowArchived] = useState(false);
     const [editing, setEditing] = useState<string>();
-    const [query, setQuery] = useState("");
+    const [localQuery, setLocalQuery] = useState("");
+    const query = controlledQuery ?? localQuery;
+    const setQuery = setControlledQuery ?? setLocalQuery;
     const ideas = modal.ideas.filter(({ status }) => status === (showArchived ? "archived" : "saved"));
     const matches = filterSavedIdeas(ideas, query);
     const visibleIdeas = editing ? filterSavedIdeas(ideas, query, editing) : matches;
