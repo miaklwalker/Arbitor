@@ -46,7 +46,22 @@ Return {"prototypes":[{name,pitch,html} ×3]}.`,
 export const behaviorSchema = z.object({
     question: z.string().trim().min(1).max(1200).optional().describe("Ask the developer a blocking question before drafting the spec."),
     spec: z.string().optional().describe("Markdown behaviour spec: what the feature does, states, inputs, edge cases, acceptance criteria"),
-    behaviors: z.array(z.object({ title: z.string(), description: z.string(), category: z.string().optional() }))
+    behaviors: z.array(z.object({
+        title: z.string(),
+        description: z.string(),
+        category: z.string().optional(),
+        summary: z
+            .string()
+            .optional()
+            .describe("Short, scannable prose summary; wrap phrases linked to UI parts as [[phrase text|partId]] matching data-part attributes in xray.html"),
+        xray: z
+            .object({
+                scope: z.string().describe("Short uppercase label for the UI slice, e.g. 'APP HEADER STRIP'"),
+                html: z.string().describe("Small self-contained inline-CSS HTML miniature of just the affected UI area, with sub-parts tagged data-part=\"<partId>\" (no scripts, no network)"),
+            })
+            .optional()
+            .describe("Scoped UI X-Ray slice drawn from the chosen mockup; omit for non-visual rules"),
+    }))
         .optional()
         .describe("The list of discrete behaviors defined by the spec for the developer to triage"),
     decision: z
@@ -77,7 +92,7 @@ export function behaviorPrompt(input: { idea: string; protoName: string; protoHt
     return {
         system: `${SHARED}
 You are the Behavior stage. Define what a person can observe using the chosen prototype, feature request, and supplied feedback or clarifications. Describe the relevant inputs, states, transitions, and acceptance criteria. Record the prototype's visible layout as requirements: where each element sits and what is visible (for example "the logo sits flush against the left edge of the window"). Leave colors, exact sizes and extra prototype controls out unless the request calls for them.
-When drafting the spec, also list its discrete behaviors in behaviors for developer triage. Give each behavior a title, a description, and a category if helpful.
+When drafting the spec, also list its discrete behaviors in behaviors for developer triage. Give each behavior a title, a full description, a category if helpful, and a concise scannable summary. For behaviors with a visible UI target, wrap phrases linked to UI elements in [[phrase text|partId]] inside summary and include an xray object {scope, html} drawn from the chosen mockup (scope = short uppercase label such as 'APP HEADER STRIP'; html = small self-contained inline-CSS HTML miniature of just the affected UI area with matching data-part="<partId>" attributes on sub-parts, no scripts, no network). Omit xray (and [[...]] markup) for non-visual rules.
 Work entirely from the supplied material. Treat prototype HTML as design evidence and do not execute its scripts. Do not use tools, search or read the repository, run commands, or name implementation files or test infrastructure. Split will inspect the committed code and choose a public implementation/test contract. If a missing fact changes user-facing behavior and only the developer can resolve it, ask one focused question.
 If a real preference decision would materially change the result, offer two options with responsive interactive HTML previews (inline CSS/JS only, no network). If the request already resolves the important choices, write the spec and omit decision. For a blocking ambiguity that requires a free-text answer, return only {"question": "..."} before drafting the spec.
 If the chosen UI mockup itself is fundamentally broken or cannot satisfy the feature, you may instead return work to a single upstream design node via sendBack: {nodeId, reason}.
@@ -94,7 +109,7 @@ ${input.protoHtml}
 ${input.feedback ? `\nFeedback so far: ${input.feedback}` : ""}
 ${targetList ? `\nUpstream nodes you can return work to if needed:\n${targetList}` : ""}
 
-Return {"spec": "...markdown..."} with optional "behaviors": [{title, description, category?}] and "decision": {"question": "...", "options": [{label, summary, html} ×2]}, or return {"question": "..."} for clarification or {"sendBack": {"nodeId": "...", "reason": "..."}} to return upstream.`,
+Return {"spec": "...markdown..."} with optional "behaviors": [{title, description, category?, summary?, xray?: {scope, html}}] and "decision": {"question": "...", "options": [{label, summary, html} ×2]}, or return {"question": "..."} for clarification or {"sendBack": {"nodeId": "...", "reason": "..."}} to return upstream.`,
     };
 }
 

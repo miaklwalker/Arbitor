@@ -195,9 +195,13 @@ export interface BehaviorItem {
     title: string;
     description: string;
     category?: string;
+    /** Short, scannable prose with optional `[[phrase text|partId]]` links to UI parts. */
+    summary?: string;
+    /** Scoped inline-CSS HTML miniature of the affected UI area with `data-part="<partId>"` sub-parts. */
+    xray?: { scope: string; html: string };
 }
 
-export type BehaviorVerdict = "unreviewed" | "important" | "notNeeded" | "wrong";
+export type BehaviorVerdict = "unreviewed" | "agree" | "important" | "notNeeded" | "wrong";
 
 export interface BehaviorAnswer {
     id: string;
