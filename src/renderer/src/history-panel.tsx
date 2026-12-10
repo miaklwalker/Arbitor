@@ -1,9 +1,10 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { META_ROLE_LABELS } from "#shared/contract.ts";
-import type { FeatureHistoryEntry, FeatureRunSummary, HistoryOverview, HistoryWindow, ModelOutcomeStats, RunReplay } from "#shared/history.ts";
+import type { FeatureHistoryEntry, FeatureRunSummary, HistoryOverview, HistoryWindow, ModelOutcomeStats, ReplaySnapshot, RunReplay } from "#shared/history.ts";
+import { StageCanvas } from "./canvas.ts";
 import { formatTokens, highlightParts, matchesQuery, sharePercent, sumBy } from "./history-studio.ts";
 import { formatDuration } from "./run-duration.ts";
-import { buildReelFrames, reelStageLabels, reelTotalMs, runMeta, stageSegments } from "./run-reel.ts";
+import { buildReelFrames, reelProgress, reelStageLabels, reelTotalMs, runMeta, scrubIndex, stageSegments, type StageSegment } from "./run-reel.ts";
 
 const muted = "text-[var(--muted-foreground)]";
 const pill = "rounded-full quiet-box px-3 py-1 disabled:opacity-40";
@@ -12,11 +13,9 @@ const railTitle = `text-[11px] uppercase tracking-[0.08em] ${muted}`;
 const number = new Intl.NumberFormat();
 const stageLabels: Record<string, string> = { ...reelStageLabels, split: "Split", build: "Build", test: "Test" };
 const stageOrder = ["idea", "design", "spec", "split", "parallel", "test", "build", "verify", "review"];
-const pipeline = Object.entries(reelStageLabels).map(([id, title]) => ({ id, title }));
 const periods: { label: string; days: HistoryWindow | undefined }[] = [
     { label: "All", days: undefined }, { label: "90d", days: 90 }, { label: "30d", days: 30 }, { label: "7d", days: 7 },
 ];
-const playStepMs = 900;
 
 type View = "usage" | "runs" | "fit";
 type Summaries = Record<string, FeatureRunSummary | null>;
@@ -421,6 +420,9 @@ function SplitBar({ stage, background, scale, className }: { stage: number; back
     </div>;
 }
 
+interface ReelPosition { index: number; elapsed: number; completed: boolean }
+const startPosition: ReelPosition = { index: 0, elapsed: 0, completed: false };
+
 function RunCard({ run, summary, project, query }: {
     run: FeatureHistoryEntry;
     summary: FeatureRunSummary | null | undefined;
@@ -429,8 +431,19 @@ function RunCard({ run, summary, project, query }: {
 }) {
     const [replay, setReplay] = useState<RunReplay>();
     const [failed, setFailed] = useState(false);
-    const [position, setPosition] = useState({ index: 0, done: false });
+    const [position, setPosition] = useState(startPosition);
+    const [seekRevision, setSeekRevision] = useState(0);
     const [playing, setPlaying] = useState(false);
+    const [frozen, setFrozen] = useState(false);
+    const [speed, setSpeed] = useState(1);
+    const canvas = useRef<HTMLCanvasElement>(null);
+    const still = useRef<HTMLCanvasElement>(null);
+    const host = useRef<HTMLDivElement>(null);
+    const stageCanvas = useRef<StageCanvas>(null);
+    const latest = useRef<{ snapshot: ReplaySnapshot | undefined; playing: boolean; speed: number }>(null);
+    const previous = useRef(-1);
+    const cursor = useRef(startPosition);
+    const spent = useRef(0);
 
     useEffect(() => {
         let alive = true;
@@ -443,40 +456,119 @@ function RunCard({ run, summary, project, query }: {
 
     const frames = useMemo(() => buildReelFrames(replay?.events ?? []), [replay]);
     const segments = useMemo(() => stageSegments(frames), [frames]);
-    const { index, done } = position;
+    const total = reelTotalMs(frames);
+    const { index, elapsed, completed } = position;
+    const frame = frames[index];
+    const showCanvas = frames.length > 0 && !completed;
+    latest.current = { snapshot: frame?.snapshot, playing, speed };
+
+    // The same network the live canvas draws, driven by the recorded snapshots and light movements.
+    useEffect(() => {
+        if (!showCanvas || !canvas.current || !host.current) return;
+        const instance = new StageCanvas(canvas.current, host.current, () => {
+            const snapshot = latest.current?.snapshot;
+            const held = snapshot && /\b(awaiting|waiting|paused|clarification|permission)\b/i.test(snapshot.status);
+            const workflowIds = snapshot?.workflowSteps?.filter((step) => step.status === "active").map((step) => step.id) ?? [];
+            return {
+                stage: snapshot?.stage ?? "idea", designModels: snapshot?.designModels ?? [],
+                editingStageKey: null, selectedNodeId: null, activeNodeIds: [], verifyLabel: null,
+                waitingNodeIds: held ? [...snapshot.lit, ...workflowIds] : latest.current?.playing ? [] : workflowIds,
+            };
+        }, () => {});
+        stageCanvas.current = instance;
+        return () => { instance.destroy(); stageCanvas.current = null; previous.current = -1; };
+    }, [showCanvas]);
 
     useEffect(() => {
-        if (!playing) return;
-        const timer = setTimeout(() => {
-            if (index + 1 < segments.length) {
-                setPosition({ index: index + 1, done: false });
-            } else {
-                setPosition({ index, done: true });
-                setPlaying(false);
-            }
-        }, playStepMs);
-        return () => clearTimeout(timer);
-    }, [playing, index, segments.length]);
+        const instance = stageCanvas.current;
+        if (!instance || !frame) return;
+        const { event, snapshot } = frame;
+        const adjacent = index === previous.current + 1;
+        previous.current = index;
+        if (!adjacent || event.kind === "snapshot" || event.data.kind === "reset") {
+            instance.reset();
+            instance.buildGraph(
+                snapshot.stageConfigs, snapshot.parallelNodes,
+                event.kind === "flow" && event.data.kind === "reset" ? ["idea"] : snapshot.lit,
+                snapshot.workflowSteps, snapshot.workerCandidates, snapshot.flowGraph, snapshot.designWinnerNodeId,
+            );
+        }
+        if (!adjacent || event.kind !== "flow") return;
+        const movement = event.data;
+        if (movement.kind === "light") instance.sendLight(movement.pairs, null, Math.max(90, (movement.duration ?? 880) / (latest.current?.speed ?? 1)));
+        if (movement.kind === "return") instance.returnToDesign(snapshot.designModels, () => {});
+        if (movement.kind === "sendBack") instance.sendBack(movement.from, movement.to, movement.rewindTo);
+    }, [frame, index, seekRevision, showCanvas]);
 
+    useEffect(() => {
+        const first = frames[0];
+        if (!playing || !first) return;
+
+        let animation = 0;
+        let lastTick = performance.now();
+        const tick = (now: number) => {
+            const current = cursor.current;
+            const source = frames[current.index];
+            if (!source) return;
+            const next = frames[current.index + 1];
+            const movement = source.event.kind === "flow" ? source.event.data : undefined;
+            const minimum = movement?.kind === "light" ? movement.duration ?? 880 : 280;
+            const gap = next ? next.event.at - source.event.at : 0;
+            // Compress long gaps for viewing while keeping their recorded timeline offsets.
+            const hold = Math.min(1200, Math.max(minimum, gap));
+            const advance = Math.max(0, now - lastTick) * speed;
+            const fraction = Math.min(1, advance / Math.max(1, hold - spent.current));
+            const target = Math.max(current.elapsed, next ? next.event.at - first.event.at : total);
+            lastTick = now;
+
+            const updated = fraction === 1
+                ? { index: next ? current.index + 1 : current.index, elapsed: target, completed: !next }
+                : { ...current, elapsed: current.elapsed + (target - current.elapsed) * fraction };
+            spent.current = fraction === 1 ? 0 : spent.current + advance;
+            cursor.current = updated;
+            setPosition(updated);
+            if (updated.completed) setPlaying(false);
+            else animation = requestAnimationFrame(tick);
+        };
+        animation = requestAnimationFrame(tick);
+        return () => cancelAnimationFrame(animation);
+    }, [frames, playing, speed, total]);
+
+    useLayoutEffect(() => {
+        if (!frozen || !canvas.current || !still.current) return;
+        still.current.width = canvas.current.width;
+        still.current.height = canvas.current.height;
+        still.current.getContext("2d")?.drawImage(canvas.current, 0, 0);
+    }, [frozen]);
+
+    const seek = (next: ReelPosition) => {
+        previous.current = -1;
+        spent.current = 0;
+        cursor.current = next;
+        setPosition(next);
+        setSeekRevision((current) => current + 1);
+    };
     const toggle = () => {
-        if (done) setPosition({ index: 0, done: false });
+        if (!frame) return;
+        if (completed) seek(startPosition);
+        setFrozen(playing);
         setPlaying(!playing);
     };
-    const scrub = (next: number) => {
+    const scrub = (segment: StageSegment) => {
+        setFrozen(false);
         setPlaying(false);
-        setPosition({ index: next, done: false });
+        seek({ index: scrubIndex(frames, segment), elapsed: (segment.startMs + segment.endMs) / 2, completed: false });
     };
 
-    const current = segments[index]?.stage;
-    const passed = new Set(segments.slice(0, index).map((segment) => segment.stage));
+    const { fills, active } = reelProgress(segments, elapsed);
     const stage = summary?.stage ?? segments.at(-1)?.stage;
     const recordedFlow = frames.at(-1)?.snapshot.flowGraph;
     const stageName = recordedFlow ? segments.at(-1)?.label : stage ? stageLabels[stage] ?? stage : undefined;
-    const stages = recordedFlow ? [{ id: "idea", title: "Idea" }, ...recordedFlow.stages] : pipeline;
     const when = runMeta(run.status, stage ?? "", run.startedAt, Date.now()).split(" · ").at(-1);
     const markdown = summary?.customMarkdown ?? summary?.planMarkdown;
     const title = summary?.customMarkdown ? run.label : summary?.planMarkdown ? "Implementation plan" : summary?.summary.trim() || run.label;
     const request = summary?.request || run.label;
+    const current = frame ? segments[active ?? 0]?.label : undefined;
 
     return <article data-feature-id={run.id} className="min-w-0 space-y-3.5 rounded-2xl quiet-box p-4 sm:p-5">
         <header className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
@@ -488,41 +580,46 @@ function RunCard({ run, summary, project, query }: {
                 <p className={`line-clamp-2 wrap-anywhere text-[13px] ${muted}`} title={request}><Hi text={run.label} query={query} /></p>
             </div>
             <div className="sm:text-right">
-                <p className="font-mono text-sm font-semibold tabular-nums">{frames.length ? formatDuration(reelTotalMs(frames)) : "—"}</p>
+                <p className="font-mono text-sm font-semibold tabular-nums">{frames.length ? formatDuration(total) : "—"}</p>
                 <p className={`text-[11px] ${muted}`}>start to finish</p>
             </div>
         </header>
-        <div className="grid min-h-20 place-items-center rounded-xl quiet-box px-3.5 py-4">
-            {!segments.length ? <p className={`text-center text-[13px] ${muted}`} role={failed ? "alert" : "status"}>
-                {failed ? "Couldn’t load this replay." : replay ? "No usable snapshots were recorded for this run." : "Loading replay…"}
-            </p> : done ? <div className="max-w-lg space-y-1.5 text-center">
+        <div ref={host} className="relative grid h-56 w-full min-w-0 place-items-center overflow-hidden rounded-xl quiet-box sm:h-64">
+            {showCanvas && <canvas ref={canvas} className={`absolute inset-0 block h-full w-full pointer-events-none ${frozen ? "invisible" : ""}`} role="img" aria-label="Recorded stage canvas" />}
+            {frozen && <canvas ref={still} className="absolute inset-0 block h-full w-full pointer-events-none" role="img" aria-label="Paused recorded stage canvas" />}
+            {frame && <button type="button" onClick={toggle} aria-label={completed ? "Replay run" : playing ? "Pause replay" : "Play replay"} className="absolute inset-0 z-10 rounded-xl focus-visible:outline-2 focus-visible:-outline-offset-4" />}
+            {completed ? <div className="w-full max-w-lg space-y-1.5 px-5 text-center">
                 <p className={`font-mono text-[11px] ${muted}`}>You got</p>
                 <p className="line-clamp-3 wrap-anywhere text-[13px]">{summary?.summary.trim() ? <Hi text={summary.summary.trim()} query={query} /> : "No saved outcome summary."}</p>
                 <span className="inline-block rounded-full subtle-fill px-3 py-1 text-[11px]">{markdown && run.status === "ready" ? "Result saved" : run.status === "merged" ? "Merged" : "Not merged"}</span>
-            </div> : <ol className="flex flex-wrap items-center justify-center gap-1.5 font-mono text-[11px]" aria-label="Stage progression">
-                {stages.map(({ id, title: stageTitle }, position) => <li key={id} className="flex items-center gap-1.5">
-                    {position > 0 && <span aria-hidden="true" className={muted}>→</span>}
-                    <span aria-current={current === id ? "step" : undefined}
-                        className={`rounded-full border px-2.5 py-1 ${current === id ? "selected-fill font-semibold" : passed.has(id) ? "border-[var(--foreground)]/45" : `border-[var(--border)] ${muted}`}`}>
-                        {stageTitle}
-                    </span>
-                </li>)}
-            </ol>}
+            </div> : frame ? (
+                !playing && position === startPosition
+                    ? <span className="pointer-events-none z-10 rounded-full selected-fill px-4 py-2 text-sm font-semibold">▶ Play</span>
+                    : current && <span className="pointer-events-none absolute bottom-3 left-3 rounded-full bg-[var(--card)] px-3 py-1 font-mono text-xs">{current}</span>
+            ) : <p className={`px-3 text-center text-[13px] ${muted}`} role={failed ? "alert" : "status"}>
+                {failed ? "Couldn’t load this replay." : replay ? "No usable snapshots were recorded for this run." : "Loading replay…"}
+            </p>}
         </div>
         {segments.length > 0 && <div className="flex flex-wrap gap-1.5" aria-label="Replay stages">
-            {segments.map((segment, segmentIndex) => {
-                const active = !done && segmentIndex === index;
-                return <button key={segment.startIndex} type="button" onClick={() => scrub(segmentIndex)} aria-current={active ? "step" : undefined}
-                    className={`flex items-baseline gap-2 rounded-full quiet-box px-3 py-1 text-[11px] ${active ? "selected-fill" : ""}`}>
+            {segments.map((segment, segmentIndex) => (
+                <button key={segment.startIndex} type="button" onClick={() => scrub(segment)}
+                    aria-current={!completed && active === segmentIndex ? "step" : undefined}
+                    className={`relative flex max-w-full flex-wrap items-baseline gap-x-2 overflow-hidden rounded-full px-3 pt-1 pb-1.5 text-[11px] quiet-box ${!completed && active === segmentIndex ? "selected-fill" : ""}`}>
                     <span className="font-medium">{segment.label}</span>
                     <span className="font-mono tabular-nums opacity-75">{formatDuration(segment.endMs - segment.startMs)}</span>
-                </button>;
-            })}
+                    <span aria-hidden="true" className="pointer-events-none absolute bottom-0 left-0 h-0.5 bg-current opacity-60"
+                        style={{ width: `${(completed ? 1 : fills[segmentIndex] ?? 0) * 100}%` }} />
+                </button>
+            ))}
         </div>}
         <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
-            <button type="button" onClick={toggle} disabled={!segments.length} className={`${pill} selected-fill font-semibold`}>
-                {done ? "↻ Replay" : playing ? "❚❚ Pause" : "▶ Play"}
-            </button>
+            <div className="flex items-center gap-2">
+                <button type="button" onClick={toggle} disabled={!frame} className={`${pill} selected-fill font-semibold`}>
+                    {completed ? "↻ Replay" : playing ? "❚❚ Pause" : "▶ Play"}
+                </button>
+                <button type="button" onClick={() => setSpeed((value) => value === 1 ? 4 : 1)} aria-pressed={speed === 4} className={pill}>{speed}×</button>
+                {elapsed > 0 && <span className={`tabular-nums ${muted}`}>at {formatDuration(elapsed)}</span>}
+            </div>
             <span className={`tabular-nums ${muted}`}>Stage {formatTokens(run.stageTokens)} · Background {formatTokens(run.backgroundTokens)}</span>
         </div>
         {markdown && <details className="rounded-xl subtle-fill px-3 py-2">
