@@ -70,6 +70,8 @@ export interface Prototype {
     /** A self-contained HTML document, shown in a sandboxed iframe. */
     html: string;
     modelKey: string;
+    loved?: boolean;
+    loveNote?: string;
 }
 
 /** One interaction rule the Behavior stage asks you to pick, like v16's Escape rule. */
@@ -209,7 +211,7 @@ export type ModalView =
     | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; flows: FlowOption[]; error?: string }
     | { kind: "planReview"; markdown: string }
     | { kind: "customFlowReview"; title: string; markdown: string }
-    | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string; /** Models that failed and have no prototypes here. */ failedModels?: string[] }
+    | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string; pickedProtoId?: string; loveError?: string; /** Models that failed and have no prototypes here. */ failedModels?: string[] }
     | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
     | { kind: "behaviorAnswers"; specModel: string; protoName: string; items: BehaviorItem[] }
     | {
@@ -347,6 +349,7 @@ export type Action =
     | { type: "chooseProject" }
     /** `rejected`: cards you said No to (and didn't restore) before picking. */
     | { type: "pickPrototype"; id: string; rejected?: string[] }
+    | { type: "lovePrototype"; id: string; loved: boolean; note?: string }
     | { type: "lockBehavior"; optionId: string }
     | { type: "submitBehaviorAnswers"; answers: BehaviorAnswer[] }
     | { type: "pass" }
