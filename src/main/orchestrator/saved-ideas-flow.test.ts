@@ -176,7 +176,7 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
     const db = openDb(":memory:", path.resolve("drizzle"));
     try {
         db.insert(t.settings).values({ key: "onboarding.completedAt", value: 1 }).run();
-        const calls: { role: string; prompt: string; textOnly: boolean }[] = [];
+        const calls: { role: string; prompt: string; textOnly: boolean; modelKey: string }[] = [];
         const events: FlowEvent[] = [];
         let onClarification!: (id: string) => void;
         const clarificationShown = new Promise<string>((resolve) => { onClarification = resolve; });
@@ -212,6 +212,8 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
         const revised = await orch.proposeCustomFlow({ kind: "revise", draft, feedback: "Use a warmer tone" });
         expect(revised.description).toBe("Write warm website copy.");
         const approved = orch.approveCustomFlow(revised);
+        await orch.act({ type: "setCustomStageModels", flowId: approved.flowId, stageId: "draft", models: ["Sonnet"] });
+        await orch.act({ type: "setCustomStageModels", flowId: approved.flowId, stageId: "polish", models: ["Opus"] });
         await orch.act({ type: "savedIdeas.save", prompt: "Write copy for a bookstore" });
         await orch.act({ type: "savedIdeas.open", draft: "" });
         const list = orch.view().modal;
@@ -229,6 +231,7 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
         expect(orch.view()).toMatchObject({
             selectedFlowId: "plan-flesh-out", flowId: approved.flowId, flowGraph: { currentState: "waiting" },
         });
+        await orch.act({ type: "setCustomStageModels", flowId: approved.flowId, stageId: "polish", models: ["Sonnet"] });
         orch.dispose();
 
         const restarted = create();
@@ -243,6 +246,10 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
         expect(restarted.view().modal).toMatchObject({ kind: "customFlowReview", markdown: "Polished website copy" });
         expect(calls.map(({ role }) => role)).toEqual(["flow-architect", "flow-architect", "custom-flow:draft", "custom-flow:polish"]);
         expect(calls.at(-1)?.prompt).toContain("Mention used books");
+        expect(calls.filter(({ role }) => role.startsWith("custom-flow:")).map(({ modelKey }) => modelKey)).toEqual(["Sonnet", "Opus"]);
+        expect(restarted.view().flows.find(({ id }) => id === approved.flowId)?.stageModelPools).toEqual({
+            draft: ["Sonnet"], polish: ["Sonnet"],
+        });
         expect(calls.every(({ textOnly }) => textOnly)).toBe(true);
         await restarted.act({ type: "customFlow.finish" });
         const feature = db.select().from(t.features).get();

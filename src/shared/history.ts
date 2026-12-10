@@ -73,6 +73,7 @@ export interface ReplaySnapshot {
     iteration: number;
     stageConfigs: StageConfigs;
     designModels: string[];
+    designWinnerNodeId?: string | undefined;
     parallelNodes: TrackNode[];
     workerCandidates?: Record<WorkerTrack, string[]>;
     workflowSteps?: WorkflowStepView[];

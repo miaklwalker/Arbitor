@@ -20,6 +20,7 @@ const snapshotSchema = z.object({
     iteration: z.number().int().positive(),
     stageConfigs: z.object({ design: strings, spec: strings, verify: strings }),
     designModels: strings,
+    designWinnerNodeId: z.string().optional(),
     parallelNodes: z.array(z.object({ id: z.string(), label: z.string() })),
     workerCandidates: z.object({ test: strings, build: strings }).optional(),
     workflowSteps: z.array(z.object({

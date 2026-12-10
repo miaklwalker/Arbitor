@@ -10,6 +10,7 @@ import { RunHub } from "../agents/run-hub.ts";
 import type { AgentCall, AgentResult, AgentRuntime } from "../agents/runtime.ts";
 import { type Db, openDb } from "../db/client.ts";
 import * as t from "../db/schema.ts";
+import type { ModelRouter } from "./learning.ts";
 import { taskBranches } from "./branches.ts";
 import { Orchestrator } from "./orchestrator.ts";
 
@@ -68,7 +69,10 @@ interface Job {
 }
 
 /** A fake runtime that records every Build/Test job and which others were running alongside it. */
-function harness(over: (call: AgentCall<any>, jobs: Job[]) => Promise<AgentResult<any> | undefined> = async () => undefined) {
+function harness(
+    over: (call: AgentCall<any>, jobs: Job[]) => Promise<AgentResult<any> | undefined> = async () => undefined,
+    modelRouter?: ModelRouter,
+) {
     const jobs: Job[] = [];
     const running = new Set<string>();
     const flows: FlowEvent[] = [];
@@ -109,6 +113,7 @@ function harness(over: (call: AgentCall<any>, jobs: Job[]) => Promise<AgentResul
     const orch = new Orchestrator({
         db,
         runtime: { run: handler } as unknown as AgentRuntime,
+        ...(modelRouter ? { modelRouter } : {}),
         broker: new PermissionBroker(() => {}, () => {}),
         hub: new RunHub(() => {}),
         emitState: () => {},
@@ -127,6 +132,33 @@ async function runToSplit(orch: Orchestrator) {
     await orch.act({ type: "pickPrototype", id: protoId });
     await orch.act({ type: "lockBehavior", optionId: "opt0" });
 }
+
+it("takes only the weighted design slots and hands off from the selected model", async () => {
+    const started: string[] = [];
+    const router: ModelRouter = {
+        rank: ({ stage }, candidates) => stage === "design" ? [...candidates].reverse() : [...candidates],
+        record: () => {},
+    };
+    const { orch, flows } = harness(async ({ role, modelKey }) => {
+        if (role.startsWith("design:")) started.push(modelKey);
+        return undefined;
+    }, router);
+    await orch.init();
+    await orch.act({ type: "setStageModels", stage: "design", models: ["Opus", "Hydrogen", "Sonnet", "GPT-6.2 Sol"] });
+    await orch.act({ type: "setProviderEnabled", provider: "openai", enabled: false });
+    await orch.act({ type: "setDesignModelLimit", limit: 2 });
+    await orch.act({ type: "start", prompt: "Add API and UI" });
+    expect(started).toEqual(["Sonnet", "Hydrogen"]);
+    const arena = orch.view().modal;
+    if (arena?.kind !== "design") throw new Error("The design arena did not open.");
+    const winner = arena.prototypes.find(({ modelKey }) => modelKey === "Hydrogen");
+    if (!winner) throw new Error("Hydrogen did not generate a prototype.");
+    await orch.act({ type: "pickPrototype", id: winner.id });
+    expect(orch.view().designWinnerNodeId).toBe("d_hydrogen");
+    expect(flows).toContainEqual({ kind: "light", pairs: [{ from: "d_hydrogen", to: "s_hydrogen" }] });
+    await orch.act({ type: "setDesignModelLimit", limit: null });
+    expect(orch.view().designModelLimit).toBeNull();
+});
 
 describe("Build & Test runs the plan's parts through one Build and one Test worker", () => {
     it("starts exactly one Build job and one Test job for the first pass when the planner returns two non-overlapping tasks", async () => {

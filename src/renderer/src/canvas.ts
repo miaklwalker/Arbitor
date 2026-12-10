@@ -132,14 +132,14 @@ export class StageCanvas {
     private capsuleRects = new Map<string, { x: number; y: number; w: number; h: number }>();
     /** Faint TEST / BUILD captions over the two worker groups in Build & Test. */
     private trackHeadings: Array<{ label: string; ids: string[] }> = [];
-    hoveredStageKey: StageKey | null = null;
+    hoveredStageKey: string | null = null;
     hoveredNodeId: string | null = null;
 
     constructor(
         private readonly canvas: HTMLCanvasElement,
         host: HTMLElement,
         private readonly inputs: () => CanvasInputs,
-        private readonly onStageClick: (key: StageKey) => void,
+        private readonly onStageClick: (key: string) => void,
         private readonly onNodeClick: (nodeId: string) => void = () => {},
         private readonly onTargetsChange: () => void = () => {},
     ) {
@@ -178,6 +178,7 @@ export class StageCanvas {
         workflowSteps: readonly WorkflowStepView[] = [],
         workerCandidates?: Record<WorkerTrack, string[]>,
         flowGraph?: FlowCanvasView,
+        designWinnerNodeId?: string,
     ): void {
         const key = flowGraph?.key ?? null;
         if (key !== this.flowGraphKey) this.reset();
@@ -281,7 +282,9 @@ export class StageCanvas {
                 const fromStage = STAGES[index];
                 const toStage = STAGES[index + 1];
                 if (!fromStage || !toStage) continue;
-                const source = inStage(fromStage.key);
+                const source = inStage(fromStage.key).filter((node) =>
+                    fromStage.key !== "design" || !designWinnerNodeId || node.id === designWinnerNodeId,
+                );
                 const fromNodes = toStage.key === "verify" && source.length === 0 ? inStage("spec") : source;
                 for (const from of fromNodes) {
                     for (const to of inStage(toStage.key)) connect(from.id, to.id);
@@ -290,6 +293,12 @@ export class StageCanvas {
         }
         this.nodes = nodes;
         this.edges = edges;
+        if (designWinnerNodeId) {
+            const loserRoute = ({ from, to }: { from: string; to: string }) =>
+                from.startsWith("d_") && from !== designWinnerNodeId && to.startsWith("s_");
+            this.activeLights = this.activeLights.filter(({ edge }) => !loserRoute(edge));
+            this.pendingLights = this.pendingLights.filter(({ pair }) => !loserRoute(pair));
+        }
 
         // Flush any lights queued before their target nodes (e.g. parallelNodes) existed in the graph.
         if (this.pendingLights.length > 0) {
@@ -791,7 +800,7 @@ export class StageCanvas {
         // 1. Stage Names across top
         const columns = this.flowGraphKey === null
             ? STAGES.map(({ key, title, x }) => ({ title, x, active: stage === key || editingStageKey === key, hovered: this.hoveredStageKey === key }))
-            : this.flowColumns.map(({ id, title, x }) => ({ title, x, active: activeNodeIds.includes(id) || Boolean(waitingNodeIds?.includes(id)), hovered: false }));
+            : this.flowColumns.map(({ id, title, x }) => ({ title, x, active: activeNodeIds.includes(id) || Boolean(waitingNodeIds?.includes(id)), hovered: this.hoveredStageKey === id }));
         for (const { title, x, active, hovered } of columns) {
             ctx.font = active ? "600 12px ui-monospace, SFMono-Regular, monospace" : "400 12px ui-monospace, SFMono-Regular, monospace";
             ctx.textAlign = "center";
@@ -1056,15 +1065,17 @@ export class StageCanvas {
         this.raf = requestAnimationFrame(this.animationLoop);
     };
 
-    private hitTest(mx: number, my: number): { stage: StageKey | null; node: string | null } {
-        let stage: StageKey | null = null;
-        if (this.flowGraphKey === null && my <= 38) {
+    private hitTest(mx: number, my: number): { stage: string | null; node: string | null } {
+        let stage: string | null = null;
+        if (my <= 38) {
             let nearest = 44;
-            for (const st of STAGES) {
-                const distance = Math.abs(mx - st.x * this.cw);
+            const columns = this.flowGraphKey === null ? STAGES.map(({ key, x }) => ({ id: key, x }))
+                : this.flowColumns.filter(({ id }) => this.find(id)?.flowKind === "agent" && id.startsWith("custom-flow:"));
+            for (const column of columns) {
+                const distance = Math.abs(mx - column.x * this.cw);
                 if (distance < nearest) {
                     nearest = distance;
-                    stage = st.key;
+                    stage = column.id;
                 }
             }
         }

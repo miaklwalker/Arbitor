@@ -277,6 +277,9 @@ export interface ViewState {
     workerCandidates: Record<WorkerTrack, string[]>;
     models: { key: string; provider: Provider }[];
     disabledProviders: Provider[];
+    designModelLimit?: number | null;
+    designWinnerNodeId?: string;
+    activeSpecModel?: string;
     /** Design nodes taking part in this run (v16 `state.designModels`). */
     designModels: string[];
     parallelNodes: TrackNode[];
@@ -366,6 +369,8 @@ export type Action =
     | { type: "stop" }
     | { type: "retry" }
     | { type: "setProviderEnabled"; provider: Provider; enabled: boolean }
+    | { type: "setDesignModelLimit"; limit: number | null }
+    | { type: "setCustomStageModels"; flowId: string; stageId: string; models: string[] }
     | { type: "setWorkerModels"; track: WorkerTrack; models: string[] }
     | { type: "setStageModels"; stage: keyof StageConfigs; models: string[] }
     | { type: "onboarding.continue" }

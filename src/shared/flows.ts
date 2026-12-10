@@ -18,6 +18,7 @@ export interface FlowOption {
     label: string;
     description: string;
     stages?: readonly FlowCanvasStage[];
+    stageModelPools?: Record<string, string[]>;
 }
 
 export const PLAN_STAGES = [

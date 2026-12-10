@@ -35,6 +35,11 @@ const models: ModelInfo[] = [
 
 export const MODELS: readonly ModelInfo[] = models;
 
+/** Providers with a tool-free mode supported by the custom-flow executor. */
+export function customFlowModels(): readonly ModelInfo[] {
+    return MODELS.filter(({ provider }) => provider === "claude-code");
+}
+
 export function setCodexModels(catalog: readonly ModelInfo[]): void {
     if (!catalog.length) return;
     const firstCodexModel = models.findIndex((model) => model.provider === "openai");

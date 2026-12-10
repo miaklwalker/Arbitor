@@ -20,6 +20,7 @@ export class TopologyRecorder {
             iteration: view.iteration,
             stageConfigs: view.stageConfigs,
             designModels: view.designModels,
+            ...(view.designWinnerNodeId ? { designWinnerNodeId: view.designWinnerNodeId } : {}),
             parallelNodes: view.parallelNodes,
             workerCandidates: view.workerCandidates,
             workflowSteps: view.workflowSteps,

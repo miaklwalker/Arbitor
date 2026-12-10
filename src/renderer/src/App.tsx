@@ -1,8 +1,9 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { customFlowNodeId, type FlowOption } from "#shared/flows.ts";
 import type { CustomFlowAuthoring } from "#shared/custom-flows.ts";
 import type { HistoryWindow } from "#shared/history.ts";
 import type { Action, StageKey, ViewState } from "#shared/contract.ts";
-import { PROVIDER_LABELS, type Provider } from "#shared/models.ts";
+import { customFlowModels, PROVIDER_LABELS, type Provider } from "#shared/models.ts";
 import { AgentStreams } from "./agent-streams.tsx";
 import { type CanvasNodeTarget, STAGES, StageCanvas } from "./canvas.ts";
 import { HistoryPanel } from "./history-panel.tsx";
@@ -45,7 +46,14 @@ async function withFlowBridge<T>(call: () => Promise<T>): Promise<T> {
 }
 
 function syncCanvas(canvas: StageCanvas, view: ViewState, lit = view.lit): void {
-    canvas.buildGraph(view.stageConfigs, view.parallelNodes, lit, view.workflowSteps, view.workerCandidates, view.flowGraph);
+    const { stageConfigs, activeSpecModel } = view;
+    const participants = view.models.filter(({ key }) => view.designModels.includes(`d_${key.toLowerCase()}`)).map(({ key }) => key);
+    const configs = {
+        ...stageConfigs,
+        design: [...new Set([...stageConfigs.design, ...participants])],
+        spec: activeSpecModel ? [...new Set([...stageConfigs.spec, activeSpecModel])] : stageConfigs.spec,
+    };
+    canvas.buildGraph(configs, view.parallelNodes, lit, view.workflowSteps, view.workerCandidates, view.flowGraph, view.designWinnerNodeId);
 }
 
 export function App() {
@@ -63,6 +71,7 @@ export function App() {
     const [inspecting, setInspecting] = useState<string | null>(null);
     /** Set when inspecting a background job of a feature the view has already left (after Pass). */
     const [inspectFeature, setInspectFeature] = useState<string | null>(null);
+    const [flowModelEditor, setFlowModelEditor] = useState<{ flowId: string; stageId?: string } | null>(null);
     const [modelsOpen, setModelsOpen] = useState(false);
     const [flowEditOpen, setFlowEditOpen] = useState(false);
     /** Kept while closed so reopening resumes the draft; `key` names the flow it was seeded from. */
@@ -156,7 +165,17 @@ export function App() {
                     ...(v?.routeWeights ? { routeWeights: v.routeWeights } : {}),
                 };
             },
-            (key) => setEditingStageKey((cur) => (cur === key ? null : key)),
+            (key) => {
+                const v = latest.current.view;
+                if (key.startsWith("custom-flow:")) {
+                    setInspecting(null);
+                    const flowId = v?.flowId ?? v?.selectedFlowId;
+                    if (flowId) setFlowModelEditor({ flowId, stageId: key.slice("custom-flow:".length) });
+                    return;
+                }
+                const stage = STAGES.find((item) => item.key === key)?.key;
+                if (stage) setEditingStageKey((current) => current === stage ? null : stage);
+            },
             toggleInspect,
             () => setNodeTargets(stageCanvas.current?.interactiveTargets() ?? []),
         );
@@ -237,7 +256,7 @@ export function App() {
     }, [view]);
 
     useEffect(() => {
-        if (!inspecting || capturing || historyOpen || lovedOpen || creatingFlow || flowEditOpen) return;
+        if (!inspecting || capturing || historyOpen || lovedOpen || creatingFlow || flowEditOpen || flowModelEditor) return;
         const onKeyDown = (event: KeyboardEvent) => {
             if (event.key === "Escape") {
                 event.preventDefault();
@@ -246,7 +265,7 @@ export function App() {
         };
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
-    }, [inspecting, capturing, historyOpen, lovedOpen, creatingFlow, flowEditOpen]);
+    }, [inspecting, capturing, historyOpen, lovedOpen, creatingFlow, flowEditOpen, flowModelEditor]);
 
     // A new modal always shows itself (v16 showCenteredModal resets peeking).
     const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}` : "";
@@ -263,10 +282,14 @@ export function App() {
             setHistoryOpen(false);
             setLovedOpen(false);
             setCapturing(false);
+            setFlowModelEditor(null);
         }
     }, [interrupt]);
     if (!view) return null;
     const selectedFlow = view.flows?.find(({ id }) => id === view.selectedFlowId);
+    const activeCustomFlow = view.flows?.find(({ id }) => id === view.flowId && id.startsWith("custom:"));
+    const configurableFlow = activeCustomFlow ?? (selectedFlow?.id.startsWith("custom:") ? selectedFlow : undefined);
+    const editingFlow = view.flows?.find(({ id }) => id === flowModelEditor?.flowId);
     const hasModal = Boolean(view.modal || interrupt);
     const overlayHidden = !hasModal || peeking;
     const canExpand = !interrupt && (view.modal?.kind === "design" || view.modal?.kind === "spec" || view.modal?.kind === "review" || view.modal?.kind === "planReview" || view.modal?.kind === "customFlowReview");
@@ -436,6 +459,7 @@ export function App() {
                         <>
                             <span className={RULE_CLASS} aria-hidden="true" />
                             <div className={CLUSTER_CLASS}>
+                                {configurableFlow && <button type="button" onClick={() => setFlowModelEditor({ flowId: configurableFlow.id })} className={TOOL_CLASS}>Flow models</button>}
                                 <button type="button" onClick={() => { setLovedOpen(false); setCreatingFlow(true); }} className={TOOL_CLASS}>Create a flow</button>
                                 <button type="button" onClick={openFlowEdit} className={TOOL_CLASS}>Edit flow</button>
                                 <button type="button" onClick={() => { setLovedOpen(false); setCapturing(true); }} className={TOOL_CLASS}>Save idea</button>
@@ -579,6 +603,9 @@ export function App() {
                     openModels={() => setModelsOpen((open) => !open)}
                 />
             ) : null}
+            {flowModelEditor && editingFlow && !interrupt && <CustomFlowModels
+                flow={editingFlow} initialStageId={flowModelEditor.stageId} view={view} act={act} close={() => setFlowModelEditor(null)}
+            />}
             {modelsOpen && !onboarding ? <BackgroundModels view={view} act={act} close={() => setModelsOpen(false)} /> : null}
             {historyOpen && !interrupt && (
                 <HistoryPanel
@@ -622,6 +649,17 @@ function StageEditor({ stage, view, act, close }: { stage: StageKey; view: ViewS
                     {step.label} · {step.placement === "before" ? "before" : "after"} this stage{step.oneTime ? " · next run only" : ""}
                 </p>
             ))}
+            {stage === "design" && <label className="flex items-center justify-between gap-3">
+                <span>Max models per arena</span>
+                <select className="quiet-box rounded-md px-2 py-1"
+                    value={view.designModelLimit ?? "all"}
+                    onChange={(event) => act({ type: "setDesignModelLimit", limit: event.currentTarget.value === "all" ? null : Number(event.currentTarget.value) })}
+                >
+                    <option value="all">All candidates</option>
+                    {view.models.map(({ key }, index) => <option key={key} value={index + 1}>{index + 1}</option>)}
+                </select>
+            </label>}
+            {stage === "design" && <p className="text-[var(--muted-foreground)]">Arbiter uses routing weights to pick from the enabled candidates for the next run.</p>}
             {configurable && <StageModelPicker choices={view.models} models={models} set={set} />}
             {stage === "parallel" && (["build", "test"] as const).map((track) => (
                 <section key={track} className="space-y-2 border-t border-current/15 pt-3">
@@ -635,6 +673,43 @@ function StageEditor({ stage, view, act, close }: { stage: StageKey; view: ViewS
             ))}
         </section>
     );
+}
+
+function CustomFlowModels({ flow, initialStageId, view, act, close }: {
+    flow: FlowOption;
+    initialStageId?: string | undefined;
+    view: ViewState;
+    act: (action: Action) => void;
+    close: () => void;
+}) {
+    const dialog = useRef<HTMLDialogElement>(null);
+    const [stageId, setStageId] = useState(initialStageId ?? "");
+    const stageIds = Object.keys(flow.stageModelPools ?? {});
+    const selected = stageIds.includes(stageId) ? stageId : stageIds[0];
+    const eligible = new Set(customFlowModels().map(({ key }) => key));
+    const choices = view.models.filter(({ key }) => eligible.has(key));
+    const models = selected ? flow.stageModelPools?.[selected] ?? [] : [];
+    useEffect(() => { dialog.current?.showModal(); }, []);
+
+    return <dialog ref={dialog} aria-labelledby="flow-models-title"
+        className="modal-card m-auto w-[min(32rem,94vw)] rounded-xl p-5 text-sm backdrop:bg-black/50"
+        onCancel={(event) => { event.preventDefault(); close(); }}>
+        <div className="space-y-4">
+            <header className="flex items-center justify-between gap-3">
+                <h2 id="flow-models-title" className="font-medium">{flow.label} · Models</h2>
+                <button type="button" onClick={close} className="quiet-box rounded-full px-3 py-1 text-xs">Done</button>
+            </header>
+            {selected && <label className="flex items-center justify-between gap-3">
+                <span>Agent stage</span>
+                <select value={selected} onChange={(event) => setStageId(event.currentTarget.value)} className="quiet-box max-w-[75%] rounded-md px-2 py-1">
+                    {stageIds.map((id) => <option key={id} value={id}>{flow.stages?.find((stage) => stage.id === customFlowNodeId(id))?.title ?? id}</option>)}
+                </select>
+            </label>}
+            <p className="text-xs text-[var(--muted-foreground)]">Tool-free stages use Claude Code. Changes apply to the next run.</p>
+            {selected && <StageModelPicker choices={choices} models={models}
+                set={(models) => act({ type: "setCustomStageModels", flowId: flow.id, stageId: selected, models })} />}
+        </div>
+    </dialog>;
 }
 
 function StageModelPicker({ choices, models, set }: {
