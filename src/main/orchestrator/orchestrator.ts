@@ -52,6 +52,7 @@ const customAuthoringSchema = z.discriminatedUnion("kind", [
 ]);
 import { planDraftPrompt, planDraftSchema, planQuestionsSchema } from "./plan-flow.ts";
 import { featureBranch, taskBranches } from "./branches.ts";
+import { extractRequirements, reviewDurations } from "./review-brief.ts";
 import { resolveTargetNode, routeVerifyFindings, upstreamTargets } from "./return-targets.ts";
 
 const V16_CHIPS = ["Lighter spacing", "Simpler layout", "Show status badges", "More keyboard-driven"];
@@ -2658,8 +2659,19 @@ export class Orchestrator {
         // The real result runs beside the concept from the moment Review opens.
         if (!f.passed && this.previewFeature !== f.id) void this.startPreview(f);
         const proto = this.picked(f);
+        const firstLine = f.idea.trim().split(/\r?\n/, 1)[0]!.trim();
+        const runs = this.d.db
+            .select({ stage: t.stageRuns.stage, activeMs: t.stageRuns.activeMs })
+            .from(t.stageRuns)
+            .where(eq(t.stageRuns.featureId, f.id))
+            .all();
         this.modal = {
             kind: "review",
+            title: firstLine.length > 80 ? `${firstLine.slice(0, 79).trimEnd()}…` : firstLine,
+            request: f.idea,
+            requirements: extractRequirements(f.spec),
+            durations: reviewDurations(runs),
+            ...(f.specModel ? { specModel: f.specModel } : {}),
             diff: this.reviewDiff(f),
             protoName: proto.name,
             protoHtml: proto.html,
