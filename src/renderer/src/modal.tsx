@@ -1,12 +1,13 @@
 import { ResultView } from "./review-preview.tsx";
 import type { FlowOption } from "#shared/flows.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type SpecGapPrompt, type WorkflowStepView } from "#shared/contract.ts";
+import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type Prototype, type SpecGapPrompt, type WorkflowStepView } from "#shared/contract.ts";
 import { questionPreviewDocument } from "./question-preview.ts";
 import { splitPatch } from "./diff-view.ts";
 import { SavedIdeasCard } from "./saved-ideas.tsx";
 import { OnboardingCard } from "./onboarding.tsx";
 import { BehaviorAnswersCard } from "./behavior-answers-card.tsx";
+import { designStatusLine, shouldToggleLove } from "./prototype-love.ts";
 
 /**
  * v16's centered modal contents, as JSX. Markup and classes follow
@@ -205,15 +206,54 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow }: { selectedFlow?: 
 
 function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design" }>; act: Act }) {
     const [dismissed, setDismissed] = useState<string[]>([]);
-    const visible = modal.prototypes.filter((prototype) => !dismissed.includes(prototype.id));
-    const hiddenCount = modal.prototypes.length - visible.length;
+    const [drafts, setDrafts] = useState<Record<string, string>>({});
+    const [lastEditedId, setLastEditedId] = useState<string>();
+    const hoveredId = useRef<string | null>(null);
+    // A loved card stays visible until the server confirms the unlove.
+    const hiddenIds = dismissed.filter((id) => modal.prototypes.some((p) => p.id === id && !p.loved));
+    const visible = modal.prototypes.filter((p) => !hiddenIds.includes(p.id));
+    const errorId = visible.find(({ id }) => id === lastEditedId)?.id ?? visible[0]?.id;
+
+    function saveLove(prototype: Prototype, loved: boolean) {
+        const { id, loveNote } = prototype;
+        const draft = drafts[id];
+        setLastEditedId(id);
+        void act({ type: "lovePrototype", id, loved, ...(draft !== undefined && draft !== (loveNote ?? "") ? { note: draft } : {}) });
+    }
+
+    function toggleLove(prototype: Prototype) {
+        setDismissed((ids) => ids.filter((id) => id !== prototype.id));
+        saveLove(prototype, !prototype.loved);
+    }
+
+    useEffect(() => {
+        function isTextField(element: EventTarget | null): boolean {
+            return element instanceof Element &&
+                (!!element.closest("input, textarea") || (element instanceof HTMLElement && element.isContentEditable));
+        }
+
+        function onKeyDown(event: KeyboardEvent) {
+            const targetIsTextField = isTextField(event.target) || isTextField(document.activeElement);
+            if (event.defaultPrevented || event.repeat || event.isComposing ||
+                !shouldToggleLove({
+                    key: event.key, metaKey: event.metaKey, ctrlKey: event.ctrlKey, altKey: event.altKey, targetIsTextField,
+                }, hoveredId.current, hiddenIds)) return;
+            const prototype = visible.find(({ id }) => id === hoveredId.current);
+            if (!prototype) return;
+            event.preventDefault();
+            toggleLove(prototype);
+        }
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    });
+
     return (
         <div className="space-y-4">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <p className="text-xs font-mono text-[var(--muted-foreground)]">
-                    {visible.length} of {modal.prototypes.length} prototypes
-                </p>
-                {hiddenCount > 0 && <button type="button" className="rounded-full quiet-box px-3 py-1 text-xs font-mono" onClick={() => setDismissed([])}>Restore hidden ({hiddenCount})</button>}
+            <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs font-mono text-[var(--muted-foreground)]">
+                <p>Design · {modal.prototypes.length} {modal.prototypes.length === 1 ? "prototype" : "prototypes"}</p>
+                <p>L loves the card under your pointer</p>
+            </div>
+            {(modal.revisionFeedback || !!modal.failedModels?.length) && <div className="flex flex-wrap items-baseline gap-2">
                 {modal.revisionFeedback ? (
                     <span className="text-xs font-mono px-2.5 py-1 rounded-full quiet-box text-[var(--foreground)]">revision: "{modal.revisionFeedback}"</span>
                 ) : null}
@@ -222,34 +262,71 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                         {modal.failedModels.join(", ")} failed; showing the other models' prototypes
                     </span>
                 ) : null}
-            </div>
+            </div>}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                 {visible.map((p) => (
-                    <div key={p.id} className="rounded-xl p-4 quiet-box flex flex-col justify-between space-y-3.5">
+                    <div key={p.id} data-loved={!!p.loved}
+                        onMouseEnter={() => { hoveredId.current = p.id; }}
+                        onMouseLeave={() => { if (hoveredId.current === p.id) hoveredId.current = null; }}
+                        className="design-prototype min-w-0 rounded-xl p-4 quiet-box flex flex-col gap-3.5">
                         <div className="space-y-2.5">
                             <div className="flex items-center justify-between text-xs">
                                 <span className="font-medium">{p.name}</span>
                                 <span className="font-mono text-[var(--muted-foreground)]">{p.tag}</span>
                             </div>
-                            <p className="text-xs text-[var(--muted-foreground)]">{p.pitch}</p>
+                            <p className="truncate text-xs text-[var(--muted-foreground)]" title={p.pitch}>{p.pitch}</p>
                             <div className="rounded-lg subtle-fill p-3 min-h-[116px] flex flex-col justify-center">
                                 <Mockup html={p.html} title={p.name} className="h-[clamp(12rem,28vh,18rem)]" />
                             </div>
                         </div>
-                        <div className="flex gap-2">
-                            <button type="button" aria-label={`No, hide ${p.name}`} onClick={() => setDismissed((ids) => [...ids, p.id])} className="rounded-lg quiet-box px-3 py-1.5 text-xs font-mono">
+                        {p.loved && <input
+                            type="text"
+                            aria-label={`What do you love about ${p.name}?`}
+                            placeholder="What do you love? (optional)"
+                            value={drafts[p.id] ?? p.loveNote ?? ""}
+                            onChange={(event) => {
+                                const note = event.currentTarget.value;
+                                setDrafts((current) => ({ ...current, [p.id]: note }));
+                            }}
+                            onBlur={(event) => {
+                                if (event.currentTarget.value !== (p.loveNote ?? "")) saveLove(p, true);
+                            }}
+                            onKeyDown={(event) => {
+                                if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur();
+                            }}
+                            className="design-love-note w-full py-1.5 text-xs"
+                        />}
+                        <div className="mt-auto flex gap-2">
+                            <button type="button" aria-label={`No, hide ${p.name}`} disabled={p.id === modal.pickedProtoId}
+                                onClick={() => {
+                                    hoveredId.current = null;
+                                    setDismissed((ids) => ids.includes(p.id) ? ids : [...ids, p.id]);
+                                    if (p.loved) saveLove(p, false);
+                                }}
+                                className="rounded-lg quiet-box px-3 py-1.5 text-xs font-mono disabled:opacity-50">
                                 No
+                            </button>
+                            <button type="button" aria-pressed={!!p.loved} onClick={() => toggleLove(p)}
+                                className="design-love-button rounded-lg quiet-box px-3 py-1.5 text-xs font-mono">
+                                {p.loved ? "♥ Loved" : "♡ Love"}
                             </button>
                             <button
                                 type="button"
-                                onClick={() => act({ type: "pickPrototype", id: p.id, ...(dismissed.length ? { rejected: dismissed } : {}) })}
-                                className="w-full py-1.5 rounded-lg quiet-box text-xs font-mono hover:bg-[var(--foreground)] hover:text-[var(--background)] transition"
+                                disabled={!!modal.pickedProtoId}
+                                onClick={() => act({ type: "pickPrototype", id: p.id, ...(hiddenIds.length ? { rejected: hiddenIds } : {}) })}
+                                className="flex-1 whitespace-nowrap px-2 py-1.5 rounded-lg quiet-box text-xs font-mono enabled:hover:bg-[var(--foreground)] enabled:hover:text-[var(--background)] disabled:opacity-50 transition"
                             >
                                 Select {p.tag} →
                             </button>
                         </div>
+                        {modal.loveError && p.id === errorId && <p role="alert" className="text-xs">{modal.loveError}</p>}
                     </div>
                 ))}
+            </div>
+            {modal.loveError && !errorId && <p role="alert" className="text-xs">{modal.loveError}</p>}
+            <div className="hairline-t flex flex-wrap items-center gap-3 pt-3 text-xs font-mono text-[var(--muted-foreground)]">
+                <p role="status">{designStatusLine({ prototypes: modal.prototypes, hiddenIds, pickedId: modal.pickedProtoId })}</p>
+                {hiddenIds.length > 0 && <button type="button" className="rounded-full quiet-box px-3 py-1" onClick={() => setDismissed([])}>Restore</button>}
             </div>
         </div>
     );
