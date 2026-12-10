@@ -345,7 +345,8 @@ export interface AgentRunRef {
 /** Ask the canvas to send wisps along edges (v16 `sendLight`), or loop back (return arc). */
 export type FlowEvent =
     | { kind: "light"; pairs: Array<{ from: string; to: string }>; duration?: number }
-    | { kind: "return" }
+    /** The whole run goes back from one column to an earlier one (recordings before this name none: Review to Design). */
+    | { kind: "return"; from?: string; to?: string }
     /** Animate a return from a stage node to one or more earlier nodes. */
     | { kind: "sendBack"; from: string; to: string[]; rewindTo?: LoopBackTarget }
     | { kind: "reset" };

@@ -2976,7 +2976,7 @@ export class Orchestrator {
         }
 
         // Emit while the old nodes are still on the canvas.
-        if (source === "review" && target === "design") this.d.emitFlow({ kind: "return" });
+        if (source === "review" && target === "design") this.d.emitFlow({ kind: "return", from: "review", to: "design" });
         else this.d.emitFlow({
             kind: "sendBack",
             from: source === "spec" ? specNode : source === "verify" ? verifierNode : source === "parallel" ? SPLIT_NODE : "review",

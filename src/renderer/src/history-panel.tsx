@@ -2,6 +2,8 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type R
 import { META_ROLE_LABELS } from "#shared/contract.ts";
 import type { FeatureHistoryEntry, FeatureRunSummary, HistoryOverview, HistoryWindow, ModelOutcomeStats, ReplaySnapshot, RunReplay } from "#shared/history.ts";
 import { StageCanvas } from "./canvas.ts";
+import { definitionCanvasFlow } from "./canvas-flow.ts";
+import { mainCanvasFlow, returnColumns } from "./main-flow-canvas.ts";
 import { formatTokens, highlightParts, matchesQuery, sharePercent, sumBy } from "./history-studio.ts";
 import { formatDuration } from "./run-duration.ts";
 import { buildReelFrames, reelProgress, reelStageLabels, reelTotalMs, runMeta, scrubIndex, stageSegments, type StageSegment } from "./run-reel.ts";
@@ -470,8 +472,7 @@ function RunCard({ run, summary, project, query }: {
             const held = snapshot && /\b(awaiting|waiting|paused|clarification|permission)\b/i.test(snapshot.status);
             const workflowIds = snapshot?.workflowSteps?.filter((step) => step.status === "active").map((step) => step.id) ?? [];
             return {
-                stage: snapshot?.stage ?? "idea", designModels: snapshot?.designModels ?? [],
-                editingStageKey: null, selectedNodeId: null, activeNodeIds: [], verifyLabel: null,
+                editingStageKey: null, selectedNodeId: null, activeNodeIds: [],
                 waitingNodeIds: held ? [...snapshot.lit, ...workflowIds] : latest.current?.playing ? [] : workflowIds,
             };
         }, () => {});
@@ -487,16 +488,16 @@ function RunCard({ run, summary, project, query }: {
         previous.current = index;
         if (!adjacent || event.kind === "snapshot" || event.data.kind === "reset") {
             instance.reset();
-            instance.buildGraph(
-                snapshot.stageConfigs, snapshot.parallelNodes,
-                event.kind === "flow" && event.data.kind === "reset" ? ["idea"] : snapshot.lit,
-                snapshot.workflowSteps, snapshot.workerCandidates, snapshot.flowGraph, snapshot.designWinnerNodeId,
-            );
+            const lit = event.kind === "flow" && event.data.kind === "reset" ? ["idea"] : snapshot.lit;
+            instance.setFlow(snapshot.flowGraph ? definitionCanvasFlow(snapshot.flowGraph) : mainCanvasFlow(snapshot, lit));
         }
         if (!adjacent || event.kind !== "flow") return;
         const movement = event.data;
         if (movement.kind === "light") instance.sendLight(movement.pairs, null, Math.max(90, (movement.duration ?? 880) / (latest.current?.speed ?? 1)));
-        if (movement.kind === "return") instance.returnToDesign(snapshot.designModels, () => {});
+        if (movement.kind === "return") {
+            const { from, to } = returnColumns(movement);
+            instance.returnTo(from, to, () => {});
+        }
         if (movement.kind === "sendBack") instance.sendBack(movement.from, movement.to, movement.rewindTo);
     }, [frame, index, seekRevision, showCanvas]);
 

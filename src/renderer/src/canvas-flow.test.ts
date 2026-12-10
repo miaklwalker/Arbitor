@@ -1,0 +1,88 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { DEFAULT_STAGE_CONFIGS } from "#shared/models.ts";
+import { StageCanvas } from "./canvas.ts";
+import { type CanvasFlow, definitionCanvasFlow } from "./canvas-flow.ts";
+import { mainCanvasFlow } from "./main-flow-canvas.ts";
+
+afterEach(() => vi.unstubAllGlobals());
+
+function withCanvas(test: (canvas: StageCanvas, edges: () => string[]) => void): void {
+    const ctx = { canvas: {}, setTransform: vi.fn() };
+    const element = {
+        getContext: () => ctx,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        getBoundingClientRect: () => ({ width: 1000, height: 540 }),
+    } as unknown as HTMLCanvasElement;
+    vi.stubGlobal("document", { createElement: () => element });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    vi.stubGlobal("requestAnimationFrame", () => 1);
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    const canvas = new StageCanvas(element, element, () => ({ editingStageKey: null, selectedNodeId: null, activeNodeIds: [] }), vi.fn());
+    const edges = () => (canvas as unknown as { edges: { from: string; to: string }[] }).edges.map(({ from, to }) => `${from}>${to}`);
+    try {
+        test(canvas, edges);
+    } finally {
+        canvas.destroy();
+    }
+}
+
+const idleMain = () => mainCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] });
+
+it("draws a stage inserted into the main flow like any other: wired between its neighbours", () => {
+    const main = idleMain();
+    const at = main.columns.findIndex(({ id }) => id === "review");
+    const suggested: CanvasFlow = {
+        ...main,
+        columns: [...main.columns.slice(0, at), { id: "security", title: "Security", editable: true, nodes: [{ id: "sec@Opus", label: "Opus", target: "security" }] }, ...main.columns.slice(at)],
+    };
+    withCanvas((canvas, edges) => {
+        canvas.setFlow(suggested);
+        expect(edges()).toContain("v_opus>sec@Opus");
+        expect(edges()).toContain("sec@Opus>review");
+        expect(edges()).not.toContain("v_opus>review");
+        const titles = (canvas as unknown as { columns: { title: string }[] }).columns.map(({ title }) => title);
+        expect(titles).toEqual(["Idea", "Design", "Behavior", "Build & Test", "Verify", "Security", "Review"]);
+    });
+});
+
+it("passes over a column with no nodes yet, as Verify follows Behavior before any worker exists", () => {
+    const flow = mainCanvasFlow({ stage: "spec", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"], workerCandidates: { build: [], test: [] } });
+    withCanvas((canvas, edges) => {
+        canvas.setFlow(flow);
+        expect(edges().filter((edge) => edge.endsWith(">v_opus"))).toEqual(DEFAULT_STAGE_CONFIGS.spec.map((m) => `s_${m.toLowerCase()}>v_opus`));
+    });
+});
+
+it("attaches side steps to any flow's column, not only the main flow's", () => {
+    const flow = definitionCanvasFlow({
+        key: "run", title: "Notes", completedIds: [],
+        stages: [{ id: "custom-flow:a", title: "Draft", kind: "agent", models: ["Opus"] }],
+    });
+    const draft = flow.columns[1];
+    if (!draft) throw new Error("no column");
+    draft.steps = [{ id: "step-1", label: "Tone check", stage: "spec", placement: "after", status: "planned" }];
+    withCanvas((canvas, edges) => {
+        canvas.setFlow(flow);
+        const nodes = (canvas as unknown as { nodes: { id: string; column: string }[] }).nodes;
+        expect(nodes.find(({ id }) => id === "step-1")?.column).toBe("custom-flow:a");
+        expect(edges()).toEqual(["idea>custom-flow:a@Opus"]);
+    });
+});
+
+it("lights only the model a definition flow's run picked, and only names its stages editable when they are custom", () => {
+    const flow = definitionCanvasFlow({
+        key: "run", title: "Plan", completedIds: ["custom-flow:a"], currentId: "plan:review", currentState: "waiting",
+        stageModels: { "custom-flow:a": "Sonnet" },
+        stages: [
+            { id: "custom-flow:a", title: "Research", kind: "agent", models: ["Opus", "Sonnet"] },
+            { id: "plan:review", title: "Review", kind: "user" },
+        ],
+    });
+    expect(flow.reached).toContain("custom-flow:a@Sonnet");
+    expect(flow.reached).not.toContain("custom-flow:a@Opus");
+    expect(flow.current).toBe("plan:review");
+    expect(flow.columns.map(({ editable }) => editable)).toEqual([false, true, false]);
+    expect(flow.columns[2]?.nodes?.[0]?.caption).toEqual({ idle: "Your input", waiting: "Waiting for you" });
+});

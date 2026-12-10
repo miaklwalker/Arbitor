@@ -4,13 +4,14 @@ import type { HistoryWindow } from "#shared/history.ts";
 import type { Action, StageKey, ViewState } from "#shared/contract.ts";
 import { customFlowModels, PROVIDER_LABELS, type Provider } from "#shared/models.ts";
 import { AgentStreams } from "./agent-streams.tsx";
-import { type CanvasNodeTarget, STAGES, StageCanvas } from "./canvas.ts";
+import { type CanvasNodeTarget, StageCanvas } from "./canvas.ts";
+import { type CanvasFlow, definitionCanvasFlow } from "./canvas-flow.ts";
+import { MAIN_FLOW_STAGES as STAGES, mainCanvasFlow, returnColumns } from "./main-flow-canvas.ts";
 import { HistoryPanel } from "./history-panel.tsx";
 import { LovedView } from "./loved-view.tsx";
 import { RunInspector } from "./inspector.tsx";
 import { activeNodeIds, type NodeTimerState, reconcileNodeTimers, waitingNodeIds } from "./active-nodes.ts";
 import { formatDuration, heldElapsedMs } from "./run-duration.ts";
-import { verifyLabel } from "./verify-view.ts";
 import { BackgroundBar, BackgroundModels } from "./background-bar.tsx";
 import { activeBackgroundJobs } from "./background-runs.ts";
 import { isWide, ModalBody } from "./modal.tsx";
@@ -69,7 +70,9 @@ async function withFlowBridge<T>(call: () => Promise<T>): Promise<T> {
     }
 }
 
-function syncCanvas(canvas: StageCanvas, view: ViewState, lit = view.lit): void {
+/** The flow the canvas draws for this view: a definition flow's stages, or the UI Build run. */
+function canvasFlow(view: ViewState, lit = view.lit): CanvasFlow {
+    if (view.flowGraph) return definitionCanvasFlow(view.flowGraph);
     const { stageConfigs, activeSpecModel } = view;
     const participants = view.models.filter(({ key }) => view.designModels.includes(`d_${key.toLowerCase()}`)).map(({ key }) => key);
     const configs = {
@@ -77,7 +80,11 @@ function syncCanvas(canvas: StageCanvas, view: ViewState, lit = view.lit): void 
         design: [...new Set([...stageConfigs.design, ...participants])],
         spec: activeSpecModel ? [...new Set([...stageConfigs.spec, activeSpecModel])] : stageConfigs.spec,
     };
-    canvas.buildGraph(configs, view.parallelNodes, lit, view.workflowSteps, view.workerCandidates, view.flowGraph, view.designWinnerNodeId);
+    return mainCanvasFlow({ ...view, stageConfigs: configs }, lit);
+}
+
+function syncCanvas(canvas: StageCanvas, view: ViewState, lit = view.lit): void {
+    canvas.setFlow(canvasFlow(view, lit));
 }
 
 interface RunClockState {
@@ -381,14 +388,11 @@ export function App() {
             () => {
                 const v = latest.current.view;
                 return {
-                    stage: v?.stage ?? "idea",
                     editingStageKey: latest.current.editing,
-                    designModels: v?.designModels ?? [],
                     selectedNodeId: latest.current.inspecting,
                     activeNodeIds: v ? activeNodeIds(v) : [],
                     waitingNodeIds: v ? waitingNodeIds(v) : [],
                     nodeElapsed: latest.current.nodeElapsed,
-                    verifyLabel: verifyLabel(v?.verify),
                     ...(v?.routeWeights ? { routeWeights: v.routeWeights } : {}),
                 };
             },
@@ -400,8 +404,7 @@ export function App() {
                     setEditingStageKey((current) => current === key ? null : key);
                     return;
                 }
-                const stage = STAGES.find((item) => item.key === key)?.key;
-                if (stage) setEditingStageKey((current) => current === stage ? null : stage);
+                if (isStageKey(key)) setEditingStageKey((current) => current === key ? null : key);
             },
             toggleInspect,
             () => setNodeTargets(stageCanvas.current?.interactiveTargets() ?? []),
@@ -413,7 +416,8 @@ export function App() {
                 if (v) syncCanvas(sc, v);
                 sc.sendLight(event.pairs, null, event.duration);
             } else if (event.kind === "return") {
-                sc.returnToDesign(v?.designModels ?? [], () => {});
+                const { from, to } = returnColumns(event);
+                sc.returnTo(from, to, () => {});
             } else if (event.kind === "sendBack") {
                 sc.sendBack(event.from, event.to, event.rewindTo);
             } else {
