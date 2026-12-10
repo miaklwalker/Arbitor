@@ -325,7 +325,9 @@ export function App() {
 
             {/* Full-Viewport Neural Stage Canvas */}
             <div ref={hostRef} className="relative flex-1 w-full min-h-[480px]">
-                <canvas ref={canvasRef} className="w-full h-full block" />
+                {/* Filling the host absolutely: an in-flow canvas sized to its own 2:1 default, so on wide
+                    windows the network ran taller than the screen and sat low (or high on narrow ones). */}
+                <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block" />
                 <div className="pointer-events-none absolute inset-0" aria-hidden={!overlayHidden}>
                     {nodeTargets.map((target) => {
                         const isSelected = inspecting === target.id;
