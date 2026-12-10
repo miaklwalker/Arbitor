@@ -1601,8 +1601,10 @@ export class Orchestrator {
         const testDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-test`, task.testBranch, base);
         if (task.fixFeedback && (task.fixFeedback.code || task.fixFeedback.test)) {
             const { code, test } = task.fixFeedback;
+            const unchanged = await this.runTargetedTracks(f, task, buildDir, testDir, code, test, signal);
+            if (signal.aborted) return;
+            if (unchanged) throw new Error(`The fix for "${task.title}" produced no changes in its assigned worktree.`);
             delete task.fixFeedback;
-            await this.runTargetedTracks(f, task, buildDir, testDir, code, test, signal);
         } else {
             await Promise.all([this.runBuild(f, task, buildDir, f.buildFeedback, signal), this.runTests(f, task, testDir, f.buildFeedback, signal)]);
         }
@@ -1615,20 +1617,19 @@ export class Orchestrator {
     }
 
     /**
-     * Hands the next part to the same two workers: it stacks on the part
-     * verified before it and continues that part's Build and Test sessions.
+     * Stack the next part on the previous verified branch and keep the model
+     * choices. A provider session belongs to the worktree where it started.
      */
     private async preparePart(f: Checkpoint, task: TaskState): Promise<void> {
         const index = f.tasks.indexOf(task);
         const prev = f.tasks.slice(0, index).reverse().find((x) => x.status === "done");
         if (prev) {
             task.base ??= await gitOps.git(f.repo, ["rev-parse", prev.verifyBranch]);
-            if (task.buildModel !== prev.buildModel) delete task.buildSession;
-            if (task.testModel !== prev.testModel) delete task.testSession;
+            // Older checkpoints could inherit the previous part's session.
+            if (task.buildModel !== prev.buildModel || task.buildSession === prev.buildSession) delete task.buildSession;
+            if (task.testModel !== prev.testModel || task.testSession === prev.testSession) delete task.testSession;
             task.buildModel = prev.buildModel;
             task.testModel = prev.testModel;
-            if (!task.buildSession && prev.buildSession) task.buildSession = prev.buildSession;
-            if (!task.testSession && prev.testSession) task.testSession = prev.testSession;
         }
         if (f.tasks.length > 1) this.working(`parallel clean-room · part ${index + 1} of ${f.tasks.length} · ${task.title}`);
         if (prev && !task.rounds?.length) {
@@ -1735,15 +1736,14 @@ export class Orchestrator {
                 f.spec = `${f.spec}\n\n## Clarification\n${answer}`;
                 loop = 0;
                 const told = `The verifier's findings were:\n${verdict.findings.map((x) => `- (${x.fault}) ${x.note}`).join("\n")}\n\nYour last attempt changed nothing. The developer says: ${answer}`;
-                await this.runTargetedTracks(
-                    f,
-                    task,
-                    buildDir,
-                    testDir,
-                    task.fixing.includes("code") ? told : undefined,
-                    task.fixing.includes("test") ? told : undefined,
-                    signal,
-                );
+                const retryCode = task.fixing.includes("code") ? told : undefined;
+                const retryTest = task.fixing.includes("test") ? told : undefined;
+                const stillUnchanged = await this.runTargetedTracks(f, task, buildDir, testDir, retryCode, retryTest, signal);
+                if (signal.aborted) return;
+                if (stillUnchanged) {
+                    task.fixFeedback = { ...(retryCode ? { code: retryCode } : {}), ...(retryTest ? { test: retryTest } : {}) };
+                    throw new Error(`The fix for "${task.title}" still produced no changes in its assigned worktree. Retry will rerun the fix before spending another verifier pass.`);
+                }
             }
         }
     }
@@ -1802,7 +1802,7 @@ export class Orchestrator {
     private workerRoutes(f: Checkpoint, track: WorkerTrack, current: string, hasSession: boolean): [string, ...string[]] {
         const pool = this.runWorkerModels(f)[track] ?? [current, ...fallbacksFor(current)];
         const ranked = this.rankModels(f, track, pool);
-        const preferred = ranked.includes(current) && (hasSession || !this.d.modelRouter) ? current : ranked[0] ?? current;
+        const preferred = ranked.includes(current) && (f.sequential || hasSession || !this.d.modelRouter) ? current : ranked[0] ?? current;
         return [preferred, ...ranked.filter((key) => key !== preferred)];
     }
 

@@ -152,14 +152,16 @@ describe("Build & Test runs the plan's parts through one Build and one Test work
         for (const scope of ["src/api.test.ts", "src/ui.test.tsx", "export const api: number", "export const ui: string"]) expect(test1.prompt).toContain(scope);
         expect(test1.prompt).not.toContain("files: src/ui.tsx");
 
-        // Part 2 runs only after part 1, on the same two models, continuing their sessions.
+        // Part 2 keeps the model choices but starts sessions in its own worktrees.
         const build2 = watchedJobs.find((j) => j.role === "build:t2")!;
         const test2 = watchedJobs.find((j) => j.role === "test:t2")!;
         expect(watchedJobs.indexOf(build2)).toBeGreaterThan(watchedJobs.indexOf(build1));
         expect(build2.modelKey).toBe(build1.modelKey);
         expect(test2.modelKey).toBe(test1.modelKey);
-        expect(build2.resumeSessionId).toBeTruthy();
-        expect(test2.resumeSessionId).toBeTruthy();
+        expect(build2.cwd).not.toBe(build1.cwd);
+        expect(test2.cwd).not.toBe(test1.cwd);
+        expect(build2.resumeSessionId).toBeUndefined();
+        expect(test2.resumeSessionId).toBeUndefined();
         expect(new Set(watchedJobs.filter((j) => j.role.startsWith("build:")).map((j) => j.modelKey)).size).toBe(1);
         expect(new Set(watchedJobs.filter((j) => j.role.startsWith("test:")).map((j) => j.modelKey)).size).toBe(1);
 
