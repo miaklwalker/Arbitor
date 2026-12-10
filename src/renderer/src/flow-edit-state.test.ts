@@ -57,6 +57,9 @@ describe("flow edit targeting and composition", () => {
             mode: "suggest",
             status: "Run #48",
             split: null,
+            removal: [],
+            history: [],
+            removalMessage: "",
         });
         expect(findNode(state, "test")).toEqual(columns[1]![1]!);
         expect(findNode(state, "missing")).toBeUndefined();
@@ -186,7 +189,7 @@ describe("parallel proposals and diff mode", () => {
         expect(accepted.status.trim()).not.toBe("");
         expect(accepted.status).not.toBe(compared.status);
         expect(accepted.columns).toEqual(compared.columns.map((column) => column.map((node) =>
-            node.proposed ? { ...node, proposed: false, subtitle: "Parallel Agent" } : node,
+            node.proposed ? { ...node, proposed: false, subtitle: "Added ∥ agent" } : node,
         )));
         expect(compared.mode).toBe("diff");
         expect(compared.columns.flat().filter((node) => node.proposed)).toHaveLength(3);
