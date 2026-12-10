@@ -4,6 +4,8 @@ export interface FlowCanvasStage {
     kind: "agent" | "user";
     /** Candidate models of an agent stage, drawn stacked in its column like Design's. */
     models?: readonly string[] | undefined;
+    /** What the stage does, for its stage card: an agent's role and instructions, or your question. */
+    detail?: string | undefined;
 }
 
 export interface FlowCanvasView {

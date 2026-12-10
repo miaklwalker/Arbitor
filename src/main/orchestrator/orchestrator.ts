@@ -34,7 +34,7 @@ import { createChallengerPromptCandidate, gardenerPrompt, gardenerProposalSchema
 import { assignPrompt, baselinePrompt, evaluateExperiment, gardenerDue, tunableStages, withPromptExperiment, type PromptExperiments, type TunableStage } from "./prompt-experiments.ts";
 import * as P from "./prompts.ts";
 import { customFlowNodeId, FLOWS, flowDefinition, PLAN_STAGES, type FlowCanvasStage, type FlowCanvasView, type FlowOption } from "#shared/flows.ts";
-import type { CustomFlowRun, CustomFlowVersion, FlowArchitectReply, FlowEditSource } from "#shared/custom-flows.ts";
+import type { CustomFlowRun, CustomFlowStage, CustomFlowVersion, FlowArchitectReply, FlowEditSource } from "#shared/custom-flows.ts";
 import { PLAN_EDIT_DRAFT, UI_BUILD_SEED_DRAFT } from "./flow-edit-sources.ts";
 import {
     createCustomFlowRunner, createCustomFlowStore, customFlowDraftSchema, CUSTOM_FLOW_LIMITS, finalMarkdown, flowQuestionCardSchema,
@@ -65,7 +65,6 @@ import { featureBranch, taskBranches } from "./branches.ts";
 import { extractRequirements, reviewDurations } from "./review-brief.ts";
 import { resolveTargetNode, routeVerifyFindings, upstreamTargets } from "./return-targets.ts";
 
-const V16_CHIPS = ["Lighter spacing", "Simpler layout", "Show status badges", "More keyboard-driven"];
 const MAX_VERIFY_LOOPS = 3;
 type BehaviorAnswersView = Extract<ModalView, { kind: "behaviorAnswers" }>;
 type BehaviorAnswers = Extract<Action, { type: "submitBehaviorAnswers" }>["answers"];
@@ -510,10 +509,15 @@ export class Orchestrator {
         return undefined;
     }
 
-    private customFlowStages(stages: readonly FlowCanvasStage[], pools: Record<string, readonly string[]> = {}): FlowCanvasStage[] {
-        return stages.map(({ id, title, kind }) => {
+    private customFlowStages(stages: readonly CustomFlowStage[], pools: Record<string, readonly string[]> = {}): FlowCanvasStage[] {
+        return stages.map((stage) => {
+            const { id, title, kind } = stage;
             const models = kind === "agent" ? pools[id] : undefined;
-            return { id: customFlowNodeId(id), title, kind, ...(models?.length ? { models: [...models] } : {}) };
+            const detail = stage.kind === "agent" ? `${stage.role}: ${stage.instructions}` : stage.question;
+            return {
+                id: customFlowNodeId(id), title, kind, detail: detail.length > 600 ? `${detail.slice(0, 599)}…` : detail,
+                ...(models?.length ? { models: [...models] } : {}),
+            };
         });
     }
 
@@ -1272,7 +1276,7 @@ export class Orchestrator {
                 writeScope: { patterns: [], outside: "deny" as const },
             };
             if (!plan.questions) {
-                const result = await this.routed("Opus", fallbacksFor("Opus"), (key) => this.d.runtime.run({
+                const result = await this.routed("Opus", fallbacksFor("Opus"), (key) => this.recordedRun(f, "plan", {
                     ...call, role: "plan:clarify", modelKey: key, label: `${key} · plan clarification`, schema: planQuestionsSchema,
                     system: "Identify only the decisions that materially change the implementation plan. Ask two to five concise questions if clarification is needed. Return an empty list if you can proceed. Do not use tools.",
                     prompt: f.idea,
@@ -1288,7 +1292,7 @@ export class Orchestrator {
                 this.checkpoint();
             }
             this.working("plan · drafting implementation plan");
-            const result = await this.routed("Opus", fallbacksFor("Opus"), (key) => this.d.runtime.run({
+            const result = await this.routed("Opus", fallbacksFor("Opus"), (key) => this.recordedRun(f, "plan", {
                 ...call, role: "plan:draft", modelKey: key, label: `${key} · plan draft`, schema: planDraftSchema,
                 system: "Write a Markdown implementation plan with scope, decisions, milestones, risks, and acceptance criteria. Use the idea and clarifications as evidence. Explicitly mark assumptions and repo details that need verification. Do not use tools or implement the plan.",
                 prompt: planDraftPrompt(f.idea, plan.answers),
@@ -2169,7 +2173,11 @@ export class Orchestrator {
         const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope, targets, changedFiles, ...this.designRef(f) });
         this.requireEnabled(verifier);
         this.spendVerify(f);
-        const result = await this.runWithClarifications(f, { featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal });
+        const verifyCall = { featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal };
+        const verifyStarted = this.now();
+        const waitedBefore = this.waitedOn(verifyCall.label);
+        const result = await this.runWithClarifications(f, verifyCall);
+        this.recordRun(f, "verify", verifyCall, result, verifyStarted, waitedBefore);
         // The verifier reports; it never changes the code it judges.
         await gitOps.git(dir, ["reset", "-q", "--hard"]);
         await gitOps.git(dir, ["clean", "-q", "-fd"]);
@@ -2252,7 +2260,11 @@ export class Orchestrator {
             const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets, ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}), ...this.designRef(f) });
             this.requireEnabled(verifier);
             this.spendVerify(f);
-            const result = await this.runWithClarifications(f, { featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal });
+            const verifyCall = { featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal };
+            const verifyStarted = this.now();
+            const waitedBefore = this.waitedOn(verifyCall.label);
+            const result = await this.runWithClarifications(f, verifyCall);
+            this.recordRun(f, "verify", verifyCall, result, verifyStarted, waitedBefore);
             await gitOps.git(dir, ["reset", "-q", "--hard"]);
             const roundNum = (f.featureRounds?.length ?? 0) + 1;
             f.featureRounds = [...(f.featureRounds ?? []), this.round("feature", "Whole feature", roundNum, result.data)];
@@ -2442,6 +2454,20 @@ export class Orchestrator {
         throw signal.reason ?? new Error("The clarification was cancelled.");
     }
 
+    /** Runs one agent call directly and records it for Usage. */
+    private async recordedRun<S extends z.ZodType | undefined = undefined>(f: Checkpoint, stage: string, call: AgentCall<S>) {
+        const started = this.now();
+        const waitedBefore = this.waitedOn(call.label);
+        const result = await this.d.runtime.run(call);
+        this.recordRun(f, stage, call, result, started, waitedBefore);
+        return result;
+    }
+
+    /** How long a run has spent waiting on you, by its label: questions plus permission prompts. */
+    private waitedOn(label: string): number {
+        return (this.questionWaits.get(label) ?? 0) + this.d.broker.waitedMs(label);
+    }
+
     private async runHandoff<S extends z.ZodType | undefined = undefined>(f: Checkpoint, stage: TunableStage, call: AgentCall<S>) {
         const run = (input: AgentCall<S>) => stage === "design"
             ? this.d.runtime.run(input)
@@ -2455,7 +2481,7 @@ export class Orchestrator {
             this.checkpoint();
         }
         // How long the model itself worked: wall time minus time spent waiting on you.
-        const waited = () => (this.questionWaits.get(call.label) ?? 0) + this.d.broker.waitedMs(call.label);
+        const waited = () => this.waitedOn(call.label);
         const started = this.now();
         const waitedBefore = waited();
         const result = await run({ ...call, system: withPromptExperiment(call.system, trial.variant) });
@@ -2565,6 +2591,23 @@ export class Orchestrator {
             }
         } catch (error) {
             this.d.log(`[orchestrator] Prompt gardener unavailable: ${String(error)}`);
+        }
+    }
+
+    /** A finished run outside the handoff path (verify, Plan), so Usage and review times count it. */
+    private recordRun(f: Checkpoint, stage: string, call: { role: string; modelKey: string; label: string }, result: AgentResult<unknown>, started: number, waitedBefore: number): void {
+        try {
+            const finished = this.now();
+            const waited = this.waitedOn(call.label) - waitedBefore;
+            this.d.db.insert(t.stageRuns).values({
+                id: randomUUID(), featureId: f.id, stage, role: call.role, modelKey: call.modelKey,
+                threadId: result.threadId || randomUUID(), sessionId: result.sessionId, status: "done",
+                inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
+                startedAt: new Date(started), finishedAt: new Date(finished),
+                activeMs: Math.max(0, finished - started - waited),
+            }).run();
+        } catch (error) {
+            this.d.log(`[orchestrator] Unable to record ${call.role} usage: ${String(error)}`);
         }
     }
 
@@ -2768,7 +2811,8 @@ export class Orchestrator {
             branch: f.featureBranch ?? "",
             suggestions: this.reflectionSuggestions(f),
             advisories: [...(f.tasteReview ? [f.tasteReview] : []), ...this.designAdvisory(f), ...(f.workflowAdvisories ?? [])],
-            chips: f.reviewChoices?.chips ?? V16_CHIPS,
+            // No chips rather than generic ones when the background model didn't write any.
+            chips: f.reviewChoices?.chips ?? [],
             passed: Boolean(f.passed),
             merged: f.merged ?? "",
             reflection: f.reflection ?? null,

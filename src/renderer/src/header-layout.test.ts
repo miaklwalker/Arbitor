@@ -23,7 +23,6 @@ const TOP_TIER_BUTTON_LABELS = [
     "Providers",
     "Models",
     "Edit flow",
-    "Flow models",
     "＋ Create a flow",
     "Save idea",
     "Saved Ideas",
@@ -682,7 +681,8 @@ describe("two-tier header in App.tsx", () => {
 
         expect(collectLabels(zones[1]!).has("Flow")).toBe(true);
         expect(collectLabels(zones[1]!).has("Edit flow")).toBe(true);
-        expect(collectLabels(zones[1]!).has("Flow models")).toBe(true);
+        // Custom flow stage models are set from the stage card, like the pipeline's.
+        expect(collectLabels(zones[1]!).has("Flow models")).toBe(false);
         expect(collectLabels(zones[1]!).has("＋ Create a flow")).toBe(true);
 
         const libraryZones = findElementsReferencingClass(topTier, "LIBRARY_ZONE_CLASS");

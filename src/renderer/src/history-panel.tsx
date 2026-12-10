@@ -11,8 +11,8 @@ const pill = "rounded-full quiet-box px-3 py-1 disabled:opacity-40";
 const field = "w-full min-w-0 rounded-lg quiet-box px-2.5 py-1.5 font-mono text-xs";
 const railTitle = `text-[11px] uppercase tracking-[0.08em] ${muted}`;
 const number = new Intl.NumberFormat();
-const stageLabels: Record<string, string> = { ...reelStageLabels, split: "Split", build: "Build", test: "Test" };
-const stageOrder = ["idea", "design", "spec", "split", "parallel", "test", "build", "verify", "review"];
+const stageLabels: Record<string, string> = { ...reelStageLabels, split: "Split", build: "Build", test: "Test", plan: "Plan", "custom-flow": "Custom flows" };
+const stageOrder = ["idea", "design", "spec", "split", "parallel", "test", "build", "verify", "review", "plan", "custom-flow"];
 const periods: { label: string; days: HistoryWindow | undefined }[] = [
     { label: "All", days: undefined }, { label: "90d", days: 90 }, { label: "30d", days: 30 }, { label: "7d", days: 7 },
 ];
@@ -130,7 +130,7 @@ export function HistoryPanel({
         .sort((a, b) => b.count - a.count || a.fault.localeCompare(b.fault));
 
     const views: { key: View; label: string; badge: string }[] = [
-        { key: "usage", label: "Usage & Spend", badge: formatTokens(allTokens) },
+        { key: "usage", label: "Usage", badge: formatTokens(allTokens) },
         { key: "runs", label: "Run Replays", badge: String(runs.length) },
         { key: "fit", label: "Fit & Findings", badge: String(fits.length + faults.length) },
     ];

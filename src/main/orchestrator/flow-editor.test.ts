@@ -44,7 +44,7 @@ it("edits a flow with the Architect, saves it as the next version, and redraws t
 
         // The selected flow is drawn as columns of each stage's candidate models.
         expect(orch.view().flowGraph?.stages).toEqual([
-            { id: "custom-flow:draft", title: "First draft", kind: "agent", models: ["Sonnet", "Opus"] },
+            { id: "custom-flow:draft", title: "First draft", kind: "agent", models: ["Sonnet", "Opus"], detail: "Writer: Draft copy." },
             expect.objectContaining({ id: "custom-flow:polish", title: "Polish", kind: "agent", models: expect.any(Array) }),
         ]);
 

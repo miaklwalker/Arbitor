@@ -841,7 +841,7 @@ export class StageCanvas {
         // 1. Stage Names across top
         const columns = this.flowGraphKey === null
             ? STAGES.map(({ key, title, x }) => ({ title, x, active: stage === key || editingStageKey === key, hovered: this.hoveredStageKey === key }))
-            : this.flowColumns.map(({ id, title, x }) => ({ title, x, active: activeNodeIds.includes(id) || Boolean(waitingNodeIds?.includes(id)), hovered: this.hoveredStageKey === id }));
+            : this.flowColumns.map(({ id, title, x }) => ({ title, x, active: activeNodeIds.includes(id) || Boolean(waitingNodeIds?.includes(id)) || editingStageKey === id, hovered: this.hoveredStageKey === id }));
         for (const { title, x, active, hovered } of columns) {
             ctx.font = active ? "600 12px ui-monospace, SFMono-Regular, monospace" : "400 12px ui-monospace, SFMono-Regular, monospace";
             ctx.textAlign = "center";
@@ -1111,7 +1111,7 @@ export class StageCanvas {
         if (my <= 38) {
             let nearest = 44;
             const columns = this.flowGraphKey === null ? STAGES.map(({ key, x }) => ({ id: key, x }))
-                : this.flowColumns.filter(({ id, kind }) => kind === "agent" && id.startsWith("custom-flow:"));
+                : this.flowColumns.filter(({ id, kind }) => kind !== "input" && id.startsWith("custom-flow:"));
             for (const column of columns) {
                 const distance = Math.abs(mx - column.x * this.cw);
                 if (distance < nearest) {

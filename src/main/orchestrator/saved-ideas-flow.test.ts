@@ -124,7 +124,7 @@ it("runs a saved idea as a read-only Plan, restores its review, and retains the 
                 db,
                 runtime: { run: async (call: typeof calls[number]) => {
                     calls.push(call);
-                    return { data: calls.length === 1 ? { questions: [question] } : { markdown } };
+                    return { data: calls.length === 1 ? { questions: [question] } : { markdown }, threadId: `thread-${calls.length}`, usage: { inputTokens: 100, outputTokens: 20 } };
                 } } as unknown as OrchestratorDeps["runtime"],
                 broker: new PermissionBroker(() => {}, () => {}), hub: new RunHub(() => {}),
                 emitState: (view) => { if (view.specGap) showQuestion(view.specGap.id); }, emitFlow: () => {},
@@ -150,6 +150,11 @@ it("runs a saved idea as a read-only Plan, restores its review, and retains the 
             title: "Plan", completedIds: ["plan:clarify", "plan:draft"], currentId: "plan:review", currentState: "waiting",
         });
         expect(calls.map(({ role }) => role)).toEqual(["plan:clarify", "plan:draft"]);
+        // Both Plan runs count toward Usage.
+        expect(db.select().from(t.stageRuns).all().map(({ stage, role, inputTokens }) => ({ stage, role, inputTokens }))).toEqual([
+            { stage: "plan", role: "plan:clarify", inputTokens: 100 },
+            { stage: "plan", role: "plan:draft", inputTokens: 100 },
+        ]);
         expect(calls[1]?.prompt).toContain("Keep existing shortcuts");
         expect(calls[1]?.prompt).toContain("Keyboard navigation");
         expect(calls.every(({ cwd }) => cwd.startsWith(path.join(root, "scratch")))).toBe(true);

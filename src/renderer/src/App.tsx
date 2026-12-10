@@ -1,5 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { customFlowNodeId, type FlowOption } from "#shared/flows.ts";
+import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { CustomFlowAuthoring } from "#shared/custom-flows.ts";
 import type { HistoryWindow } from "#shared/history.ts";
 import type { Action, StageKey, ViewState } from "#shared/contract.ts";
@@ -280,7 +279,8 @@ function railHeadlineClass(mode: RailMode): string {
 
 export function App() {
     const [view, setView] = useState<ViewState | null>(null);
-    const [editingStageKey, setEditingStageKey] = useState<StageKey | null>(null);
+    // A pipeline stage key, or a custom flow stage's column id (custom-flow:<id>).
+    const [editingStageKey, setEditingStageKey] = useState<string | null>(null);
     const [peeking, setPeeking] = useState(false);
     const [historyOpen, setHistoryOpen] = useState(false);
     const [historyFocus, setHistoryFocus] = useState<{ view?: "usage" | "runs" | "fit"; days?: HistoryWindow | undefined; runId?: string } | null>(null);
@@ -293,7 +293,6 @@ export function App() {
     const [inspecting, setInspecting] = useState<string | null>(null);
     /** Set when inspecting a background job of a feature the view has already left (after Pass). */
     const [inspectFeature, setInspectFeature] = useState<string | null>(null);
-    const [flowModelEditor, setFlowModelEditor] = useState<{ flowId: string; stageId?: string } | null>(null);
     const [modelsOpen, setModelsOpen] = useState(false);
     const [flowEditOpen, setFlowEditOpen] = useState(false);
     /** Kept while closed so reopening resumes the draft; `key` names the flow it was seeded from. */
@@ -395,10 +394,10 @@ export function App() {
             },
             (key) => {
                 const v = latest.current.view;
-                if (key.startsWith("custom-flow:")) {
+                // A custom flow's columns open the same stage card as the pipeline's.
+                if (key.startsWith("custom-flow:") && v?.flowGraph?.stages.some(({ id }) => id === key)) {
                     setInspecting(null);
-                    const flowId = v?.flowId ?? v?.selectedFlowId;
-                    if (flowId) setFlowModelEditor({ flowId, stageId: key.slice("custom-flow:".length) });
+                    setEditingStageKey((current) => current === key ? null : key);
                     return;
                 }
                 const stage = STAGES.find((item) => item.key === key)?.key;
@@ -507,7 +506,7 @@ export function App() {
     }, []);
 
     useEffect(() => {
-        if (!inspecting || capturing || historyOpen || lovedOpen || creatingFlow || flowEditOpen || flowModelEditor) return;
+        if (!inspecting || capturing || historyOpen || lovedOpen || creatingFlow || flowEditOpen) return;
         const onKeyDown = (event: KeyboardEvent) => {
             if (event.key === "Escape") {
                 event.preventDefault();
@@ -516,7 +515,7 @@ export function App() {
         };
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
-    }, [inspecting, capturing, historyOpen, lovedOpen, creatingFlow, flowEditOpen, flowModelEditor]);
+    }, [inspecting, capturing, historyOpen, lovedOpen, creatingFlow, flowEditOpen]);
 
     // A new modal always shows itself (v16 showCenteredModal resets peeking).
     const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}` : "";
@@ -526,6 +525,11 @@ export function App() {
     const featureId = view?.featureId ?? null;
     // biome-ignore lint/correctness/useExhaustiveDependencies: clear the inspector when the feature changes
     useEffect(() => setInspecting(null), [featureId]);
+    // A flow stage's card closes when its stage leaves the canvas (another flow, or an edited one).
+    const flowStageIds = view?.flowGraph?.stages.map(({ id }) => id).join(",") ?? "";
+    useEffect(() => {
+        setEditingStageKey((key) => key?.startsWith("custom-flow:") && !flowStageIds.split(",").includes(key) ? null : key);
+    }, [flowStageIds]);
 
     const interrupt = Boolean(view?.permission || view?.specGap);
     useEffect(() => {
@@ -533,14 +537,10 @@ export function App() {
             setHistoryOpen(false);
             setLovedOpen(false);
             setCapturing(false);
-            setFlowModelEditor(null);
         }
     }, [interrupt]);
     if (!view) return null;
     const selectedFlow = view.flows?.find(({ id }) => id === view.selectedFlowId);
-    const activeCustomFlow = view.flows?.find(({ id }) => id === view.flowId && id.startsWith("custom:"));
-    const configurableFlow = activeCustomFlow ?? (selectedFlow?.id.startsWith("custom:") ? selectedFlow : undefined);
-    const editingFlow = view.flows?.find(({ id }) => id === flowModelEditor?.flowId);
     const hasModal = Boolean(view.modal || interrupt);
     const overlayHidden = !hasModal || peeking;
     const canExpand = !interrupt && (view.modal?.kind === "design" || view.modal?.kind === "spec" || view.modal?.kind === "review" || view.modal?.kind === "planReview" || view.modal?.kind === "customFlowReview");
@@ -690,7 +690,7 @@ export function App() {
         canRetry: view.modal?.kind === "error" ? view.modal.canRetry : false,
     });
 
-    const hasOverlay = historyOpen || lovedOpen || capturing || flowEditOpen || Boolean(flowModelEditor) || modelsOpen;
+    const hasOverlay = historyOpen || lovedOpen || capturing || flowEditOpen || modelsOpen;
     const canPeek = hasModal && backdropPeeks(view, interrupt);
     const canViewFlow = canPeek || hasOverlay;
 
@@ -700,7 +700,6 @@ export function App() {
         setLovedOpen(false);
         setCapturing(false);
         setFlowEditOpen(false);
-        setFlowModelEditor(null);
         setModelsOpen(false);
         setInspecting(null);
         requestAnimationFrame(() => {
@@ -713,7 +712,6 @@ export function App() {
         setLovedOpen(false);
         setCapturing(false);
         setFlowEditOpen(false);
-        setFlowModelEditor(null);
         setModelsOpen(false);
         if (canPeek) togglePeek();
     };
@@ -862,9 +860,6 @@ export function App() {
                                 {!interrupt ? (
                                     <>
                                         <button type="button" onClick={openFlowEdit} className={`${TOOL_CLASS} ${flowEdit ? TOOL_ACTIVE_CLASS : ""}`}>Edit flow</button>
-                                        {configurableFlow ? (
-                                            <button type="button" onClick={() => setFlowModelEditor({ flowId: configurableFlow.id })} className={TOOL_CLASS}>Flow models</button>
-                                        ) : null}
                                         <button type="button" onClick={() => { setLovedOpen(false); setCreatingFlow(true); }} className={TOOL_CLASS}>＋ Create a flow</button>
                                     </>
                                 ) : null}
@@ -1004,7 +999,8 @@ export function App() {
                         close={() => setInspecting(null)}
                     />
                 ) : null}
-                {editingStageKey && !view.flowGraph ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
+                {editingStageKey && !view.flowGraph && isStageKey(editingStageKey) ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
+                {editingStageKey && view.flowGraph ? <FlowStageEditor stageId={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
                 {flowEditOpen && !interrupt && !onboarding ? (
                     flowEdit ? <FlowEditor state={flowEdit} update={updateFlowEdit} ask={askFlowArchitect} />
                         : <main className="dot-field absolute inset-0 z-[25] grid place-items-center bg-[var(--background)] text-sm text-[var(--muted-foreground)]" role="status">Loading flow…</main>
@@ -1053,9 +1049,7 @@ export function App() {
                     openModels={() => setModelsOpen((open) => !open)}
                 />
             ) : null}
-            {flowModelEditor && editingFlow && !interrupt && <CustomFlowModels
-                flow={editingFlow} initialStageId={flowModelEditor.stageId} view={view} act={act} close={() => setFlowModelEditor(null)}
-            />}
+
             {modelsOpen && !onboarding ? <BackgroundModels view={view} act={act} close={() => setModelsOpen(false)} /> : null}
             {historyOpen && !interrupt && (
                 <HistoryPanel
@@ -1085,15 +1079,9 @@ function StageEditor({ stage, view, act, close }: { stage: StageKey; view: ViewS
         if (configurable) act({ type: "setStageModels", stage, models: next });
     };
     return (
-        <section className="absolute top-11 left-1/2 -translate-x-1/2 w-full max-w-lg max-h-[60vh] overflow-y-auto rounded-2xl modal-card px-4 py-3 text-xs space-y-3 z-20" aria-label="Stage details">
-            <div className="flex items-center justify-between font-mono">
-                <div className="flex flex-wrap items-center gap-x-2">
-                    <h2 className="font-semibold">{STAGES.find((item) => item.key === stage)?.title}</h2>
-                    {configurable && <span className="text-[var(--muted-foreground)]">{models.length === 1 ? `Pinned to ${models[0]}` : `${models.length} candidate models`}</span>}
-                </div>
-                <button type="button" onClick={close} aria-label="Close stage details" className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">✕</button>
-            </div>
-            <p className="text-[var(--muted-foreground)]">{STAGE_DESCRIPTIONS[stage]}</p>
+        <StageCard title={STAGES.find((item) => item.key === stage)?.title ?? stage} close={close}
+            badge={configurable ? (models.length === 1 ? `Pinned to ${models[0]}` : `${models.length} candidate models`) : undefined}
+            description={STAGE_DESCRIPTIONS[stage]}>
             {view.workflowSteps.filter((step) => step.stage === stage).map((step) => (
                 <p key={step.id} className="rounded-lg quiet-box px-3 py-2">
                     {step.label} · {step.placement === "before" ? "before" : "after"} this stage{step.oneTime ? " · next run only" : ""}
@@ -1121,45 +1109,50 @@ function StageEditor({ stage, view, act, close }: { stage: StageKey; view: ViewS
                     />
                 </section>
             ))}
+        </StageCard>
+    );
+}
+
+/** The custom flow stage behind a canvas column, in the same card as a pipeline stage's. */
+/** The card a canvas stage header opens: a pipeline stage or a custom flow stage. */
+function StageCard({ title, badge, description, close, children }: {
+    title: string; badge?: string | undefined; description: string; close: () => void; children?: ReactNode;
+}) {
+    return (
+        <section className="absolute top-11 left-1/2 -translate-x-1/2 w-full max-w-lg max-h-[60vh] overflow-y-auto rounded-2xl modal-card px-4 py-3 text-xs space-y-3 z-20" aria-label="Stage details">
+            <div className="flex items-center justify-between font-mono">
+                <div className="flex flex-wrap items-center gap-x-2">
+                    <h2 className="font-semibold">{title}</h2>
+                    {badge && <span className="text-[var(--muted-foreground)]">{badge}</span>}
+                </div>
+                <button type="button" onClick={close} aria-label="Close stage details" className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">✕</button>
+            </div>
+            <p className="text-[var(--muted-foreground)] whitespace-pre-wrap">{description}</p>
+            {children}
         </section>
     );
 }
 
-function CustomFlowModels({ flow, initialStageId, view, act, close }: {
-    flow: FlowOption;
-    initialStageId?: string | undefined;
-    view: ViewState;
-    act: (action: Action) => void;
-    close: () => void;
-}) {
-    const dialog = useRef<HTMLDialogElement>(null);
-    const [stageId, setStageId] = useState(initialStageId ?? "");
-    const stageIds = Object.keys(flow.stageModelPools ?? {});
-    const selected = stageIds.includes(stageId) ? stageId : stageIds[0];
+function FlowStageEditor({ stageId, view, act, close }: { stageId: string; view: ViewState; act: (a: Action) => void; close: () => void }) {
+    const stage = view.flowGraph?.stages.find(({ id }) => id === stageId);
+    const flowId = view.flowId ?? view.selectedFlowId;
+    const flow = view.flows.find(({ id }) => id === flowId);
+    if (!stage || !flow || !flowId) return null;
+    const rawId = stageId.slice("custom-flow:".length);
+    const models = flow.stageModelPools?.[rawId] ?? [];
     const eligible = new Set(customFlowModels().map(({ key }) => key));
     const choices = view.models.filter(({ key }) => eligible.has(key));
-    const models = selected ? flow.stageModelPools?.[selected] ?? [] : [];
-    useEffect(() => { dialog.current?.showModal(); }, []);
-
-    return <dialog ref={dialog} aria-labelledby="flow-models-title"
-        className="modal-card m-auto w-[min(32rem,94vw)] rounded-xl p-5 text-sm backdrop:bg-black/50"
-        onCancel={(event) => { event.preventDefault(); close(); }}>
-        <div className="space-y-4">
-            <header className="flex items-center justify-between gap-3">
-                <h2 id="flow-models-title" className="font-medium">{flow.label} · Models</h2>
-                <button type="button" onClick={close} className="quiet-box rounded-full px-3 py-1 text-xs">Done</button>
-            </header>
-            {selected && <label className="flex items-center justify-between gap-3">
-                <span>Agent stage</span>
-                <select value={selected} onChange={(event) => setStageId(event.currentTarget.value)} className="quiet-box max-w-[75%] rounded-md px-2 py-1">
-                    {stageIds.map((id) => <option key={id} value={id}>{flow.stages?.find((stage) => stage.id === customFlowNodeId(id))?.title ?? id}</option>)}
-                </select>
-            </label>}
-            <p className="text-xs text-[var(--muted-foreground)]">Tool-free stages use Claude Code. Changes apply to the next run.</p>
-            {selected && <StageModelPicker choices={choices} models={models}
-                set={(models) => act({ type: "setCustomStageModels", flowId: flow.id, stageId: selected, models })} />}
-        </div>
-    </dialog>;
+    const agent = stage.kind === "agent";
+    return (
+        <StageCard title={stage.title} close={close}
+            badge={agent ? (models.length === 1 ? `Pinned to ${models[0]}` : `${models.length} candidate models`) : "You answer"}
+            description={stage.detail ?? (agent ? "An agent stage of this flow." : "This stage stops to ask you a question.")}>
+            {agent ? <>
+                <p className="text-[var(--muted-foreground)]">Tool-free stages use Claude Code. Changes apply to the next run.</p>
+                <StageModelPicker choices={choices} models={models} set={(next) => act({ type: "setCustomStageModels", flowId, stageId: rawId, models: next })} />
+            </> : null}
+        </StageCard>
+    );
 }
 
 function StageModelPicker({ choices, models, set }: {
@@ -1194,4 +1187,8 @@ function StageModelPicker({ choices, models, set }: {
             )}
         </ModelGroups>
     );
+}
+
+function isStageKey(key: string): key is StageKey {
+    return STAGES.some((stage) => stage.key === key);
 }

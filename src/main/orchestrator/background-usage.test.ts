@@ -127,7 +127,8 @@ describe("background model usage", () => {
         expect(rows.find(({ role }) => role === "workType")?.threadId).toBe("thread-work-type");
 
         const overview = loadHistoryOverview(db);
-        expect(overview.usage).toEqual([]);
+        // With evolution off only verify passes record stage usage; background jobs stay separate.
+        expect(overview.usage.map(({ stage }) => stage)).toEqual(["verify"]);
         expect(overview.backgroundUsage).toHaveLength(5);
         expect(overview.backgroundUsage).toContainEqual({
             projectId: "p1", role: "tasteReview", modelKey: "Hydrogen", auto: true, runs: 1, ...USAGE.tasteReview,
