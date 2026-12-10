@@ -14,6 +14,8 @@ export interface FlowEditNode {
     splits: string[];
     proposed: boolean;
     bottleneck: boolean;
+    /** Added through this workspace, so it can be removed again. Originals leave this unset. */
+    added?: boolean;
 }
 
 export interface FlowEditState {
@@ -25,6 +27,11 @@ export interface FlowEditState {
     mode: "suggest" | "diff";
     status: string;
     split: { nodeId: string; value: string; error: string | null } | null;
+    /** Node ids and task keys picked for removal; separate from the composer's `selected` targets. */
+    removal: string[];
+    /** Columns as they were before each removal, oldest first. */
+    history: FlowEditNode[][][];
+    removalMessage: string;
 }
 
 export const EMPTY_TARGETS_TEXT = "No nodes tagged yet — click any node on the canvas or add a parallel branch.";
@@ -34,9 +41,10 @@ const ACCEPTED_STATUS = "Flow Draft Updated";
 const SAVED_STATUS = "Flow Saved";
 const SPLIT_ERROR = "Enter a task name to add it to this stage.";
 const PROPOSED_SUBTITLE = "Proposed ∥ branch";
+const ADDED_SUBTITLE = "Added ∥ agent";
 
 export function createFlowEditState(columns: FlowEditNode[][], status: string = SUGGEST_STATUS): FlowEditState {
-    return { columns, selected: [], intent: "Make parallel ∥", note: "", mode: "suggest", status, split: null };
+    return { columns, selected: [], intent: "Make parallel ∥", note: "", mode: "suggest", status, split: null, removal: [], history: [], removalMessage: "" };
 }
 
 /** A confirmation no longer describes the draft once it has been edited again. */
@@ -70,6 +78,7 @@ function addProposed(s: FlowEditState, columnIndex: number): { state: FlowEditSt
         splits: [],
         proposed: true,
         bottleneck: false,
+        added: true,
     };
     const columns = s.columns.map((column, index) => (index === columnIndex ? [...column, node] : column));
     return { state: { ...s, columns, status: edited(s.status) }, id };
@@ -116,7 +125,7 @@ export function setMode(s: FlowEditState, mode: "suggest" | "diff"): FlowEditSta
 
 export function acceptDiff(s: FlowEditState): FlowEditState {
     const columns = s.columns.map((column) =>
-        column.map((node) => (node.proposed ? { ...node, proposed: false, subtitle: "Parallel Agent" } : node)),
+        column.map((node) => (node.proposed ? { ...node, proposed: false, subtitle: ADDED_SUBTITLE } : node)),
     );
     return { ...s, columns, mode: "suggest", status: ACCEPTED_STATUS };
 }
@@ -148,6 +157,69 @@ export function submitSplit(s: FlowEditState): FlowEditState {
         column.map((node) => (node.id === nodeId ? { ...node, splits: [...node.splits, task] } : node)),
     );
     return { ...s, columns, split: null, status: edited(s.status) };
+}
+
+export function taskKey(nodeId: string, index: number): string {
+    return `${nodeId}::task:${index}`;
+}
+
+export function isRemovable(node: FlowEditNode): boolean {
+    return node.added === true || node.proposed;
+}
+
+/** Nested tasks are always added items, so they are removable even inside an original stage. */
+export function toggleRemoval(s: FlowEditState, key: string): FlowEditState {
+    const node = findNode(s, key);
+    if (node && !isRemovable(node)) {
+        return s.removal.length === 0 ? { ...s, removalMessage: `${node.title} is part of the original flow and stays` } : { ...s };
+    }
+    if (!node && !s.columns.flat().some(({ id, splits }) => splits.some((_, index) => taskKey(id, index) === key))) return { ...s };
+    const removal = s.removal.includes(key) ? s.removal.filter((other) => other !== key) : [...s.removal, key];
+    return { ...s, removal, removalMessage: "" };
+}
+
+export function removeSelected(s: FlowEditState): FlowEditState {
+    if (s.removal.length === 0) return { ...s };
+    const picked = new Set(s.removal);
+    const columns = s.columns
+        .map((column) =>
+            column
+                .filter((node) => !picked.has(node.id))
+                .map((node) => {
+                    const splits = node.splits.filter((_, index) => !picked.has(taskKey(node.id, index)));
+                    return splits.length === node.splits.length ? node : { ...node, splits };
+                }),
+        )
+        .filter((column) => column.length > 0);
+    return withColumns(s, columns, [...s.history, s.columns], `Removed ${s.removal.length}`);
+}
+
+export function undoRemoval(s: FlowEditState): FlowEditState {
+    const previous = s.history.at(-1);
+    return previous ? withColumns(s, previous, s.history.slice(0, -1), "Restored") : { ...s };
+}
+
+/** Swaps in a new graph, dropping any target or dialog that points at a node no longer in it. */
+function withColumns(s: FlowEditState, columns: FlowEditNode[][], history: FlowEditNode[][][], removalMessage: string): FlowEditState {
+    const ids = new Set(columns.flat().map((node) => node.id));
+    return {
+        ...s,
+        columns,
+        history,
+        removalMessage,
+        removal: [],
+        selected: s.selected.filter((id) => ids.has(id)),
+        split: s.split && ids.has(s.split.nodeId) ? s.split : null,
+        status: edited(s.status),
+    };
+}
+
+export function clearRemoval(s: FlowEditState): FlowEditState {
+    return { ...s, removal: [], removalMessage: "" };
+}
+
+export function removalBarText(s: FlowEditState): string {
+    return s.removal.length > 0 ? `${s.removal.length} selected` : s.removalMessage || "Nothing selected";
 }
 
 export function durationSegments(ms: number): string[] {
