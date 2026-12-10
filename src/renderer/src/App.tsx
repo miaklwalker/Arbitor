@@ -312,6 +312,7 @@ export function App() {
         setHistoryOpen(false);
         setModelsOpen(false);
         setFlowEditOpen(false);
+        setEditingStageKey(null);
         setLovedOpen((open) => !open);
     };
     const openHistory = () => {
@@ -539,6 +540,7 @@ export function App() {
                         query={searchQuery}
                         setQuery={setSearchQuery}
                         onOpenRun={openRunFromLoved}
+                        onNewRun={() => { setPeeking(false); setLovedOpen(false); }}
                         close={() => setLovedOpen(false)}
                     />
                 ) : null}

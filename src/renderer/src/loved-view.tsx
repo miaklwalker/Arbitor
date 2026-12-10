@@ -25,10 +25,11 @@ function highlighted(text: string, query: string) {
     );
 }
 
-export function LovedView({ query, setQuery, onOpenRun, close }: {
+export function LovedView({ query, setQuery, onOpenRun, onNewRun, close }: {
     query: string;
     setQuery: (query: string) => void;
     onOpenRun: (featureId: string) => void;
+    onNewRun?: () => void;
     close: () => void;
 }) {
     const [runs, setRuns] = useState<LovedRun[] | null>(null);
@@ -146,7 +147,7 @@ export function LovedView({ query, setQuery, onOpenRun, close }: {
     const handleNewRun = () => {
         if (!selectedItems.length) return;
         void window.arbiter.act({ type: "loved.newRun", items: selectedItems });
-        close();
+        (onNewRun ?? close)();
     };
 
     useEffect(() => {
@@ -324,7 +325,7 @@ export function LovedView({ query, setQuery, onOpenRun, close }: {
                     role="status"
                     className={`fixed left-1/2 z-40 flex -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border border-[#3a3e49] bg-[#22252e] px-5 py-2.5 text-sm shadow-xl ${selectedCount > 0 ? "bottom-[82px]" : "bottom-5"}`}
                 >
-                    <span>Removed from Loved ·</span>
+                    <span>Removed from Loved ·</span>{" "}
                     <button
                         type="button"
                         onClick={handleUndo}

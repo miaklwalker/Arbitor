@@ -90,7 +90,7 @@ export function HistoryPanel({
         const target = [...(dialog.current?.querySelectorAll<HTMLElement>("[data-feature-id]") ?? [])]
             .find((element) => element.dataset.featureId === focusedRunId);
         if (target) {
-            target.scrollIntoView({ block: "nearest" });
+            target.scrollIntoView?.({ block: "nearest" });
             scrolledFocusRef.current = focusedRunId;
         }
     }, [focusedRunId, view, overview]);
