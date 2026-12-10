@@ -226,12 +226,34 @@ button { cursor: pointer; }
   border: 1px solid var(--border);
   border-radius: 999px;
 }
-.duration-pill > span { padding: 1px 8px; }
+.duration-pill > span { padding: 1px 8px; white-space: nowrap; }
 .duration-pill > span:first-child {
-  border-right: 1px solid var(--border);
   background-color: color-mix(in srgb, var(--foreground) 3%, transparent);
 }
+.duration-pill > span + span {
+  border-left: 1px solid var(--border);
+}
 .duration-pill > span:last-child { color: var(--foreground); }
+.duration-pill-active {
+  border-color: color-mix(in srgb, #7dd3fc 55%, transparent);
+  color: #bae6fd;
+}
+.duration-pill-active > span + span {
+  border-left-color: color-mix(in srgb, #7dd3fc 40%, transparent);
+}
+.duration-pill-active > span:last-child { color: #bae6fd; }
+.duration-pill-waiting {
+  border-color: #fbbf24;
+  color: #fde68a;
+}
+.duration-pill-waiting > span + span {
+  border-left-color: color-mix(in srgb, #fbbf24 55%, transparent);
+}
+.duration-pill-waiting > span:last-child { color: #fde68a; }
+.run-tier-edit {
+  background-color: color-mix(in srgb, #0c2338 82%, var(--background));
+  border-color: color-mix(in srgb, #7dd3fc 38%, transparent);
+}
 
 @media (min-width: 640px) {
   .review-strip,
