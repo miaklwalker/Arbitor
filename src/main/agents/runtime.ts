@@ -230,7 +230,7 @@ export class AgentRuntime {
             // resolves its cwd inside that root.
             return codexText(model.modelId, {
                 authMode: "host",
-                sandboxMode: (call.role === "behavior" || call.role === "plan") ? "read-only" : "workspace-write",
+                sandboxMode: (call.role === "behavior" || call.role.startsWith("plan:")) ? "read-only" : "workspace-write",
                 approvalPolicy: "never",
                 skipGitRepoCheck: true,
             });

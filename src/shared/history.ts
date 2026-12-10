@@ -1,3 +1,4 @@
+import type { FlowCanvasView } from "./flows.ts";
 import type { FlowEvent, MetaRoleKey, StageKey, TrackNode, WorkflowStepView } from "./contract.ts";
 import type { StageConfigs, WorkerTrack } from "./models.ts";
 
@@ -67,6 +68,7 @@ export interface HistoryOverview {
 }
 
 export interface ReplaySnapshot {
+    flowGraph?: FlowCanvasView | undefined;
     stage: StageKey;
     iteration: number;
     stageConfigs: StageConfigs;

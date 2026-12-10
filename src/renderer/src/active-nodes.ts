@@ -1,4 +1,5 @@
 import type { AgentRunRef, PermissionPrompt, SpecGapPrompt, VerifyState } from "#shared/contract.ts";
+import type { FlowCanvasView } from "#shared/flows.ts";
 import type { HoldInterval } from "./run-duration.ts";
 import { fixingNodeIds } from "./verify-view.ts";
 
@@ -6,6 +7,7 @@ export interface ActiveNodesInput {
     featureId: string | null;
     moving: boolean;
     agentRuns: AgentRunRef[];
+    flowGraph?: FlowCanvasView;
     verify?: VerifyState;
     fixingNodes?: string[];
     permission?: PermissionPrompt | null;
@@ -21,6 +23,10 @@ function heldNodeIds(input: ActiveNodesInput, fixing: string[]): Set<string> {
 
 export function activeNodeIds(input: ActiveNodesInput): string[] {
     if (!input.moving || input.featureId === null) return [];
+    if (input.flowGraph) {
+        const { currentId, currentState } = input.flowGraph;
+        return currentId && currentState === "running" ? [currentId] : [];
+    }
     const fixing = fixingNodeIds(input.verify, input.fixingNodes);
     const held = heldNodeIds(input, fixing);
     const active = new Set<string>();
@@ -35,6 +41,10 @@ export function activeNodeIds(input: ActiveNodesInput): string[] {
 }
 
 export function waitingNodeIds(input: ActiveNodesInput): string[] {
+    if (input.flowGraph) {
+        const { currentId, currentState } = input.flowGraph;
+        return currentId && currentState === "waiting" ? [currentId] : [];
+    }
     if (!input.moving || input.featureId === null) return [];
     // The held IDs are excluded from activeNodeIds by the same prompt rule.
     return [...heldNodeIds(input, input.specGap ? fixingNodeIds(input.verify, input.fixingNodes) : [])];

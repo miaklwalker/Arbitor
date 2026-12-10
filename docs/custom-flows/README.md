@@ -4,12 +4,11 @@ A user describes a flow in plain language. The Architect returns an editable pro
 
 ## First end-to-end example
 
-The user asks for a website body copy flow. The Architect proposes four stages.
+The user asks for a website body copy flow. At run time, they enter the brief in Arbiter’s usual Intent field. The Architect proposes three stages that work from that brief.
 
 | Stage | Role | Inputs | Output |
 | --- | --- | --- | --- |
-| Rough content | Agent organizes the brief and flags gaps | Original request | Content brief |
-| First draft | Agent writes the first pass | Original request and content brief | Draft copy |
+| First draft | Agent writes the first pass and can ask a focused question if blocked | Original request | Draft copy |
 | User feedback | User reviews the draft and says what to change | Draft copy | Feedback |
 | Final polish | Agent revises the draft using the feedback | Draft copy and user feedback | Final copy in Markdown |
 
@@ -17,7 +16,7 @@ The Architect can revise this sequence when the user says, for example, “Ask m
 
 ## Shared contract
 
-Use [custom-flows.ts](../../src/shared/custom-flows.ts) for the draft, stage inputs, approved version, run state, and editor callbacks. Only agent and user stages are supported in this milestone. The last stage produces the final Markdown and must be an agent stage. All inputs refer to the original request or a stage earlier in the sequence. An agent stage names its role, instructions, and expected output. For a user stage, the runner presents the referenced outputs with its question.
+Use [custom-flows.ts](../../src/shared/custom-flows.ts) for the draft, stage inputs, approved version, run state, and editor callbacks. Only agent and user stages are supported in this milestone. The last stage produces the final Markdown and must be an agent stage. All inputs refer to the original request or a stage earlier in the sequence. An agent stage names its role, instructions, and expected output. For a user stage, the runner presents the referenced outputs with its question. Planned questions and agent clarifications can include a static HTML preview and suggested answers. The preview uses the expandable Design Arena frame, while the question card collects the answer.
 
 Use stable, unique stage IDs within a draft so unchanged stages can retain their identity when revised. Draft validation in the main process should reject blank fields, duplicate IDs, invalid references, missing stages, unsupported kinds, and a user stage as the final stage. Use a bounded stage count of 12 and cap input, output, and draft sizes before storing or invoking agents.
 

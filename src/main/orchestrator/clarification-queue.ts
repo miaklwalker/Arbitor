@@ -1,9 +1,11 @@
+import type { FlowQuestionCard } from "#shared/custom-flows.ts";
 import { randomUUID } from "node:crypto";
 
 export interface Clarification {
     id: string;
     question: string;
     source?: string;
+    card?: FlowQuestionCard;
 }
 
 interface Entry extends Clarification {
@@ -23,13 +25,14 @@ export class ClarificationQueue {
     constructor(private readonly onChange: () => void = () => {}) {}
 
     /** Waits for the answer. An aborted `signal` withdraws just this question. */
-    ask(question: string, signal?: AbortSignal, source?: string): Promise<string> {
+    ask(question: string, signal?: AbortSignal, source?: string, card?: FlowQuestionCard): Promise<string> {
         if (signal?.aborted) return Promise.resolve("");
         return new Promise((resolve) => {
             const entry: Entry = {
                 id: randomUUID(),
                 question,
                 source,
+                ...(card ? { card } : {}),
                 resolve,
                 cleanup: () => signal?.removeEventListener("abort", onAbort),
             };
@@ -43,7 +46,7 @@ export class ClarificationQueue {
     /** The one question on screen. */
     current(): Clarification | null {
         const head = this.entries[0];
-        return head ? { id: head.id, question: head.question, ...(head.source ? { source: head.source } : {}) } : null;
+        return head ? { id: head.id, question: head.question, ...(head.source ? { source: head.source } : {}), ...(head.card ? { card: head.card } : {}) } : null;
     }
 
     get size(): number {

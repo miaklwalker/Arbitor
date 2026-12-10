@@ -123,7 +123,8 @@ function SavedIdeaEditor({ idea, projects, flows, act, close }: {
     );
 }
 
-export function CaptureIdea({ prompt, setPrompt, close }: {
+export function CaptureIdea({ flowLabel, prompt, setPrompt, close }: {
+    flowLabel?: string | undefined;
     prompt: string;
     setPrompt: (prompt: string) => void;
     close: () => void;
@@ -153,6 +154,7 @@ export function CaptureIdea({ prompt, setPrompt, close }: {
                 }
             }}>
                 <h2 id="capture-idea-title" className="font-medium">Save an idea for later</h2>
+                {flowLabel && <p className={`text-xs ${muted}`}>Flow · {flowLabel}</p>}
                 <textarea aria-label="Idea" placeholder="What would you like to try?" className={field} rows={5} value={prompt} onChange={(event) => setPrompt(event.currentTarget.value)} disabled={saving} />
                 {error && <p role="alert">{error}</p>}
                 <div className="flex justify-end gap-2 text-xs font-mono">

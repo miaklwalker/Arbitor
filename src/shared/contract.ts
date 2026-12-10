@@ -1,4 +1,5 @@
-import type { CustomFlowAuthoring, CustomFlowRunState } from "./custom-flows.ts";
+import type { FlowCanvasView, FlowOption } from "./flows.ts";
+import type { CustomFlowAuthoring, FlowQuestionCard } from "./custom-flows.ts";
 import type { FeatureRunSummary, HistoryOverview, HistoryWindow, RunReplay } from "./history.ts";
 import type { Provider, StageConfigs, WorkerTrack } from "./models.ts";
 
@@ -132,6 +133,9 @@ export interface SpecGapPrompt {
     source?: string;
     id: string;
     question: string;
+    context?: { label: string; text: string }[];
+    card?: FlowQuestionCard;
+    error?: string;
 }
 
 export type OnboardingStep = "connect" | "scan" | "propose" | "calibrate" | "ready";
@@ -202,17 +206,9 @@ export interface BehaviorAnswer {
 export type ModalView =
     | OnboardingView
     | { kind: "idea"; prompt: string; project: string | null; followUpIdea?: string; completedReview?: boolean; reviewHasProposal?: boolean; savedCount?: number; saved?: boolean; saveError?: string }
-    | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; flows: { id: string; label: string; description: string }[]; error?: string }
+    | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; flows: FlowOption[]; error?: string }
     | { kind: "planReview"; markdown: string }
-    | {
-          kind: "customFlow";
-          name: string;
-          stages: { id: string; title: string }[];
-          state: CustomFlowRunState;
-          question?: { promptId: string; text: string; inputs: { label: string; text: string }[] };
-          markdown?: string;
-          error?: string;
-      }
+    | { kind: "customFlowReview"; title: string; markdown: string }
     | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string; /** Models that failed and have no prototypes here. */ failedModels?: string[] }
     | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
     | { kind: "behaviorAnswers"; specModel: string; protoName: string; items: BehaviorItem[] }
@@ -262,6 +258,10 @@ export interface WorkflowStepView {
 }
 
 export interface ViewState {
+    flows: FlowOption[];
+    /** Selection for the next idea. An active run keeps its pinned flow. */
+    selectedFlowId: string;
+    flowGraph?: FlowCanvasView;
     flowId?: "plan-flesh-out" | `custom:${string}`;
     featureId: string | null;
     stage: StageKey;
@@ -327,8 +327,8 @@ export type FlowEvent =
 /** Everything the renderer can ask the orchestrator to do. */
 export type Action =
     | { type: "start"; prompt: string }
+    | { type: "selectFlow"; flowId: string }
     | { type: "plan.finish" }
-    | { type: "customFlow.answer"; promptId: string; answer: string }
     | { type: "customFlow.finish" }
     /** Save the project's preview command (and URL for web apps), then restart the preview. */
     | { type: "preview.configure"; command: string; url?: string }

@@ -16,6 +16,7 @@ export class TopologyRecorder {
         if (!view.featureId) return;
         const snapshot = {
             stage: view.stage,
+            ...(view.flowGraph ? { flowGraph: view.flowGraph } : {}),
             iteration: view.iteration,
             stageConfigs: view.stageConfigs,
             designModels: view.designModels,

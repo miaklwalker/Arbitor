@@ -11,6 +11,12 @@ const strings = z.array(z.string());
 const stageSchema = z.enum(["idea", "design", "spec", "parallel", "verify", "review"]);
 const snapshotSchema = z.object({
     stage: stageSchema,
+    flowGraph: z.object({
+        key: z.string(), title: z.string(), completedIds: strings,
+        stages: z.array(z.object({ id: z.string(), title: z.string(), kind: z.enum(["agent", "user"]) })),
+        currentId: z.string().optional(),
+        currentState: z.enum(["running", "waiting", "paused"]).optional(),
+    }).optional(),
     iteration: z.number().int().positive(),
     stageConfigs: z.object({ design: strings, spec: strings, verify: strings }),
     designModels: strings,

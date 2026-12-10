@@ -26,7 +26,7 @@ export const reelStageLabels: Record<StageKey, string> = {
 };
 
 export interface StageSegment {
-    stage: StageKey;
+    stage: string;
     label: string;
     startIndex: number;
     endIndex: number;
@@ -43,12 +43,15 @@ export function stageSegments(frames: ReadonlyArray<ReelFrame>): StageSegment[] 
         const offset = event.at - first.event.at;
         const previous = segments.at(-1);
         if (previous) previous.endMs = offset;
-        if (previous?.stage === snapshot.stage) {
+        const flowStageId = snapshot.flowGraph?.currentId ?? snapshot.flowGraph?.completedIds.at(-1);
+        const flowStage = snapshot.flowGraph?.stages.find(({ id }) => id === flowStageId);
+        const stage = flowStage?.id ?? snapshot.stage;
+        if (previous?.stage === stage) {
             previous.endIndex = index;
         } else {
             segments.push({
-                stage: snapshot.stage,
-                label: reelStageLabels[snapshot.stage],
+                stage,
+                label: flowStage?.title ?? reelStageLabels[snapshot.stage],
                 startIndex: index,
                 endIndex: index,
                 startMs: offset,

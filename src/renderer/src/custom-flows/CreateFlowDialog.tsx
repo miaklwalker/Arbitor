@@ -191,7 +191,7 @@ function CreateDescriptionForm({
                     id="custom-flow-description"
                     rows={4}
                     className={fieldClass}
-                    placeholder="For example: Write website body copy — gather a content brief, write a first draft, ask me for feedback, then produce polished Markdown."
+                    placeholder="For example: Write website body copy — write a first draft from my request, ask me for feedback, then produce polished Markdown."
                     value={state.description}
                     disabled={busy}
                     onChange={(event) => controller.setDescription(event.currentTarget.value)}
@@ -365,6 +365,14 @@ export function FlowStageCard({
                     <dd className="font-medium">Flow pauses here and waits for your input</dd>
                     <dt className={`font-mono ${mutedText}`}>Question</dt>
                     <dd>{stage.question}</dd>
+                    {stage.card?.choices && <>
+                        <dt className={`font-mono ${mutedText}`}>Choices</dt>
+                        <dd>{stage.card.choices.join(" · ")}</dd>
+                    </>}
+                    {stage.card?.html && <>
+                        <dt className={`font-mono ${mutedText}`}>Preview</dt>
+                        <dd>Visual context shown with the question</dd>
+                    </>}
                     <dt className={`font-mono ${mutedText}`}>Shown</dt>
                     <dd className="flex flex-wrap gap-1">
                         {inputTitles.map((title) => (

@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { META_ROLE_LABELS, type StageKey } from "#shared/contract.ts";
+import { META_ROLE_LABELS } from "#shared/contract.ts";
 import type { FeatureHistoryEntry, FeatureRunSummary, HistoryOverview, HistoryWindow, ModelOutcomeStats, RunReplay } from "#shared/history.ts";
 import { formatTokens, highlightParts, matchesQuery, sharePercent, sumBy } from "./history-studio.ts";
 import { formatDuration } from "./run-duration.ts";
@@ -12,7 +12,7 @@ const railTitle = `text-[11px] uppercase tracking-[0.08em] ${muted}`;
 const number = new Intl.NumberFormat();
 const stageLabels: Record<string, string> = { ...reelStageLabels, split: "Split", build: "Build", test: "Test" };
 const stageOrder = ["idea", "design", "spec", "split", "parallel", "test", "build", "verify", "review"];
-const pipeline = Object.keys(reelStageLabels) as StageKey[];
+const pipeline = Object.entries(reelStageLabels).map(([id, title]) => ({ id, title }));
 const periods: { label: string; days: HistoryWindow | undefined }[] = [
     { label: "All", days: undefined }, { label: "90d", days: 90 }, { label: "30d", days: 30 }, { label: "7d", days: 7 },
 ];
@@ -430,7 +430,9 @@ function RunCard({ run, summary, project, query }: {
     const current = segments[index]?.stage;
     const passed = new Set(segments.slice(0, index).map((segment) => segment.stage));
     const stage = summary?.stage ?? segments.at(-1)?.stage;
-    const stageName = stage ? stageLabels[stage] ?? stage : undefined;
+    const recordedFlow = frames.at(-1)?.snapshot.flowGraph;
+    const stageName = recordedFlow ? segments.at(-1)?.label : stage ? stageLabels[stage] ?? stage : undefined;
+    const stages = recordedFlow ? [{ id: "idea", title: "Idea" }, ...recordedFlow.stages] : pipeline;
     const when = runMeta(run.status, stage ?? "", run.startedAt, Date.now()).split(" · ").at(-1);
     const markdown = summary?.customMarkdown ?? summary?.planMarkdown;
     const title = summary?.customMarkdown ? run.label : summary?.planMarkdown ? "Implementation plan" : summary?.summary.trim() || run.label;
@@ -458,11 +460,11 @@ function RunCard({ run, summary, project, query }: {
                 <p className="line-clamp-3 wrap-anywhere text-[13px]">{summary?.summary.trim() ? <Hi text={summary.summary.trim()} query={query} /> : "No saved outcome summary."}</p>
                 <span className="inline-block rounded-full subtle-fill px-3 py-1 text-[11px]">{markdown && run.status === "ready" ? "Result saved" : run.status === "merged" ? "Merged" : "Not merged"}</span>
             </div> : <ol className="flex flex-wrap items-center justify-center gap-1.5 font-mono text-[11px]" aria-label="Stage progression">
-                {pipeline.map((key, position) => <li key={key} className="flex items-center gap-1.5">
+                {stages.map(({ id, title: stageTitle }, position) => <li key={id} className="flex items-center gap-1.5">
                     {position > 0 && <span aria-hidden="true" className={muted}>→</span>}
-                    <span aria-current={current === key ? "step" : undefined}
-                        className={`rounded-full border px-2.5 py-1 ${current === key ? "selected-fill font-semibold" : passed.has(key) ? "border-[var(--foreground)]/45" : `border-[var(--border)] ${muted}`}`}>
-                        {reelStageLabels[key]}
+                    <span aria-current={current === id ? "step" : undefined}
+                        className={`rounded-full border px-2.5 py-1 ${current === id ? "selected-fill font-semibold" : passed.has(id) ? "border-[var(--foreground)]/45" : `border-[var(--border)] ${muted}`}`}>
+                        {stageTitle}
                     </span>
                 </li>)}
             </ol>}

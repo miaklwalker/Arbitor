@@ -9,6 +9,9 @@ export function nodeForRole(role: string, modelKey: string): string {
     switch (kind) {
         case "design":
             return `d_${(arg ?? modelKey).toLowerCase()}`;
+        case "plan":
+        case "custom-flow":
+            return role;
         case "behavior":
             return `s_${model}`;
         case "split":

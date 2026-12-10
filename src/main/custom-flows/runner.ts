@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { CustomFlowInput, CustomFlowRun, CustomFlowStage, CustomFlowVersion } from "#shared/custom-flows.ts";
+import type { CustomFlowInput, CustomFlowRun, CustomFlowStage, FlowQuestionCard, CustomFlowVersion } from "#shared/custom-flows.ts";
 import { CustomFlowNotFoundError, type CustomFlowStore } from "./store.ts";
 import { CUSTOM_FLOW_LIMITS, CustomFlowValidationError, requireText } from "./validate.ts";
 
@@ -40,6 +40,7 @@ export interface CustomFlowPrompt {
     stageId: string;
     title: string;
     question: string;
+    card?: FlowQuestionCard;
     inputs: CustomFlowResolvedInput[];
 }
 
@@ -235,7 +236,7 @@ export function createCustomFlowRunner({ store, execute, onChange }: CustomFlowR
             const version = versionOf(run);
             const stage = version.draft.stages.find((s) => s.id === stageId);
             if (stage?.kind !== "user") return null;
-            return { runId, promptId, stageId, title: stage.title, question: stage.question, inputs: resolveInputs(version, run, stage) };
+            return { runId, promptId, stageId, title: stage.title, question: stage.question, ...(stage.card ? { card: stage.card } : {}), inputs: resolveInputs(version, run, stage) };
         },
 
         dispose() {

@@ -93,6 +93,25 @@ describe("stageSegments", () => {
         ]);
     });
 
+    it("replays custom stages while the feature stays in the same built-in stage", () => {
+        const stages = [
+            { id: "draft", title: "First draft", kind: "agent" },
+            { id: "feedback", title: "Your feedback", kind: "user" },
+            { id: "polish", title: "Final polish", kind: "agent" },
+        ] as const;
+        const frame = (offset: number, completedIds: string[], currentId?: string): ReplayEvent => ({
+            kind: "snapshot", at: BASE + offset,
+            data: { ...snapshotData("idea"), flowGraph: { key: "run", title: "Website copy", stages, completedIds, currentId } },
+        });
+        const segments = segmentsOf([
+            frame(0, [], "draft"),
+            frame(2000, ["draft"], "feedback"),
+            frame(4000, ["draft", "feedback"], "polish"),
+            frame(6000, ["draft", "feedback", "polish"]),
+        ]);
+        expect(segments.map(({ label }) => label)).toEqual(["First draft", "Your feedback", "Final polish"]);
+    });
+
     it("includes only the stages a stopped run reached", () => {
         const segments = segmentsOf([snap(0, "idea"), snap(1000, "design"), snap(2000, "spec", "failed")]);
 

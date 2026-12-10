@@ -40,6 +40,10 @@ async function withFlowBridge<T>(call: () => Promise<T>): Promise<T> {
     }
 }
 
+function syncCanvas(canvas: StageCanvas, view: ViewState, lit = view.lit): void {
+    canvas.buildGraph(view.stageConfigs, view.parallelNodes, lit, view.workflowSteps, view.workerCandidates, view.flowGraph);
+}
+
 export function App() {
     const [view, setView] = useState<ViewState | null>(null);
     const [editingStageKey, setEditingStageKey] = useState<StageKey | null>(null);
@@ -149,7 +153,7 @@ export function App() {
         const offFlow = window.arbiter.onFlow((event) => {
             const v = latest.current.view;
             if (event.kind === "light") {
-                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, v.lit, v.workflowSteps, v.workerCandidates);
+                if (v) syncCanvas(sc, v);
                 sc.sendLight(event.pairs, null, event.duration);
             } else if (event.kind === "return") {
                 sc.returnToDesign(v?.designModels ?? [], () => {});
@@ -157,11 +161,11 @@ export function App() {
                 sc.sendBack(event.from, event.to, event.rewindTo);
             } else {
                 sc.reset();
-                if (v) sc.buildGraph(v.stageConfigs, v.parallelNodes, ["idea"], v.workflowSteps, v.workerCandidates);
+                if (v) syncCanvas(sc, v, ["idea"]);
             }
         });
         if (latest.current.view) {
-            sc.buildGraph(latest.current.view.stageConfigs, latest.current.view.parallelNodes, latest.current.view.lit, latest.current.view.workflowSteps, latest.current.view.workerCandidates);
+            syncCanvas(sc, latest.current.view);
             setNodeTargets(sc.interactiveTargets());
         }
         return () => {
@@ -175,7 +179,7 @@ export function App() {
 
     useEffect(() => {
         if (!view) return;
-        stageCanvas.current?.buildGraph(view.stageConfigs, view.parallelNodes, view.lit, view.workflowSteps, view.workerCandidates);
+        if (stageCanvas.current) syncCanvas(stageCanvas.current, view);
     }, [view]);
 
     // biome-ignore lint/correctness/useExhaustiveDependencies: refresh overlay targets when view or elapsed label width changes
@@ -234,7 +238,7 @@ export function App() {
     }, [inspecting, capturing, historyOpen, creatingFlow]);
 
     // A new modal always shows itself (v16 showCenteredModal resets peeking).
-    const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}:${view.modal?.kind === "customFlow" && view.modal.state.kind === "waiting" ? view.modal.state.promptId : ""}` : "";
+    const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}` : "";
     // biome-ignore lint/correctness/useExhaustiveDependencies: reset peeking whenever a different modal appears
     useEffect(() => setPeeking(false), [modalKey]);
     // A new feature has no runs behind the old selection.
@@ -250,9 +254,10 @@ export function App() {
         }
     }, [interrupt]);
     if (!view) return null;
+    const selectedFlow = view.flows?.find(({ id }) => id === view.selectedFlowId);
     const hasModal = Boolean(view.modal || interrupt);
     const overlayHidden = !hasModal || peeking;
-    const canExpand = !interrupt && (view.modal?.kind === "design" || view.modal?.kind === "spec" || view.modal?.kind === "review" || view.modal?.kind === "planReview" || view.modal?.kind === "customFlow");
+    const canExpand = !interrupt && (view.modal?.kind === "design" || view.modal?.kind === "spec" || view.modal?.kind === "review" || view.modal?.kind === "planReview" || view.modal?.kind === "customFlowReview");
     const expanded = canExpand && expandedPanel === modalKey;
 
     // Onboarding has no canvas peek: its card is the only way through.
@@ -317,6 +322,15 @@ export function App() {
                             {!interrupt ? <button type="button" onClick={() => setModelsOpen((open) => !open)} className={TOOL_CLASS}>Models</button> : null}
                         </div>
                     ) : null}
+                    {!onboarding && selectedFlow && (
+                        <label className={`${CLUSTER_CLASS} font-mono text-[var(--muted-foreground)]`}>
+                            <span>{view.featureId ? "Next flow" : "Flow"}</span>
+                            <select className="quiet-box max-w-44 rounded-md px-2 py-1 text-[var(--foreground)]" value={selectedFlow.id}
+                                onChange={(event) => act({ type: "selectFlow", flowId: event.currentTarget.value })}>
+                                {view.flows.map((flow) => <option key={flow.id} value={flow.id}>{flow.label}</option>)}
+                            </select>
+                        </label>
+                    )}
                     {!onboarding && !interrupt ? (
                         <>
                             <span className={RULE_CLASS} aria-hidden="true" />
@@ -333,7 +347,7 @@ export function App() {
                             <div className={CLUSTER_CLASS}>
                                 {hasModal && !onboarding ? (
                                     <button type="button" onClick={togglePeek} className={TOOL_CLASS}>
-                                        {peeking ? "Show modal" : "Peek canvas"}
+                                        {peeking ? "Show modal" : view.flowGraph ? "View flow" : "Peek canvas"}
                                     </button>
                                 ) : null}
                                 {view.featureId && view.moving ? (
@@ -352,14 +366,10 @@ export function App() {
             <div ref={hostRef} className="relative flex-1 w-full min-h-[480px]">
                 {/* Filling the host absolutely: an in-flow canvas sized to its own 2:1 default, so on wide
                     windows the network ran taller than the screen and sat low (or high on narrow ones). */}
-                <canvas ref={canvasRef} className={`absolute inset-0 w-full h-full block ${view.flowId ? "invisible" : ""}`} />
-                {view.flowId && (
-                    <div className="absolute inset-0 grid place-content-center gap-2 text-center">
-                        <h2 className="font-medium">{view.modal?.kind === "customFlow" ? view.modal.name : "Plan"}</h2>
-                        <p className="text-xs font-mono text-[var(--muted-foreground)]" role="status">{view.status}</p>
-                    </div>
-                )}
-                <div className="pointer-events-none absolute inset-0" aria-hidden={!overlayHidden || Boolean(view.flowId)} hidden={Boolean(view.flowId)}>
+                <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block"
+                    aria-label={view.flowGraph ? `${view.flowGraph.title} flow. Idea, ${view.flowGraph.stages.map(({ title }) => title).join(", ")}` : undefined}
+                />
+                <div className="pointer-events-none absolute inset-0" aria-hidden={!overlayHidden}>
                     {nodeTargets.map((target) => {
                         const isSelected = inspecting === target.id;
                         const stateText = target.waiting
@@ -418,7 +428,7 @@ export function App() {
                         close={() => setInspecting(null)}
                     />
                 ) : null}
-                {editingStageKey && !view.flowId ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
+                {editingStageKey && !view.flowGraph ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
             </div>
 
             {/* Gently Darkened Full-Screen Centered Modal Overlay */}
@@ -435,7 +445,7 @@ export function App() {
                             {expanded ? "Restore panel size" : "Expand panel"}
                         </button>
                     </div>}
-                    <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} workflowSteps={view.workflowSteps} act={act} />
+                    <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} workflowSteps={view.workflowSteps} selectedFlow={selectedFlow} act={act} />
                 </div>
             </div>
 
@@ -459,7 +469,7 @@ export function App() {
                 close={() => setCreatingFlow(false)}
                 onApproved={() => setCreatingFlow(false)}
             />}
-            {capturing && !interrupt && <CaptureIdea prompt={ideaNote} setPrompt={setIdeaNote} close={() => setCapturing(false)} />}
+            {capturing && !interrupt && <CaptureIdea flowLabel={selectedFlow?.label} prompt={ideaNote} setPrompt={setIdeaNote} close={() => setCapturing(false)} />}
         </>
     );
 }

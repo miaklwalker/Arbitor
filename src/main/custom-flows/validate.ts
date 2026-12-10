@@ -48,6 +48,11 @@ const base = {
     inputs: z.array(input).max(CUSTOM_FLOW_LIMITS.stages),
 };
 
+export const flowQuestionCardSchema = z.object({
+    html: text(12_000).optional(),
+    choices: z.array(text(300)).min(2).max(8).optional(),
+});
+
 const stage = z.discriminatedUnion("kind", [
     z.object({
         ...base,
@@ -56,7 +61,7 @@ const stage = z.discriminatedUnion("kind", [
         instructions: text(CUSTOM_FLOW_LIMITS.instructions),
         output: text(CUSTOM_FLOW_LIMITS.expectedOutput),
     }),
-    z.object({ ...base, kind: z.literal("user"), question: text(CUSTOM_FLOW_LIMITS.question) }),
+    z.object({ ...base, kind: z.literal("user"), question: text(CUSTOM_FLOW_LIMITS.question), card: flowQuestionCardSchema.optional() }),
 ]);
 
 export const customFlowDraftSchema = z.object({

@@ -75,12 +75,14 @@ it("parks and edits ideas without agents, then promotes a saved idea in its assi
             const before = orch.view();
             expect(before.moving).toBe(true);
             expect(before.featureId).toBeTruthy();
+            await orch.act({ type: "selectFlow", flowId: "plan-flesh-out" });
+            expect(orch.view()).toMatchObject({ featureId: before.featureId, moving: true, selectedFlowId: "plan-flesh-out" });
             await orch.act({ type: "savedIdeas.capture", prompt: "Try keyboard shortcuts next" });
             expect(orch.view()).toMatchObject({
                 featureId: before.featureId, moving: true, status: before.status, modal: before.modal,
             });
             expect(db.select().from(t.savedIdeas).all()).toContainEqual(expect.objectContaining({
-                status: "saved", prompt: "Try keyboard shortcuts next", projectId: "target",
+                status: "saved", prompt: "Try keyboard shortcuts next", projectId: "target", flowId: "plan-flesh-out",
             }));
         } finally {
             finishDesign();
@@ -144,7 +146,10 @@ it("runs a saved idea as a read-only Plan, restores its review, and retains the 
         await orch.act({ type: "specGap", id: questionId, answer: "Keyboard navigation" });
         await running;
         expect(orch.view().modal).toEqual({ kind: "planReview", markdown });
-        expect(calls.map(({ role }) => role)).toEqual(["plan", "plan"]);
+        expect(orch.view().flowGraph).toMatchObject({
+            title: "Plan", completedIds: ["plan:clarify", "plan:draft"], currentId: "plan:review", currentState: "waiting",
+        });
+        expect(calls.map(({ role }) => role)).toEqual(["plan:clarify", "plan:draft"]);
         expect(calls[1]?.prompt).toContain("Keep existing shortcuts");
         expect(calls[1]?.prompt).toContain("Keyboard navigation");
         expect(calls.every(({ cwd }) => cwd.startsWith(path.join(root, "scratch")))).toBe(true);
@@ -172,12 +177,18 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
     try {
         db.insert(t.settings).values({ key: "onboarding.completedAt", value: 1 }).run();
         const calls: { role: string; prompt: string; textOnly: boolean }[] = [];
+        const events: FlowEvent[] = [];
+        let onClarification!: (id: string) => void;
+        const clarificationShown = new Promise<string>((resolve) => { onClarification = resolve; });
+        const clarification = "What kind of cycling do your customers do?";
+        const feedbackCard = { html: "<h2>Choose a direction</h2>", choices: ["Mention used books", "Lead with events"] };
+        const clarificationCard = { choices: ["Commuting", "Touring"] };
         const original = {
             name: "Website body copy",
             description: "Draft and revise website copy.",
             stages: [
                 { id: "draft", kind: "agent", title: "First draft", inputs: [{ kind: "request" }], role: "Writer", instructions: "Draft copy.", output: "Draft Markdown" },
-                { id: "feedback", kind: "user", title: "Feedback", inputs: [{ kind: "stage", stageId: "draft" }], question: "What should change?" },
+                { id: "feedback", kind: "user", title: "Feedback", inputs: [{ kind: "stage", stageId: "draft" }], question: "What should change?", card: feedbackCard },
                 { id: "polish", kind: "agent", title: "Final polish", inputs: [{ kind: "stage", stageId: "draft" }, { kind: "stage", stageId: "feedback" }], role: "Editor", instructions: "Revise the draft.", output: "Final Markdown" },
             ],
         };
@@ -186,10 +197,12 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
             runtime: { run: async (call: typeof calls[number]) => {
                 calls.push(call);
                 if (call.role === "flow-architect") return { data: call.prompt.includes("Use a warmer tone") ? { ...original, description: "Write warm website copy." } : original };
+                if (call.prompt.includes("bicycle shop") && !call.prompt.includes("Commuting")) return { data: { question: clarification, card: clarificationCard } };
                 return { data: { markdown: call.role.endsWith(":draft") ? "First pass" : "Polished website copy" } };
             } } as unknown as OrchestratorDeps["runtime"],
             broker: new PermissionBroker(() => {}, () => {}), hub: new RunHub(() => {}),
-            emitState: () => {}, emitFlow: () => {},
+            emitState: (view) => { if (view.specGap?.question === clarification) onClarification(view.specGap.id); },
+            emitFlow: (event) => events.push(event),
             pickProject: async () => { throw new Error("A text-only custom flow should not need a repository."); },
             scratchRoot: path.join(root, "scratch"), log: () => {},
         });
@@ -203,22 +216,31 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
         await orch.act({ type: "savedIdeas.open", draft: "" });
         const list = orch.view().modal;
         if (list?.kind !== "savedIdeas") throw new Error("The backlog didn't open.");
-        expect(list.flows).toContainEqual({ id: approved.flowId, label: revised.name, description: revised.description });
+        expect(list.flows).toContainEqual(expect.objectContaining({ id: approved.flowId, label: revised.name, description: revised.description }));
         const id = list.ideas[0]!.id;
         await orch.act({ type: "savedIdeas.edit", id, title: "Bookstore", prompt: "Write copy for a bookstore", notes: "", projectId: null, flowId: approved.flowId });
         await orch.act({ type: "savedIdeas.start", id });
-        expect(orch.view().modal).toMatchObject({
-            kind: "customFlow", state: { kind: "waiting" }, question: { inputs: [{ label: "First draft", text: "First pass" }] },
+        expect(orch.view()).toMatchObject({
+            modal: null, specGap: { source: "Feedback", context: [{ label: "First draft", text: "First pass" }], card: feedbackCard },
+        });
+        expect(events).toContainEqual({ kind: "light", pairs: [{ from: "idea", to: "custom-flow:draft" }] });
+        expect(events).toContainEqual({ kind: "light", pairs: [{ from: "custom-flow:draft", to: "custom-flow:feedback" }] });
+        await orch.act({ type: "selectFlow", flowId: "plan-flesh-out" });
+        expect(orch.view()).toMatchObject({
+            selectedFlowId: "plan-flesh-out", flowId: approved.flowId, flowGraph: { currentState: "waiting" },
         });
         orch.dispose();
 
         const restarted = create();
         await restarted.init();
-        const modal = restarted.view().modal;
-        if (modal?.kind !== "customFlow" || !modal.question) throw new Error("The feedback checkpoint didn't resume.");
-        await restarted.act({ type: "customFlow.answer", promptId: "stale", answer: "Ignore" });
-        await restarted.act({ type: "customFlow.answer", promptId: modal.question.promptId, answer: "Mention used books" });
-        expect(restarted.view().modal).toMatchObject({ kind: "customFlow", state: { kind: "completed" }, markdown: "Polished website copy" });
+        expect(restarted.view().selectedFlowId).toBe("plan-flesh-out");
+        const prompt = restarted.view().specGap;
+        if (!prompt) throw new Error("The feedback checkpoint didn't resume.");
+        expect(prompt.card).toEqual(feedbackCard);
+        await restarted.act({ type: "specGap", id: "stale", answer: "Ignore" });
+        await restarted.act({ type: "specGap", id: prompt.id, answer: "Mention used books" });
+        expect(events).toContainEqual({ kind: "light", pairs: [{ from: "custom-flow:feedback", to: "custom-flow:polish" }] });
+        expect(restarted.view().modal).toMatchObject({ kind: "customFlowReview", markdown: "Polished website copy" });
         expect(calls.map(({ role }) => role)).toEqual(["flow-architect", "flow-architect", "custom-flow:draft", "custom-flow:polish"]);
         expect(calls.at(-1)?.prompt).toContain("Mention used books");
         expect(calls.every(({ textOnly }) => textOnly)).toBe(true);
@@ -226,6 +248,33 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
         const feature = db.select().from(t.features).get();
         expect(feature).toMatchObject({ status: "ready", branch: null });
         expect(loadFeatureSummary(db, feature?.id)).toMatchObject({ customMarkdown: "Polished website copy" });
+
+        await restarted.act({ type: "selectFlow", flowId: approved.flowId });
+        expect(restarted.view().flowGraph).toMatchObject({
+            title: "Website body copy", completedIds: [],
+            stages: [
+                { id: "custom-flow:draft", title: "First draft", kind: "agent" },
+                { id: "custom-flow:feedback", title: "Feedback", kind: "user" },
+                { id: "custom-flow:polish", title: "Final polish", kind: "agent" },
+            ],
+        });
+        const running = restarted.act({ type: "start", prompt: "Draft bicycle shop copy directly from Intent" });
+        const clarificationId = await Promise.race([clarificationShown, running.then(() => { throw new Error("The draft did not ask its question."); })]);
+        expect(restarted.view()).toMatchObject({
+            flowGraph: { currentId: "custom-flow:draft", currentState: "waiting" },
+            specGap: { id: clarificationId, question: clarification, card: clarificationCard },
+        });
+        await restarted.act({ type: "specGap", id: clarificationId, answer: "Commuting" });
+        await running;
+        expect(restarted.view()).toMatchObject({
+            flowId: approved.flowId, modal: null, specGap: { source: "Feedback" },
+        });
+        expect(restarted.view().flowGraph).toMatchObject({
+            completedIds: ["custom-flow:draft"], currentId: "custom-flow:feedback", currentState: "waiting",
+        });
+        expect(calls.at(-1)?.prompt).toContain("Draft bicycle shop copy directly from Intent");
+        expect(calls.at(-1)?.prompt).toContain("Commuting");
+        expect(db.select().from(t.savedIdeas).all()).toHaveLength(1);
         restarted.dispose();
     } finally {
         db.$client.close();

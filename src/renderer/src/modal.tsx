@@ -1,6 +1,8 @@
 import { ResultView } from "./review-preview.tsx";
-import { useEffect, useRef, useState } from "react";
+import type { FlowOption } from "#shared/flows.ts";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type SpecGapPrompt, type WorkflowStepView } from "#shared/contract.ts";
+import { questionPreviewDocument } from "./question-preview.ts";
 import { splitPatch } from "./diff-view.ts";
 import { SavedIdeasCard } from "./saved-ideas.tsx";
 import { OnboardingCard } from "./onboarding.tsx";
@@ -16,7 +18,11 @@ import { BehaviorAnswersCard } from "./behavior-answers-card.tsx";
 type Act = (action: Action) => void | Promise<void>;
 
 /** A model's HTML mockup, isolated: scripts run, but it can't reach Arbiter. */
-function Mockup({ html, className, title = "Prototype" }: { html: string; className: string; title?: string }) {
+function Mockup({ html, className, title = "Prototype", staticPreview = false }: {
+    html: string; className: string; title?: string; staticPreview?: boolean;
+}) {
+    const srcDoc = useMemo(() => staticPreview ? questionPreviewDocument(html) : html, [staticPreview, html]);
+    const sandbox = staticPreview ? "" : "allow-scripts";
     const [open, setOpen] = useState(false);
     const dialog = useRef<HTMLDialogElement>(null);
     const expand = useRef<HTMLButtonElement>(null);
@@ -34,7 +40,7 @@ function Mockup({ html, className, title = "Prototype" }: { html: string; classN
             <button ref={expand} type="button" onClick={() => setOpen(true)} className="rounded-full quiet-box px-3 py-1 text-xs font-mono">
                 Expand preview<span className="sr-only"> · {title}</span>
             </button>
-            <iframe title={title} sandbox="allow-scripts" srcDoc={html} className={`${className} ${frame}`} />
+            <iframe title={title} sandbox={sandbox} srcDoc={srcDoc} className={`${className} ${frame}`} />
             {open && (
                 <dialog ref={dialog} aria-label={`${title} expanded preview`} onCancel={(event) => { event.preventDefault(); close(); }}
                     className="modal-card m-auto max-h-[94dvh] w-[min(94vw,88rem)] max-w-none rounded-2xl p-4 text-[var(--foreground)] backdrop:bg-black/55">
@@ -42,7 +48,7 @@ function Mockup({ html, className, title = "Prototype" }: { html: string; classN
                         <h3 className="font-medium">{title}</h3>
                         <button type="button" onClick={close} className="rounded-full quiet-box px-3 py-1 text-xs font-mono">Close preview</button>
                     </div>
-                    <iframe title={`${title} large preview`} sandbox="allow-scripts" srcDoc={html} className={`h-[min(78dvh,60rem)] ${frame}`} />
+                    <iframe title={`${title} large preview`} sandbox={sandbox} srcDoc={srcDoc} className={`h-[min(78dvh,60rem)] ${frame}`} />
                 </dialog>
             )}
         </div>
@@ -54,6 +60,7 @@ export function ModalBody(props: {
     permission: PermissionPrompt | null;
     specGap: SpecGapPrompt | null;
     workflowSteps?: WorkflowStepView[];
+    selectedFlow?: FlowOption | undefined;
     act: Act;
 }) {
     const { modal, permission, specGap, act } = props;
@@ -64,11 +71,11 @@ export function ModalBody(props: {
         case "onboarding":
             return <OnboardingCard modal={modal satisfies OnboardingView} act={act} />;
         case "idea":
-            return <IdeaCard modal={modal} act={act} workflowSteps={props.workflowSteps ?? []} />;
+            return <IdeaCard modal={modal} act={act} selectedFlow={props.selectedFlow} workflowSteps={props.workflowSteps ?? []} />;
         case "planReview":
             return <MarkdownReview title="Implementation plan" markdown={modal.markdown} done={() => act({ type: "plan.finish" })} />;
-        case "customFlow":
-            return <CustomFlowCard modal={modal} act={act} />;
+        case "customFlowReview":
+            return <MarkdownReview title={modal.title} markdown={modal.markdown} done={() => act({ type: "customFlow.finish" })} />;
         case "savedIdeas":
             return <SavedIdeasCard modal={modal} act={act} />;
         case "design":
@@ -93,7 +100,7 @@ export function ModalBody(props: {
 }
 
 export function isWide(modal: ModalView | null, interrupt: boolean): boolean {
-    return !interrupt && (modal?.kind === "design" || modal?.kind === "spec" || modal?.kind === "behaviorAnswers" || modal?.kind === "review" || modal?.kind === "savedIdeas" || modal?.kind === "planReview" || modal?.kind === "customFlow");
+    return !interrupt && (modal?.kind === "design" || modal?.kind === "spec" || modal?.kind === "behaviorAnswers" || modal?.kind === "review" || modal?.kind === "savedIdeas" || modal?.kind === "planReview" || modal?.kind === "customFlowReview");
 }
 
 function MarkdownReview({ title, markdown, done }: { title: string; markdown: string; done: () => void }) {
@@ -109,7 +116,7 @@ function MarkdownReview({ title, markdown, done }: { title: string; markdown: st
                         await navigator.clipboard.writeText(markdown);
                         setCopyStatus("Copied");
                     } catch {
-                        setCopyStatus("Copy failed. You can select the plan text.");
+                        setCopyStatus("Copy failed. You can select the text.");
                     }
                 }}>Copy Markdown</button>
                 <button type="button" className="rounded-full selected-fill px-4 py-2" onClick={done}>Done</button>
@@ -118,48 +125,9 @@ function MarkdownReview({ title, markdown, done }: { title: string; markdown: st
     );
 }
 
-function CustomFlowCard({ modal, act }: { modal: Extract<ModalView, { kind: "customFlow" }>; act: Act }) {
-    const [answer, setAnswer] = useState("");
-    const { state, question } = modal;
-    const stageId = state.kind === "completed" ? state.finalStageId : state.stageId;
-    if (state.kind === "completed" && modal.markdown) {
-        return <MarkdownReview title={modal.name} markdown={modal.markdown} done={() => act({ type: "customFlow.finish" })} />;
-    }
-
-    return <section className="space-y-4">
-        <h2 className="font-medium">{modal.name}</h2>
-        <ol className="flex flex-wrap gap-2 text-xs font-mono" aria-label="Flow stages">
-            {modal.stages.map((stage) => <li key={stage.id} aria-current={stage.id === stageId ? "step" : undefined}
-                className={`rounded-full px-3 py-1 ${stage.id === stageId ? "selected-fill" : "quiet-box"}`}>
-                {stage.title}
-            </li>)}
-        </ol>
-        {state.kind === "running" && <p role="status" className="text-sm">Working…</p>}
-        {state.kind === "paused" && <div className="space-y-2">
-            <p role="alert" className="whitespace-pre-wrap text-sm">{state.reason}</p>
-            <button type="button" className="rounded-full selected-fill px-4 py-2 text-xs font-mono" onClick={() => act({ type: "retry" })}>Resume stage</button>
-        </div>}
-        {question && <form className="space-y-3" onSubmit={(event) => {
-            event.preventDefault();
-            if (answer.trim()) act({ type: "customFlow.answer", promptId: question.promptId, answer });
-        }}>
-            {question.inputs.map((input, index) => <details key={index} open className="rounded-lg quiet-box p-3 text-sm">
-                <summary className="cursor-pointer font-medium">{input.label}</summary>
-                <pre className="mt-2 whitespace-pre-wrap wrap-anywhere font-mono text-xs">{input.text}</pre>
-            </details>)}
-            <label className="block space-y-2 text-sm">
-                <span>{question.text}</span>
-                <textarea value={answer} maxLength={20_000} onChange={(event) => setAnswer(event.currentTarget.value)} rows={4} className="quiet-box w-full rounded-lg p-3" />
-            </label>
-            {modal.error && <p role="alert" className="text-xs">{modal.error}</p>}
-            <button type="submit" disabled={!answer.trim()} className="rounded-full selected-fill px-4 py-2 text-xs font-mono disabled:opacity-40">Send feedback</button>
-        </form>}
-    </section>;
-}
-
 // ── 01 · INTENT ──────────────────────────────────────────────────────────────
 
-function IdeaCard({ modal, act, workflowSteps }: { modal: Extract<ModalView, { kind: "idea" }>; act: Act; workflowSteps: WorkflowStepView[] }) {
+function IdeaCard({ modal, act, workflowSteps, selectedFlow }: { selectedFlow?: FlowOption | undefined; modal: Extract<ModalView, { kind: "idea" }>; act: Act; workflowSteps: WorkflowStepView[] }) {
     const [prompt, setPrompt] = useState(modal.prompt);
     const [dismissedFollowUp, setDismissedFollowUp] = useState(false);
     const input = useRef<HTMLInputElement>(null);
@@ -184,37 +152,38 @@ function IdeaCard({ modal, act, workflowSteps }: { modal: Extract<ModalView, { k
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && start()}
-                placeholder="Describe what you want crafted..."
+                placeholder="What would you like to do?"
                 className="w-full bg-transparent text-base sm:text-lg font-normal pb-3 hairline-b focus:outline-none placeholder:text-[var(--muted-foreground)]"
             />
-            {(prompt || modal.completedReview) && (
-                <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+            {(prompt || modal.completedReview || (modal.followUpIdea && !dismissedFollowUp)) && (
+                <div className="flex flex-wrap items-baseline gap-x-4 gap-y-2 text-xs font-mono">
                     {prompt && <button type="button" onClick={() => { setPrompt(""); input.current?.focus(); }} className="underline">Clear idea</button>}
-                    {modal.completedReview && <span className="flex items-center gap-2">
-                        <span className="text-[var(--muted-foreground)]">Last run merged.</span>
+                    {modal.completedReview && (
                         <button type="button" onClick={() => act({ type: "openCompletedReview" })} className="underline">{modal.reviewHasProposal ? "Previous review · suggestion available" : "Previous review"}</button>
-                    </span>}
+                    )}
+                    {modal.followUpIdea && !dismissedFollowUp && !prompt && (
+                        <details className="min-w-0 open:w-full">
+                            <summary className="cursor-pointer text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Suggested follow-up</summary>
+                            <div className="mt-2 space-y-2 rounded-xl quiet-box p-3">
+                                <p className="whitespace-pre-wrap break-words font-sans">{modal.followUpIdea}</p>
+                                <div className="flex gap-3">
+                                    <button type="button" className="underline" onClick={() => { setPrompt(modal.followUpIdea ?? ""); setDismissedFollowUp(true); input.current?.focus(); }}>Use idea</button>
+                                    <button type="button" className="text-[var(--muted-foreground)]" onClick={() => setDismissedFollowUp(true)}>Dismiss</button>
+                                </div>
+                            </div>
+                        </details>
+                    )}
                 </div>
             )}
-            {modal.followUpIdea && !dismissedFollowUp && !prompt && (
-                <div className="space-y-2 rounded-xl quiet-box p-3 text-xs">
-                    <p className="font-medium">Suggested follow-up</p>
-                    <p>{modal.followUpIdea}</p>
-                    <div className="flex gap-3 font-mono">
-                        <button type="button" className="underline" onClick={() => { setPrompt(modal.followUpIdea ?? ""); setDismissedFollowUp(true); input.current?.focus(); }}>Use idea</button>
-                        <button type="button" className="text-[var(--muted-foreground)]" onClick={() => setDismissedFollowUp(true)}>Dismiss</button>
-                    </div>
-                </div>
-            )}
-            <div className="flex items-center justify-between">
-                <button
+            <div className="flex flex-wrap items-center gap-3">
+                {!selectedFlow?.id.startsWith("custom:") && <button
                     type="button"
                     onClick={() => act({ type: "chooseProject" })}
                     className="text-xs font-mono text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition"
                 >
                     {modal.project ? `project · ${modal.project}` : "choose project…"}
-                </button>
-                <div className="flex flex-wrap items-center justify-end gap-2 text-xs font-mono">
+                </button>}
+                <div className="ml-auto flex flex-wrap items-center justify-end gap-2 text-xs font-mono">
                     <button type="button" disabled={!prompt.trim()} onClick={() => act({ type: "savedIdeas.save", prompt })} className="rounded-full quiet-box px-4 py-2 disabled:opacity-40">
                         Save for later
                     </button>
@@ -223,7 +192,7 @@ function IdeaCard({ modal, act, workflowSteps }: { modal: Extract<ModalView, { k
                     </button>
                 </div>
             </div>
-            {workflowSteps.length > 0 && <ul className="space-y-1 text-xs font-mono text-[var(--muted-foreground)]" aria-label="Workflow steps for this run">
+            {(!selectedFlow || selectedFlow.id === "feature-ui") && workflowSteps.length > 0 && <ul className="space-y-1 text-xs font-mono text-[var(--muted-foreground)]" aria-label="Workflow steps for this run">
                 {workflowSteps.map((step) => <li key={step.id}>{step.label}{step.oneTime ? " · next run only" : ""}</li>)}
             </ul>}
             {modal.saveError && <p role="alert" className="text-xs">{modal.saveError}</p>}
@@ -603,16 +572,28 @@ function SpecGapCard({ prompt, act }: { prompt: SpecGapPrompt; act: Act }) {
             <div className="flex items-center justify-between text-xs font-mono text-[var(--muted-foreground)]">
                 <span>{prompt.source ?? "Verify"} · needs your input</span>
             </div>
+            {prompt.context?.map((input, index) => <details key={index} open className="rounded-lg quiet-box p-3 text-sm">
+                <summary className="cursor-pointer font-medium">{input.label}</summary>
+                <pre className="mt-2 whitespace-pre-wrap wrap-anywhere font-mono text-xs">{input.text}</pre>
+            </details>)}
             <p className="text-sm whitespace-pre-line">{prompt.question}</p>
-            <input
-                type="text"
-                autoComplete="off"
-                value={answer}
-                onChange={(e) => setAnswer(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && send()}
-                placeholder="Your answer..."
-                className="w-full bg-transparent text-base font-normal pb-3 hairline-b focus:outline-none placeholder:text-[var(--muted-foreground)]"
-            />
+            {prompt.card?.html && <Mockup html={prompt.card.html} title="Question preview" className="h-56" staticPreview />}
+            {prompt.card?.choices && <fieldset className="space-y-2">
+                <legend className="text-xs font-medium">Suggested answers</legend>
+                {[...new Set(prompt.card.choices)].map((choice) => (
+                    <label key={choice} className="quiet-box flex cursor-pointer items-start gap-2 rounded-lg p-3 text-sm">
+                        <input name={`question-${prompt.id}`} type="radio" checked={answer === choice} onChange={() => setAnswer(choice)} className="mt-1" />
+                        <span>{choice}</span>
+                    </label>
+                ))}
+            </fieldset>}
+            {prompt.context || prompt.card ? <textarea aria-label="Your answer" value={answer} maxLength={20_000} onChange={(e) => setAnswer(e.target.value)}
+                rows={4} className="quiet-box w-full rounded-lg p-3 text-sm" placeholder="Your answer..." />
+                : <input aria-label="Your answer" type="text" autoComplete="off" value={answer}
+                    onChange={(e) => setAnswer(e.target.value)} onKeyDown={(e) => e.key === "Enter" && send()}
+                    placeholder="Your answer..." className="w-full bg-transparent text-base font-normal pb-3 hairline-b focus:outline-none placeholder:text-[var(--muted-foreground)]"
+                />}
+            {prompt.error && <p role="alert" className="text-xs">{prompt.error}</p>}
             <div className="flex justify-end">
                 <button type="button" onClick={send} className="px-5 py-2 rounded-full selected-fill text-xs font-mono font-medium">
                     Send ↵

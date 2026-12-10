@@ -3,6 +3,11 @@ export type CustomFlowInput =
     | { kind: "request" }
     | { kind: "stage"; stageId: string };
 
+export interface FlowQuestionCard {
+    html?: string | undefined;
+    choices?: string[] | undefined;
+}
+
 interface CustomFlowStageBase {
     id: string;
     title: string;
@@ -19,6 +24,7 @@ export type CustomFlowStage =
     | (CustomFlowStageBase & {
         kind: "user";
         question: string;
+        card?: FlowQuestionCard | undefined;
     });
 
 /** The Architect proposes a draft. The app assigns identity on approval. */
