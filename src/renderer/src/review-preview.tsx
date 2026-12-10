@@ -3,7 +3,7 @@ import type { Action, PreviewView } from "#shared/contract.ts";
 
 type Act = (action: Action) => unknown;
 
-const STATUS_TEXT: Record<PreviewView["status"], string> = {
+export const PREVIEW_STATUS_TEXT: Record<PreviewView["status"], string> = {
     starting: "starting the feature branch…",
     running: "running",
     failed: "didn't start",
@@ -11,34 +11,9 @@ const STATUS_TEXT: Record<PreviewView["status"], string> = {
     unconfigured: "no preview command",
 };
 
-/** The concept you picked beside the feature branch actually running. */
-export function ResultView({ preview, protoHtml, protoName, act }: { preview: PreviewView | undefined; protoHtml: string; protoName: string; act: Act }) {
-    const frame = "block w-full h-[clamp(18rem,46vh,34rem)] group-data-[expanded=true]:h-[64dvh] rounded-md border-0";
-    return (
-        <div className="space-y-3">
-            <div className="grid gap-3 md:grid-cols-2">
-                <figure className="space-y-1">
-                    <figcaption className="text-[11px] font-mono text-[var(--muted-foreground)]">concept · {protoName}</figcaption>
-                    <iframe title={`${protoName} concept`} sandbox="allow-scripts" srcDoc={protoHtml} className={`${frame} bg-transparent`} />
-                </figure>
-                <figure className="space-y-1">
-                    <figcaption className="text-[11px] font-mono text-[var(--muted-foreground)]">
-                        built · {preview ? STATUS_TEXT[preview.status] : "preview off"}
-                    </figcaption>
-                    {preview?.liveUrl ? (
-                        <iframe title="The feature branch running" src={preview.liveUrl} sandbox="allow-scripts allow-same-origin allow-forms allow-popups" className={`${frame} bg-white`} />
-                    ) : (
-                        <ResultPlaceholder preview={preview} act={act} />
-                    )}
-                </figure>
-            </div>
-            {preview ? <PreviewCommand preview={preview} act={act} /> : null}
-        </div>
-    );
-}
-
-function ResultPlaceholder({ preview, act }: { preview: PreviewView | undefined; act: Act }) {
-    const box = "flex h-[clamp(18rem,46vh,34rem)] group-data-[expanded=true]:h-[64dvh] flex-col items-start justify-center gap-2 rounded-md quiet-box p-4 text-xs font-mono text-[var(--muted-foreground)]";
+/** What stands in for the live frame while there is nothing to embed. Fills the box it is given. */
+export function ResultPlaceholder({ preview, act }: { preview: PreviewView | undefined; act: Act }) {
+    const box = "flex min-h-full flex-col items-start justify-center gap-2 p-2 text-xs font-mono text-[var(--muted-foreground)] wrap-anywhere";
     if (!preview) return <div className={box}>Previews are off in this session.</div>;
     if (preview.status === "running") {
         return (
@@ -60,7 +35,7 @@ function ResultPlaceholder({ preview, act }: { preview: PreviewView | undefined;
 }
 
 /** The detected or saved command, editable and saved for this project. */
-function PreviewCommand({ preview, act }: { preview: PreviewView; act: Act }) {
+export function PreviewCommand({ preview, act }: { preview: PreviewView; act: Act }) {
     const [command, setCommand] = useState(preview.command);
     const [url, setUrl] = useState(preview.url ?? "");
     useEffect(() => {
