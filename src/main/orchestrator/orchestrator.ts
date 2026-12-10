@@ -196,6 +196,7 @@ interface Checkpoint {
     designFailed?: string[];
     prototypes: Prototype[];
     pickedProtoId?: string;
+    seededLoves?: Array<{ name: string; pitch: string; note: string | null }>;
     revisionFeedback: string;
     buildFeedback?: string;
     verifyFeedback?: string;
@@ -299,6 +300,7 @@ export class Orchestrator {
     private startingFeature = false;
     private abort = new AbortController();
     private lastPrompt = "";
+    private seededLovedPrototypes: Array<{ name: string; pitch: string; note: string | null }> = [];
     private onboarding: OnboardingState | null = null;
     private onboardingError: string | undefined;
     private detectGen = 0;
@@ -553,6 +555,10 @@ export class Orchestrator {
                 return this.pickPrototype(action.id, action.rejected ?? []);
             case "lovePrototype":
                 return this.lovePrototype(action.id, action.loved, action.note);
+            case "loved.set":
+                return this.lovePrototype(action.protoId, action.loved, action.note, action.featureId);
+            case "loved.newRun":
+                return this.lovedNewRun(action.items);
             case "lockBehavior":
                 return this.lockBehavior(action.optionId);
             case "submitBehaviorAnswers":
@@ -966,6 +972,7 @@ export class Orchestrator {
             step: "working",
             designModels: [...pool],
             prototypes: [],
+            ...(this.seededLovedPrototypes.length ? { seededLoves: [...this.seededLovedPrototypes] } : {}),
             revisionFeedback: "",
             tasks: [],
             lit: ["idea"],
@@ -994,6 +1001,7 @@ export class Orchestrator {
             }
         });
         this.feature = feature;
+        this.seededLovedPrototypes = [];
         if (previous) {
             if (previous.customRunId) this.customRunner.abort(previous.customRunId);
             this.abort.abort();
@@ -1259,7 +1267,7 @@ export class Orchestrator {
         await this.guard(async () => {
             const previous = f.prototypes.map((p) => p.name);
             const notes = this.tasteNotes(f);
-            const loves = this.lovedPrototypeEvidence(f).map(({ data: { name, pitch, note } }) => ({ name, pitch, note }));
+            const loves = this.lovedDesignInputs(f);
             const enabledSlots = targets.filter((key) => {
                 const model = MODELS.find((model) => model.key === key);
                 return model && !this.disabledProviders.has(model.provider);
@@ -1332,9 +1340,19 @@ export class Orchestrator {
         this.push();
     }
 
-    private lovePrototype(protoId: string, loved: boolean, note?: string): void {
-        const f = this.feature;
-        const prototype = f?.prototypes.find(({ id }) => id === protoId);
+    private loadStoredCheckpoint(featureId: string): Checkpoint | null {
+        const row = this.d.db.select({ checkpoint: t.features.checkpoint }).from(t.features).where(eq(t.features.id, featureId)).get();
+        if (!row?.checkpoint || typeof row.checkpoint !== "object" || Array.isArray(row.checkpoint)) return null;
+        return row.checkpoint as Checkpoint;
+    }
+
+    private lovePrototype(protoId: string, loved: boolean, note?: string, featureId = this.feature?.id): void {
+        if (!featureId) return;
+        const isCurrent = this.feature?.id === featureId;
+        const f = isCurrent ? this.feature : this.loadStoredCheckpoint(featureId);
+        const prototype = f && Array.isArray(f.prototypes)
+            ? f.prototypes.find((p) => p && typeof p === "object" && p.id === protoId)
+            : undefined;
         if (!f || !prototype) return;
         const updated = { ...prototype, loved, ...(note !== undefined ? { loveNote: note } : {}) };
         const prototypes = f.prototypes.map((p) => p === prototype ? updated : p);
@@ -1343,11 +1361,11 @@ export class Orchestrator {
             this.d.db.transaction((tx) => {
                 // The saved run may be paused or merged; preserve its lifecycle status.
                 const result = tx.update(t.features).set({ checkpoint: { ...f, prototypes }, updatedAt: new Date() })
-                    .where(eq(t.features.id, f.id)).run();
+                    .where(eq(t.features.id, featureId)).run();
                 if (!result.changes) throw new Error("Run no longer exists.");
                 if (this.d.tasteStore && prototype.loved && (!loved || prototype.loveNote !== loveNote)) {
                     const previousEvidence = tx.select({ id: t.decisions.id }).from(t.decisions).where(and(
-                        eq(t.decisions.featureId, f.id), eq(t.decisions.kind, "love-prototype"),
+                        eq(t.decisions.featureId, featureId), eq(t.decisions.kind, "love-prototype"),
                         sql`json_extract(${t.decisions.data}, '$.protoId') = ${protoId}`,
                     ));
                     const removed = tx.delete(t.tasteNoteEvidence).where(inArray(t.tasteNoteEvidence.evidenceId, previousEvidence))
@@ -1357,15 +1375,49 @@ export class Orchestrator {
                         sql`not exists (select 1 from ${t.tasteNoteEvidence} where ${t.tasteNoteEvidence.noteId} = ${t.tasteNotes.id})`,
                     )).run();
                 }
-                this.decision(f, "design", "love-prototype", { protoId, name, pitch, modelKey, loved, note: loveNote ?? null });
+                tx.insert(t.decisions).values({
+                    id: randomUUID(), featureId, stage: "design", kind: "love-prototype",
+                    data: { protoId, name, pitch, modelKey, loved, note: loveNote ?? null },
+                }).run();
             });
         } catch (error) {
             this.d.log(`[orchestrator] Could not save prototype love: ${String(error)}`);
-            if (this.modal?.kind === "design") this.showDesign("Could not save prototype feedback.");
+            if (isCurrent && this.modal?.kind === "design") this.showDesign("Could not save prototype feedback.");
             return;
         }
-        f.prototypes = prototypes;
-        if (this.modal?.kind === "design") this.showDesign();
+        if (isCurrent && this.feature) {
+            this.feature.prototypes = prototypes;
+            if (this.modal?.kind === "design") this.showDesign();
+        }
+    }
+
+    private async lovedNewRun(items: readonly { featureId: string; protoId: string }[]): Promise<void> {
+        const seen = new Set<string>();
+        const seeded: Array<{ name: string; pitch: string; note: string | null }> = [];
+        const checkpoints = new Map<string, Checkpoint | null>();
+        for (const { featureId, protoId } of items) {
+            const key = `${featureId}\0${protoId}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            let f = checkpoints.get(featureId);
+            if (f === undefined) {
+                f = this.feature?.id === featureId ? this.feature : this.loadStoredCheckpoint(featureId);
+                checkpoints.set(featureId, f);
+            }
+            const prototype = f && Array.isArray(f.prototypes)
+                ? f.prototypes.find((p) => p && typeof p === "object" && p.id === protoId)
+                : undefined;
+            if (!prototype || typeof prototype.name !== "string") continue;
+            seeded.push({
+                name: prototype.name,
+                pitch: typeof prototype.pitch === "string" ? prototype.pitch : "",
+                note: typeof prototype.loveNote === "string" ? prototype.loveNote : null,
+            });
+        }
+        this.seededLovedPrototypes = seeded;
+        this.lastPrompt = "";
+        if (this.feature && !this.feature.passed) await this.reset();
+        else this.showIdea(undefined, this.feature?.passed ? this.feature : undefined);
     }
 
     private async pickPrototype(protoId: string, rejectedIds: readonly string[] = []): Promise<void> {
@@ -2460,6 +2512,13 @@ export class Orchestrator {
                 this.d.log(`[orchestrator] Could not apply calibration: ${String(error)}`);
             }
         }
+    }
+
+    private lovedDesignInputs(f: Checkpoint) {
+        return [
+            ...(f.seededLoves ?? []),
+            ...this.lovedPrototypeEvidence(f).map(({ data: { name, pitch, note } }) => ({ name, pitch, note })),
+        ];
     }
 
     private lovedPrototypeEvidence(f: Checkpoint) {
