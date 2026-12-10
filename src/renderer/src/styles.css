@@ -140,3 +140,41 @@ button { cursor: pointer; }
 @media (max-width: 520px) {
   .history-main { padding: 14px; }
 }
+
+/* ── Loved view ("Roads Not Taken"): two-lane run cards + grayscale built aside. ── */
+.loved-lane {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 230px;
+  gap: 22px;
+}
+.loved-ideas-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 16px;
+  align-content: start;
+}
+.loved-built {
+  border-left: 1px dashed #343845;
+  padding-left: 20px;
+}
+.loved-built-frame {
+  opacity: 0.5;
+  filter: grayscale(1);
+  transition: opacity 180ms ease, filter 180ms ease;
+}
+.loved-built-thumb:hover .loved-built-frame,
+.loved-built-frame:hover {
+  opacity: 1;
+  filter: none;
+}
+
+@media (max-width: 720px) {
+  .loved-lane {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .loved-built {
+    border-left: 0;
+    padding-left: 0;
+    max-width: 260px;
+  }
+}

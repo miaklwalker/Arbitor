@@ -9,4 +9,6 @@ export const CLUSTER_CLASS = "inline-flex items-center gap-0.5";
 /** The thin rule between clusters; hidden once the strip is narrow enough to wrap. */
 export const RULE_CLASS = "mx-0.5 h-4 w-px bg-[var(--border)]/85 max-[720px]:hidden";
 export const TOOL_CLASS = "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-[9px] py-[5px] transition-colors hover:bg-[var(--foreground)]/6 hover:text-[var(--foreground)]";
+export const TOOL_ACTIVE_CLASS = "bg-[var(--foreground)]/9 text-[var(--foreground)]";
+export const LOVED_ACTIVE_CLASS = "bg-[var(--foreground)]/9 text-[#ff8da1]";
 export const STOP_CLASS = `${TOOL_CLASS} border border-red-400/30 bg-red-400/12 text-red-200 hover:bg-red-400/22`;
