@@ -1,22 +1,28 @@
-import { Fragment, useEffect, useRef } from "react";
+import { Fragment, useEffect, useEffectEvent, useRef } from "react";
 import {
     acceptDiff,
     canSend,
+    clearRemoval,
     closeSplit,
     durationSegments,
-    EMPTY_TARGETS_TEXT,
     FLOW_EDIT_INTENTS,
     findNode,
     type FlowEditNode,
     type FlowEditState,
     forkBranch,
+    isRemovable,
     openSplit,
+    removalBarText,
+    removeSelected,
     sendSuggestion,
     setIntent,
     setNote,
     setSplitValue,
     submitSplit,
+    taskKey,
+    toggleRemoval,
     toggleTag,
+    undoRemoval,
     untag,
 } from "./flow-edit-state.ts";
 
@@ -32,13 +38,35 @@ export function FlowEditWorkspace({ state, update }: { state: FlowEditState; upd
     const branchCount = nodes.filter((node) => node.proposed).length;
     const plural = (count: number, word: string, many = `${word}s`) => `${count} ${count === 1 ? word : many}`;
 
+    const onShortcut = useEffectEvent((event: KeyboardEvent) => {
+        // The split dialog and text fields keep their own Backspace, undo and Escape.
+        if (state.split || event.isComposing) return;
+        if (event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable]")) return;
+        if (event.key === "Backspace" || event.key === "Delete") {
+            event.preventDefault();
+            update(removeSelected);
+        } else if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "z") {
+            event.preventDefault();
+            update(undoRemoval);
+        } else if (event.key === "Escape") {
+            event.preventDefault();
+            update(clearRemoval);
+        }
+    });
+
+    useEffect(() => {
+        const onKeyDown = (event: KeyboardEvent) => onShortcut(event);
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, []);
+
     return (
-        <main className="dot-field absolute inset-0 z-[25] flex flex-col gap-3 overflow-y-auto bg-[var(--background)] px-6 pt-5 pb-16 max-[720px]:px-3.5" aria-label="Flow edit workspace">
+        <main className="dot-field absolute inset-0 z-[25] flex flex-col gap-3 overflow-y-auto bg-[var(--background)] px-6 pt-5 pb-32 max-[720px]:px-3.5" aria-label="Flow edit workspace">
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
                 <div>
                     <h1 className="text-[15px] font-semibold">Feature Build Flow — Suggest Changes Directly on Canvas</h1>
                     <p className={`text-xs ${muted}`}>
-                        Click nodes to tag them with <span className="font-mono">@</span>, click <span className="font-mono">+ ∥</span> on any wire to fork a parallel branch, or split long stages into concurrent tasks.
+                        Click any added branch or task to select it. Click more to select several.
                     </p>
                 </div>
                 <ul className={`flex flex-wrap gap-3 font-mono text-[11px] ${muted}`} aria-label="Legend">
@@ -61,7 +89,7 @@ export function FlowEditWorkspace({ state, update }: { state: FlowEditState; upd
                         <Fragment key={column[0]?.id ?? index}>
                             <div className="flex flex-col gap-2.5">
                                 {column.map((node) => (
-                                    <StageCard key={node.id} node={node} selected={state.selected.includes(node.id)} update={update} />
+                                    <StageCard key={node.id} node={node} tagged={state.selected.includes(node.id)} removal={state.removal} update={update} />
                                 ))}
                             </div>
                             {index < state.columns.length - 1 ? (
@@ -79,7 +107,7 @@ export function FlowEditWorkspace({ state, update }: { state: FlowEditState; upd
 
             <section className="modal-card mx-auto flex w-full max-w-[860px] shrink-0 flex-col gap-2.5 rounded-2xl px-4 py-3.5" aria-label="Flow suggestion composer">
                 <div className="flex flex-wrap items-center gap-1.5">
-                    {state.selected.length === 0 ? <p className={`text-xs ${muted}`}>{EMPTY_TARGETS_TEXT}</p> : (
+                    {state.selected.length === 0 ? <p className={`text-xs ${muted}`}>No nodes tagged yet — use <span className="font-mono">@ Tag</span> on any node or add a parallel branch.</p> : (
                         <>
                             <span className={`font-mono text-[11px] ${muted}`}>Targets:</span>
                             {state.selected.map((id) => {
@@ -105,62 +133,81 @@ export function FlowEditWorkspace({ state, update }: { state: FlowEditState; upd
                 </div>
                 <form className="flex flex-wrap items-end gap-2.5" onSubmit={(event) => { event.preventDefault(); update(sendSuggestion); }}>
                     <input type="text" aria-label="Optional note" value={state.note} onChange={(event) => { const { value } = event.currentTarget; update((s) => setNote(s, value)); }}
-                        placeholder="Optional note (not required if you selected nodes or added a parallel branch)…"
+                        placeholder="Optional note (not required if you tagged nodes or added a parallel branch)…"
                         className="min-w-[220px] flex-1 rounded-[10px] border border-[var(--border)] bg-[var(--background)] px-[11px] py-[9px] text-[12.5px]" />
                     <button type="submit" disabled={!canSend(state)} className="selected-fill rounded-full px-4 py-[9px] text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40">Send edit suggestion</button>
                 </form>
             </section>
+
+            <div className="modal-card fixed bottom-16 left-1/2 z-10 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-3 whitespace-nowrap rounded-full py-2 pr-2.5 pl-[18px] text-xs" role="toolbar" aria-label="Remove and undo">
+                <span role="status" className="min-w-0 truncate">{removalBarText(state)}</span>
+                <button type="button" disabled={state.removal.length === 0} onClick={() => update(removeSelected)}
+                    className="rounded-full border border-red-300 bg-red-300 px-3.5 py-[7px] font-semibold text-red-950 disabled:cursor-default disabled:opacity-35">
+                    Remove<kbd className="ml-1.5 font-mono text-[10px] opacity-70">⌫</kbd>
+                </button>
+                <button type="button" disabled={state.history.length === 0} onClick={() => update(undoRemoval)}
+                    className="rounded-full border border-[var(--border)] bg-[var(--background)] px-3.5 py-[7px] font-semibold disabled:cursor-default disabled:opacity-35">
+                    Undo<kbd className="ml-1.5 font-mono text-[10px] opacity-70">⌘Z</kbd>
+                </button>
+            </div>
 
             {state.split ? <SplitDialog split={state.split} update={update} /> : null}
         </main>
     );
 }
 
-function StageCard({ node, selected, update }: { node: FlowEditNode; selected: boolean; update: Update }) {
+function StageCard({ node, tagged, removal, update }: { node: FlowEditNode; tagged: boolean; removal: string[]; update: Update }) {
     const hold = node.kind === "user";
-    const border = selected
-        ? "border-sky-300 ring-1 ring-sky-300/35"
-        : node.proposed ? "border-sky-300/65"
+    const added = isRemovable(node);
+    const selected = removal.includes(node.id);
+    const border = added ? "border-sky-300/65"
         : node.bottleneck ? "border-red-300/55"
         : hold ? "border-amber-300/50"
         : "border-[var(--border)] hover:border-[var(--foreground)]/45";
-    const fill = node.proposed ? "bg-sky-300/6" : hold ? "bg-amber-300/5" : "bg-[var(--card)]/95";
+    const fill = added ? "bg-sky-300/6" : hold ? "bg-amber-300/5" : "bg-[var(--card)]/95";
+    const outline = "outline-2 outline-offset-2 outline-[var(--foreground)] outline-solid";
 
     return (
         // The title button inside is the keyboard path; its click bubbles here.
         // biome-ignore lint/a11y/useKeyWithClickEvents: see above
-        <article onClick={() => update((s) => toggleTag(s, node.id))}
-            className={`flex w-56 cursor-pointer flex-col gap-2 rounded-xl border p-3 transition-[border-color,box-shadow] ${node.proposed ? "border-dashed" : ""} ${border} ${fill}`}>
-            <div className="flex items-center justify-between gap-1.5">
-                <button type="button" aria-pressed={selected} className="min-w-0 text-left">
-                    <span className="block text-[13px] font-semibold [overflow-wrap:anywhere]">{node.title}</span>
-                    <span className={`block text-[11px] ${node.bottleneck ? "text-red-300" : muted}`}>{node.subtitle}</span>
-                </button>
-                {hold ? (
-                    <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-300/40 px-[7px] py-0.5 font-mono text-[10.5px] text-amber-300">
-                        <span className="size-[7px] rounded-full bg-amber-300" aria-hidden="true" />Hold
-                    </span>
-                ) : (
-                    <span className={`inline-flex shrink-0 divide-x divide-[var(--border)] overflow-hidden rounded-full border border-[var(--border)] bg-[var(--background)] font-mono text-[10.5px] ${muted}`}>
-                        {(node.durationMs === null ? ["—"] : durationSegments(node.durationMs)).map((segment) => (
-                            <span key={segment} className="px-1.5 py-px">{segment}</span>
-                        ))}
-                    </span>
-                )}
-            </div>
+        <article onClick={() => update((s) => toggleRemoval(s, node.id))}
+            className={`flex w-56 cursor-pointer flex-col gap-2 rounded-xl border p-3 transition-[border-color] ${node.proposed ? "border-dashed" : ""} ${border} ${fill} ${selected ? outline : ""}`}>
+            <button type="button" aria-pressed={added ? selected : undefined} className="min-w-0 text-left">
+                <span className="block text-[13px] font-semibold [overflow-wrap:anywhere]">{node.title}</span>
+                <span className={`block text-[11px] ${hold ? "text-amber-300" : muted}`}>
+                    {hold ? "● Hold · paused for clarification" : added ? node.subtitle : "Agent"}
+                </span>
+            </button>
+            {node.durationMs !== null ? (
+                <span className={`inline-flex self-start divide-x divide-[var(--border)] overflow-hidden rounded-full border border-[var(--border)] bg-[var(--background)] font-mono text-[10.5px] ${muted}`}>
+                    {durationSegments(node.durationMs).map((segment) => (
+                        <span key={segment} className="px-1.5 py-px">{segment}</span>
+                    ))}
+                </span>
+            ) : null}
             {node.splits.length > 0 ? (
                 <ul className="flex flex-col gap-1 border-t border-[var(--border)]/65 pt-[7px] font-mono text-[11px]">
-                    {node.splits.map((task, index) => (
-                        // biome-ignore lint/suspicious/noArrayIndexKey: tasks are only appended, and names may repeat
-                        <li key={index} className="rounded-md border border-dashed border-emerald-300/45 bg-emerald-300/7 px-[7px] py-[3px] text-emerald-100 [overflow-wrap:anywhere]">∥ {task}</li>
-                    ))}
+                    {node.splits.map((task, index) => {
+                        const key = taskKey(node.id, index);
+                        const picked = removal.includes(key);
+                        return (
+                            <li key={key}>
+                                <button type="button" aria-pressed={picked} onClick={(event) => { event.stopPropagation(); update((s) => toggleRemoval(s, key)); }}
+                                    className={`w-full cursor-pointer rounded-md border border-dashed border-emerald-300/45 bg-emerald-300/7 px-[7px] py-[3px] text-left text-emerald-100 [overflow-wrap:anywhere] ${picked ? outline : ""}`}>
+                                    ∥ {task}
+                                </button>
+                            </li>
+                        );
+                    })}
                 </ul>
             ) : null}
-            {!hold ? (
-                <div>
+            <div className="flex flex-wrap gap-1.5">
+                <button type="button" aria-pressed={tagged} aria-label={`Tag ${node.title}`} className={`${tiny} ${tagged ? "!border-sky-300 !text-sky-300" : ""}`}
+                    onClick={(event) => { event.stopPropagation(); update((s) => toggleTag(s, node.id)); }}>@ {tagged ? "Tagged" : "Tag"}</button>
+                {!hold ? (
                     <button type="button" className={tiny} onClick={(event) => { event.stopPropagation(); update((s) => openSplit(s, node.id)); }}>+ Concurrent task</button>
-                </div>
-            ) : null}
+                ) : null}
+            </div>
         </article>
     );
 }
