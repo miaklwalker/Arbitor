@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Action, BehaviorItem, ModalView } from "#shared/contract.ts";
 import {
     initialTriage,
+    parseSummary,
     shouldAutoAdvance,
     toAnswers,
     triageCounts,
@@ -29,24 +30,26 @@ describe("behavior answers triage", () => {
             items: modal.items,
             index: 0,
             overview: false,
+            fullSpec: false,
             verdicts: ["unreviewed", "unreviewed", "unreviewed", "unreviewed"],
             notes: ["", "", "", ""],
             noteError: null,
             sendError: null,
             sent: false,
         });
-        expect(triageCounts(state)).toEqual({ important: 0, notNeeded: 0, wrong: 0, triaged: 0, total: 4 });
-        expect(validateSend(state)).toEqual(expect.any(String));
+        expect(triageCounts(state)).toEqual({ agree: 0, important: 0, notNeeded: 0, wrong: 0, triaged: 0, total: 4 });
+        expect(validateSend(state)).toBe("Choose a verdict for at least one item before sending.");
     });
 
     it("cannot submit an empty review", () => {
         const state = initialTriage([]);
-        expect(triageCounts(state)).toEqual({ important: 0, notNeeded: 0, wrong: 0, triaged: 0, total: 0 });
+        expect(triageCounts(state)).toEqual({ agree: 0, important: 0, notNeeded: 0, wrong: 0, triaged: 0, total: 0 });
         expect(validateSend(state)).toEqual(expect.any(String));
         expect(toAnswers(state)).toEqual([]);
     });
 
     it.each([
+        ["agree", true],
         ["important", true],
         ["notNeeded", true],
         ["wrong", false],
@@ -68,11 +71,12 @@ describe("behavior answers triage", () => {
         expect(validateSend(unmarked)).toEqual(expect.any(String));
     });
 
-    it("only requests auto-advance for a newly selected important or not-needed verdict before the last item", () => {
+    it("only requests auto-advance for a newly selected agree, important, or not-needed verdict before the last item", () => {
         const state = triageReducer(initialTriage(modal.items), { type: "verdict", verdict: "important" });
-        expect(shouldAutoAdvance(state, { type: "verdict", verdict: "notNeeded" })).toBe(true);
+        expect(shouldAutoAdvance(state, { type: "verdict", verdict: "agree" })).toBe(true);
 
         const last = triageReducer(state, { type: "jump", index: 3 });
+        expect(shouldAutoAdvance(last, { type: "verdict", verdict: "agree" })).toBe(false);
         expect(shouldAutoAdvance(last, { type: "verdict", verdict: "important" })).toBe(false);
         expect(shouldAutoAdvance(last, { type: "verdict", verdict: "notNeeded" })).toBe(false);
         expect(shouldAutoAdvance(initialTriage([]), { type: "verdict", verdict: "important" })).toBe(false);
@@ -85,10 +89,55 @@ describe("behavior answers triage", () => {
             { type: "escape" },
             { type: "note", text: "Feedback" },
             { type: "sent" },
+            { type: "toggleFullSpec" },
+            { type: "reviewAgain" },
         ];
         for (const event of otherEvents) {
             expect(shouldAutoAdvance(state, event)).toBe(false);
         }
+    });
+
+    it("opens and closes the full spec on the active card", () => {
+        const state = initialTriage(modal.items);
+        const expanded = triageReducer(state, { type: "toggleFullSpec" });
+        expect(expanded).toMatchObject({ index: 0, fullSpec: true });
+        expect(triageReducer(expanded, { type: "toggleFullSpec" })).toMatchObject({ index: 0, fullSpec: false });
+    });
+
+    it.each([
+        [{ type: "prev" }, 0],
+        [{ type: "next" }, 2],
+        [{ type: "jump", index: 3 }, 3],
+    ] as const)("collapses the full spec when navigating with %j", (event, index) => {
+        const active = triageReducer(initialTriage(modal.items), { type: "jump", index: 1 });
+        const expanded = triageReducer(active, { type: "toggleFullSpec" });
+        expect(triageReducer(expanded, event)).toMatchObject({ index, fullSpec: false });
+    });
+
+    it.each(["agree", "important", "notNeeded", "wrong"] as const)(
+        "returns to the active card when applying %s from Overview",
+        (verdict) => {
+            const active = triageReducer(initialTriage(modal.items), { type: "jump", index: 1 });
+            const overview = triageReducer(active, { type: "toggleOverview" });
+            const marked = triageReducer(overview, { type: "verdict", verdict });
+            expect(marked).toMatchObject({
+                overview: false,
+                index: 1,
+                verdicts: ["unreviewed", verdict, "unreviewed", "unreviewed"],
+            });
+        },
+    );
+
+    it("can submit a partial review with Agree as the only verdict", () => {
+        const state = triageReducer(initialTriage(modal.items), { type: "verdict", verdict: "agree" });
+        expect(validateSend(state)).toBeNull();
+        expect(triageCounts(state)).toEqual({ agree: 1, important: 0, notNeeded: 0, wrong: 0, triaged: 1, total: 4 });
+        expect(toAnswers(state)).toEqual([
+            { id: "c", verdict: "agree" },
+            { id: "a", verdict: "unreviewed" },
+            { id: "b", verdict: "unreviewed" },
+            { id: "d", verdict: "unreviewed" },
+        ]);
     });
 
     it("clamps step navigation at the first and last items", () => {
@@ -111,7 +160,7 @@ describe("behavior answers triage", () => {
         expect(triageReducer(overview, { type: "jump", index: 3 })).toMatchObject({ overview: false, index: 3 });
     });
 
-    it.each(["wrong", "important", "notNeeded"] as const)(
+    it.each(["wrong", "agree", "important", "notNeeded"] as const)(
         "clears note errors and preserves feedback when selecting %s on a wrong item",
         (verdict) => {
             const wrong = triageReducer(initialTriage(modal.items), { type: "verdict", verdict: "wrong" });
@@ -150,10 +199,12 @@ describe("behavior answers triage", () => {
             { type: "verdict", verdict: "important" },
             { type: "next" },
             { type: "verdict", verdict: "notNeeded" },
+            { type: "jump", index: 3 },
+            { type: "verdict", verdict: "agree" },
         ];
         const state = events.reduce(triageReducer, initialTriage(modal.items));
 
-        expect(triageCounts(state)).toEqual({ important: 1, notNeeded: 1, wrong: 1, triaged: 3, total: 4 });
+        expect(triageCounts(state)).toEqual({ agree: 1, important: 1, notNeeded: 1, wrong: 1, triaged: 4, total: 4 });
         expect(validateSend(state)).toBeNull();
         const action: Extract<Action, { type: "submitBehaviorAnswers" }> = {
             type: "submitBehaviorAnswers",
@@ -163,12 +214,54 @@ describe("behavior answers triage", () => {
             { id: "c", verdict: "important" },
             { id: "a", verdict: "notNeeded" },
             { id: "b", verdict: "wrong", note: "Keep it in the inbox." },
-            { id: "d", verdict: "unreviewed" },
+            { id: "d", verdict: "agree" },
         ]);
 
         const sent = triageReducer(state, { type: "sent" });
         expect(sent.sent).toBe(true);
         expect(triageCounts(sent)).toEqual(triageCounts(state));
         expect(toAnswers(sent)).toEqual(action.answers);
+
+        const reopened = triageReducer(sent, { type: "reviewAgain" });
+        expect(reopened.sent).toBe(false);
+        expect(reopened.verdicts).toEqual(state.verdicts);
+        expect(reopened.notes).toEqual(state.notes);
+        expect(toAnswers(reopened)).toEqual(action.answers);
+    });
+});
+
+describe("parseSummary", () => {
+    it("keeps surrounding prose and maps multiple phrases to their UI parts", () => {
+        expect(parseSummary("Place the [[wordmark|mark]] left and [[run controls|run-controls]] right.")).toEqual([
+            { text: "Place the " },
+            { text: "wordmark", part: "mark" },
+            { text: " left and " },
+            { text: "run controls", part: "run-controls" },
+            { text: " right." },
+        ]);
+    });
+
+    it("keeps adjacent phrases separate even when they refer to the same part", () => {
+        expect(parseSummary("[[Save|save]][[draft|save]]")).toEqual([
+            { text: "Save", part: "save" },
+            { text: "draft", part: "save" },
+        ]);
+    });
+
+    it.each([
+        "Keep edits locally.",
+        "Place the [[wordmark|mark",
+        "Place the [[wordmark]] left.",
+        "Place the [[wordmark|]] left.",
+        "Place the [[|mark]] left.",
+    ])("keeps %j as plain text", (summary) => {
+        expect(parseSummary(summary)).toEqual([{ text: summary }]);
+    });
+
+    it("preserves unclosed markup after a valid phrase", () => {
+        expect(parseSummary("[[Wordmark|mark]] followed by [[unfinished")).toEqual([
+            { text: "Wordmark", part: "mark" },
+            { text: " followed by [[unfinished" },
+        ]);
     });
 });
