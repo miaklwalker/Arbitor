@@ -2,25 +2,34 @@ import type { Action, StageKey, ViewState } from "#shared/contract.ts";
 import { FLOW_LIMITS } from "#shared/custom-flow-validate.ts";
 import type { FlowCanvasStage } from "#shared/flows.ts";
 import { BUILTIN_STAGES } from "#shared/main-flow.ts";
-import { STAGE_DESCRIPTIONS } from "./stage-details.tsx";
+import { MODELS, PROVIDER_LABELS } from "#shared/models.ts";
+import { NEUTRAL_WEIGHT } from "./route-weights.ts";
+import { STAGE_DESCRIPTIONS, STAGE_HANDOFFS } from "./stage-details.tsx";
 import { MAIN_FLOW_STAGES } from "./main-flow-canvas.ts";
 
-type ModelChoice = ViewState["models"][number];
+export type StageCardKind = "Arena" | "Agent" | "Split" | "Check" | "You answer";
 
-/** One set of models a stage chooses from, and the action that saves a new set. */
+/** One set of models a stage chooses from, ranked, and the action that saves a new set. */
 export interface StageCardPool {
-    label?: string;
+    label: string;
     models: string[];
-    choices: ModelChoice[];
+    /** The pool, best win rate first. */
+    rows: Array<{ model: string; provider: string; winRate: number }>;
+    /** Every other model, best win rate first. */
+    add: Array<{ model: string; winRate: number }>;
     set: (models: string[]) => Action;
+    /** Present only when the backend refuses some pools. */
+    allows?: (models: string[]) => boolean;
 }
 
-/** A choice of one value, like how many contestants an arena runs. */
-export interface StageCardSetting {
-    label: string;
-    value: string;
-    options: Array<{ value: string; label: string }>;
-    set: (value: string) => Action;
+/** How many of an arena's ranked pool compete. */
+export interface StageCardArena {
+    count: number;
+    whole: boolean;
+    min: number;
+    /** Present when the arena stores a fixed number up to this, and so cannot run its whole pool. */
+    cap?: number;
+    set: (size: number | null) => Action;
 }
 
 /**
@@ -30,11 +39,40 @@ export interface StageCardSetting {
  */
 export interface StageCardModel {
     title: string;
-    badge?: string;
+    kind: StageCardKind;
     description: string;
-    notes: string[];
-    settings: StageCardSetting[];
+    takes: string;
+    handsOn: string;
+    arena?: StageCardArena;
     pools: StageCardPool[];
+    footer?: string;
+}
+
+export function addModel(models: string[], model: string): string[] {
+    return models.includes(model) ? models : [...models, model];
+}
+
+/** A pool never becomes empty: removing its last model leaves it as it was. */
+export function removeModel(models: string[], model: string): string[] {
+    const next = models.filter((key) => key !== model);
+    return next.length ? next : models;
+}
+
+export function pinModel(model: string): string[] {
+    return [model];
+}
+
+export function effectiveContestants(count: number | null, whole: boolean, poolSize: number, min = 1): number {
+    return whole || count === null ? poolSize : Math.min(poolSize, Math.max(min, count));
+}
+
+export function stepContestants(current: number, delta: number, poolSize: number, min = 1): number {
+    return effectiveContestants(current + delta, false, poolSize, min);
+}
+
+/** The count a cut line dragged to `pointerY` stands for: the rows whose midpoint is above it. */
+export function cutCountFromPointer(rowMidpoints: number[], pointerY: number, min = 1): number {
+    return effectiveContestants(rowMidpoints.filter((middle) => middle < pointerY).length, false, rowMidpoints.length, min);
 }
 
 /**
@@ -48,15 +86,23 @@ interface CardStage {
     title: string;
     kind: FlowCanvasStage["kind"] | "input";
     description: string;
-    pools: ReadonlyArray<{ key: string; label?: string }>;
+    takes: string;
+    handsOn: string;
+    pools: ReadonlyArray<{ key: string; label?: string; route?: string }>;
     /** An arena's contestants; null when it runs its whole pool. */
     contestants?: number | null;
     /** The smallest arena it may be, and whether it may run its whole pool. */
     arena?: { min: number; whole: boolean };
 }
 
-const NEXT_RUN = "Changes apply to the next run.";
-const ROUTING = "Arbiter ranks this pool by what routing has learned for each run, and skips disabled or spent models.";
+const FOOTER = "Routing ranks the pool each run and skips disabled or spent models. Changes apply to the next run.";
+
+const KINDS: Record<CardStage["kind"], StageCardKind> = {
+    arena: "Arena", agent: "Agent", split: "Split", check: "Check", user: "You answer", input: "You answer", builtin: "Agent",
+};
+
+/** The canvas route whose learned weights rank each built-in pool; Verify has none. */
+const BUILTIN_ROUTES: Record<string, string> = { design: "design", spec: "spec", "build:build": "build", "build:test": "test" };
 
 /** The built-in stage each canvas column of UI Build stands for. */
 const BUILTIN_OF_COLUMN: Partial<Record<StageKey, string>> = { design: "design", spec: "spec", parallel: "build", verify: "verify", review: "review" };
@@ -65,16 +111,21 @@ const BUILTIN_OF_COLUMN: Partial<Record<StageKey, string>> = { design: "design",
 function cardStage(view: ViewState, columnId: string): CardStage | null {
     const flowId = view.flowId ?? view.selectedFlowId;
     if (columnId.startsWith("custom-flow:")) {
-        const stage = view.flowGraph?.stages.find(({ id }) => id === columnId);
+        const graph = view.flowGraph;
+        const stage = graph?.stages.find(({ id }) => id === columnId);
         if (!stage) return null;
         const id = columnId.slice("custom-flow:".length);
-        const pools = stage.kind === "user" ? []
+        const keys: Array<{ key: string; label?: string }> = stage.kind === "user" ? []
             : stage.kind === "split" && stage.lanes?.length
                 ? stage.lanes.map((lane) => ({ key: `${id}:${lane.id}`, label: `${lane.title} models` }))
                 : [{ key: id }];
+        const pools = keys.map((pool) => ({ ...pool, route: `custom-flow:${pool.key}` }));
+        const at = graph!.stages.indexOf(stage);
         return {
             flowId, id, title: stage.title, kind: stage.kind,
             description: stage.detail ?? (stage.kind === "user" ? "This stage stops to ask you a question." : "A model does this stage."),
+            takes: graph!.stages[at - 1]?.title ?? "previous stage",
+            handsOn: graph!.stages[at + 1]?.title ?? "next stage",
             pools,
             ...(stage.kind === "arena" ? { contestants: stage.contestants ?? 2, arena: { min: 2, whole: false } } : {}),
         };
@@ -82,50 +133,67 @@ function cardStage(view: ViewState, columnId: string): CardStage | null {
     const column = MAIN_FLOW_STAGES.find(({ key }) => key === columnId);
     if (!column) return null;
     const builtin = BUILTIN_STAGES.find(({ id }) => id === BUILTIN_OF_COLUMN[column.key]);
-    if (!builtin) return { flowId, id: column.key, title: column.title, kind: "input", description: STAGE_DESCRIPTIONS[column.key], pools: [] };
+    if (!builtin) return { flowId, id: column.key, title: column.title, kind: "input", description: STAGE_DESCRIPTIONS[column.key], ...STAGE_HANDOFFS[column.key], pools: [] };
     return {
         flowId, id: builtin.id, title: column.title, kind: builtin.kind,
-        description: STAGE_DESCRIPTIONS[column.key], pools: builtin.pools,
+        description: STAGE_DESCRIPTIONS[column.key], ...STAGE_HANDOFFS[column.key],
+        pools: builtin.pools.map((pool) => {
+            const route = BUILTIN_ROUTES[pool.key];
+            return route ? { ...pool, route } : pool;
+        }),
         ...(builtin.kind === "arena" ? { contestants: view.designModelLimit ?? null, arena: { min: 1, whole: true } } : {}),
     };
 }
 
-/** The badge a stage's card shows: who does it, or its one pool. */
-function badge(stage: CardStage, pools: StageCardPool[]): string | undefined {
-    if (stage.kind === "user") return "You answer";
-    if (pools.length !== 1) return undefined;
-    const { models } = pools[0]!;
-    if (models.length === 1) return `Pinned to ${models[0]}`;
-    const spread = stage.kind === "arena" ? "contestant" : stage.kind === "split" ? "lane" : undefined;
-    return spread ? `${models.length} models, one per ${spread}` : `${models.length} candidate models`;
-}
+const opusClass = (models: string[]) => models.some((key) => MODELS.some((model) => model.key === key && model.opusClass));
+
+const DEFAULT_LABELS: Partial<Record<StageCardKind, string>> = { Arena: "Contestants", Check: "Verifier" };
 
 /** The card for the stage behind canvas column `columnId`, or null when the canvas has no such stage. */
 export function stageCard(view: ViewState, columnId: string): StageCardModel | null {
     const stage = cardStage(view, columnId);
     if (!stage) return null;
+    const kind = KINDS[stage.kind];
     const flowPools = view.flows.find(({ id }) => id === stage.flowId)?.stageModelPools ?? {};
-    const pools: StageCardPool[] = stage.pools.map(({ key, label }) => ({
-        ...(label ? { label } : {}),
-        models: flowPools[key] ?? [],
-        choices: view.models,
-        set: (models) => ({ type: "setStageModels", flowId: stage.flowId, stageId: key, models }),
-    }));
-    const settings: StageCardSetting[] = [];
+    const pools = stage.pools.map(({ key, label, route }): StageCardPool => {
+        const models = flowPools[key] ?? [];
+        const winRate = (model: string) => Math.round(((route ? view.routeWeights?.[route]?.[model] : undefined) ?? NEUTRAL_WEIGHT) * 100);
+        const ranked = <T extends { winRate: number }>(items: T[]) => items.sort((a, b) => b.winRate - a.winRate);
+        return {
+            label: label ?? DEFAULT_LABELS[kind] ?? "Candidates",
+            models,
+            rows: ranked(models.map((model) => {
+                const provider = view.models.find((choice) => choice.key === model)?.provider;
+                return { model, provider: provider ? PROVIDER_LABELS[provider] : "", winRate: winRate(model) };
+            })),
+            add: ranked(view.models.filter(({ key: model }) => !models.includes(model)).map(({ key: model }) => ({ model, winRate: winRate(model) }))),
+            set: (next) => ({ type: "setStageModels", flowId: stage.flowId, stageId: key, models: next }),
+            // Verify never downgrades: its pool needs an Opus-class model.
+            ...(key === "verify" && stage.kind === "check" ? { allows: opusClass } : {}),
+        };
+    });
+    let arena: StageCardArena | undefined;
     if (stage.arena) {
-        const most = stage.arena.whole ? view.models.length : FLOW_LIMITS.contestants;
-        const sizes = Array.from({ length: Math.max(0, most - stage.arena.min + 1) }, (_, i) => String(stage.arena!.min + i));
-        settings.push({
-            label: "Contestants",
-            value: stage.contestants == null ? "all" : String(stage.contestants),
-            options: [...(stage.arena.whole ? [{ value: "all", label: "Whole pool" }] : []), ...sizes.map((value) => ({ value, label: value }))],
-            set: (value) => ({ type: "setArenaSize", flowId: stage.flowId, stageId: stage.id, size: value === "all" ? null : Number(value) }),
-        });
+        const { min, whole: mayBeWhole } = stage.arena;
+        const cap = mayBeWhole ? undefined : FLOW_LIMITS.contestants;
+        const most = cap ?? view.models.length;
+        const stored = stage.contestants ?? null;
+        const poolSize = pools[0]?.models.length ?? 0;
+        arena = {
+            count: effectiveContestants(stored, stored === null, Math.min(poolSize, most), min),
+            whole: stored === null,
+            min,
+            ...(cap === undefined ? {} : { cap }),
+            set: (size) => ({
+                type: "setArenaSize", flowId: stage.flowId, stageId: stage.id,
+                size: size === null && mayBeWhole ? null : Math.min(most, Math.max(min, size ?? most)),
+            }),
+        };
     }
-    // Side steps are attached to columns of whichever flow the canvas shows.
-    const notes = view.workflowSteps.filter((step) => step.stage === columnId)
-        .map((step) => `${step.label} · ${step.placement === "before" ? "before" : "after"} this stage${step.oneTime ? " · next run only" : ""}`);
-    if (pools.length) notes.push(`${ROUTING} ${NEXT_RUN}`);
-    const shown = badge(stage, pools);
-    return { title: stage.title, ...(shown ? { badge: shown } : {}), description: stage.description, notes, settings, pools };
+    return {
+        title: stage.title, kind, description: stage.description, takes: stage.takes, handsOn: stage.handsOn,
+        ...(arena ? { arena } : {}),
+        pools,
+        ...(pools.length ? { footer: FOOTER } : {}),
+    };
 }
