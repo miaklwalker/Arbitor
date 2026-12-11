@@ -359,7 +359,7 @@ export function FlowStageCard({
                     <dt className={`font-mono ${mutedText}`}>Output</dt>
                     <dd>{stage.output}</dd>
                 </dl>
-            ) : (
+            ) : stage.kind === "user" ? (
                 <dl className="grid gap-1.5 text-xs sm:grid-cols-[5.5rem_minmax(0,1fr)]">
                     <dt className={`font-mono ${mutedText}`}>Status</dt>
                     <dd className="font-medium">Flow pauses here and waits for your input</dd>
@@ -383,6 +383,16 @@ export function FlowStageCard({
                     </dd>
                     <dt className={`font-mono ${mutedText}`}>Output</dt>
                     <dd>Your response</dd>
+                </dl>
+            ) : (
+                <dl className="grid gap-1.5 text-xs sm:grid-cols-[5.5rem_minmax(0,1fr)]">
+                    <dt className={`font-mono ${mutedText}`}>Kind</dt>
+                    <dd>{stage.kind === "arena" ? `${stage.contestants} models compete; ${stage.pick === "user" ? "you pick" : "a judge picks"}`
+                        : stage.kind === "split" ? `Lanes in parallel: ${stage.lanes.map(({ title }) => title).join(", ")}`
+                        : stage.kind === "check" ? `A check that can send work back, at most ${stage.maxRounds}×`
+                        : "A built-in UI Build stage"}</dd>
+                    <dt className={`font-mono ${mutedText}`}>Guidance</dt>
+                    <dd className={mutedText}>{stage.kind === "split" ? stage.lanes.map(({ title, instructions }) => `${title}: ${instructions}`).join(" · ") : stage.kind === "builtin" ? "" : stage.instructions}</dd>
                 </dl>
             )}
         </li>

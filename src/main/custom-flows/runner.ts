@@ -1,29 +1,19 @@
 import { randomUUID } from "node:crypto";
-import type { CustomFlowInput, CustomFlowRun, CustomFlowStage, FlowQuestionCard, CustomFlowVersion } from "#shared/custom-flows.ts";
+import type { CustomFlowOutput, CustomFlowRun, CustomFlowStage, FlowQuestionCard, CustomFlowVersion } from "#shared/custom-flows.ts";
+import { pickedOption, resolveStageInputs, type StageCall, type StageInput, stepStage } from "./stage-step.ts";
 import { CustomFlowNotFoundError, type CustomFlowStore } from "./store.ts";
 import { CUSTOM_FLOW_LIMITS, CustomFlowValidationError, requireText } from "./validate.ts";
 
+export { CHECK_FORMAT, checkPassed, outputDone, outputText, pickedOption, resolveStageInputs, stepStage, type StageCall, type StageExecutor, type StageInput, type StageStep } from "./stage-step.ts";
+
 /** One declared input with its text. This is data, never instructions. */
-export interface CustomFlowResolvedInput {
-    source: CustomFlowInput;
-    /** "Original request" or the producing stage's title. */
-    label: string;
-    text: string;
-}
+export type CustomFlowResolvedInput = StageInput;
 
 /** Everything an agent stage gets: its own definition and the declared inputs, nothing else. */
-export interface CustomFlowAgentCall {
+export interface CustomFlowAgentCall extends StageCall {
     runId: string;
     flowId: string;
     versionId: string;
-    stageId: string;
-    title: string;
-    role: string;
-    instructions: string;
-    /** The expected output, as described in the draft. */
-    output: string;
-    inputs: CustomFlowResolvedInput[];
-    signal: AbortSignal;
 }
 
 /**
@@ -49,6 +39,8 @@ export interface CustomFlowRunnerOptions {
     execute: CustomFlowAgentExecutor;
     /** Called after every persisted change, with the run as stored. */
     onChange?: (run: CustomFlowRun) => void;
+    /** A check sent its stage's work back to `to`; the run is already on `to`. */
+    onSendBack?: (run: CustomFlowRun, from: string, to: string) => void;
 }
 
 /** Promises resolve when the run stops advancing: waiting, paused or completed. */
@@ -75,7 +67,7 @@ export function finalMarkdown(run: CustomFlowRun): string | null {
     return output?.kind === "agent" ? output.markdown : null;
 }
 
-export function createCustomFlowRunner({ store, execute, onChange }: CustomFlowRunnerOptions): CustomFlowRunner {
+export function createCustomFlowRunner({ store, execute, onChange, onSendBack }: CustomFlowRunnerOptions): CustomFlowRunner {
     /** At most one drive loop per run, so overlapping calls never duplicate work. */
     const active = new Map<string, { controller: AbortController; done: Promise<CustomFlowRun> }>();
 
@@ -100,12 +92,13 @@ export function createCustomFlowRunner({ store, execute, onChange }: CustomFlowR
     };
 
     function resolveInputs(version: CustomFlowVersion, run: CustomFlowRun, stage: CustomFlowStage): CustomFlowResolvedInput[] {
-        const inputs = stage.inputs.map((source): CustomFlowResolvedInput => {
-            if (source.kind === "request") return { source, label: "Original request", text: run.request };
-            const producer = version.draft.stages.find((s) => s.id === source.stageId);
-            const output = Object.hasOwn(run.outputs, source.stageId) ? run.outputs[source.stageId] : undefined;
-            if (!producer || !output) throw new Error(`Stage "${source.stageId}" has no saved output.`);
-            return { source, label: producer.title, text: output.kind === "agent" ? output.markdown : output.answer };
+        const inputs = resolveStageInputs(stage, {
+            request: run.request,
+            stages: version.draft.stages,
+            lookup: (id) => {
+                const producer = version.draft.stages.find((s) => s.id === id);
+                return producer ? { stage: producer, title: producer.title, output: Object.hasOwn(run.outputs, id) ? run.outputs[id] : undefined } : undefined;
+            },
         });
         const size = inputs.reduce((sum, input) => sum + input.text.length, 0);
         if (size > CUSTOM_FLOW_LIMITS.stageInput) {
@@ -137,30 +130,43 @@ export function createCustomFlowRunner({ store, execute, onChange }: CustomFlowR
                     write(() => ({ state: { kind: "waiting", stageId, promptId: randomUUID() } }));
                     return need(runId);
                 }
+                if (stage.kind === "builtin") throw new Error(`"${stage.title}" is a built-in UI Build stage; it runs only in that flow.`);
                 if (run.state.kind === "paused") {
                     run = write(() => ({ state: { kind: "running", stageId } })) ?? run;
                     if (signal.aborted) return need(runId);
                 }
-                const result = await untilAborted(
-                    execute({
-                        runId, flowId: run.flowId, versionId: run.versionId, stageId,
-                        title: stage.title, role: stage.role, instructions: stage.instructions, output: stage.output,
-                        inputs: resolveInputs(version, run, stage), signal,
-                    }),
-                    signal,
-                );
-                // A result that arrives after an abort is dropped: the stage reruns on resume.
-                if (signal.aborted) return need(runId);
-                const output = {
-                    kind: "agent" as const,
-                    markdown: requireText(result.markdown, "agent output", CUSTOM_FLOW_LIMITS.markdown),
-                    modelKey: requireText(result.modelKey, "model key", CUSTOM_FLOW_LIMITS.title),
-                };
                 const next = version.draft.stages[index + 1];
-                write((r) => ({
-                    outputs: { ...r.outputs, [stageId]: output },
-                    state: next ? { kind: "running", stageId: next.id } : { kind: "completed", finalStageId: stageId },
-                }));
+                const step = await stepStage(stage, {
+                    inputs: resolveInputs(version, run, stage), prior: run.outputs[stageId], signal,
+                    execute: (call) => execute({ ...call, runId, flowId: run.flowId, versionId: run.versionId }),
+                });
+                // A result that arrives after an abort is dropped: the stage reruns on resume.
+                if (!step || signal.aborted) return need(runId);
+                if (step.kind === "done") {
+                    write((r) => ({
+                        outputs: { ...r.outputs, [stageId]: step.output },
+                        state: next ? { kind: "running", stageId: next.id } : { kind: "completed", finalStageId: stageId },
+                    }));
+                } else if (step.kind === "pick") {
+                    // The candidates are kept, so a restart asks again instead of running the arena twice.
+                    write((r) => ({ outputs: { ...r.outputs, [stageId]: { kind: "arena", candidates: step.candidates, chosen: null } }, state: { kind: "waiting", stageId, promptId: randomUUID() } }));
+                    return need(runId);
+                } else {
+                    // Back to the target: its work and everything after it is redone, with the findings as input.
+                    const target = version.draft.stages.findIndex(({ id }) => id === step.to);
+                    const redo = new Set(version.draft.stages.slice(Math.max(0, target), index).map(({ id }) => id));
+                    const sent = write((r) => ({
+                        outputs: { ...Object.fromEntries(Object.entries(r.outputs).filter(([id]) => !redo.has(id))), [stageId]: step.output },
+                        state: { kind: "running", stageId: step.to },
+                    }));
+                    if (sent) {
+                        try {
+                            onSendBack?.(sent, stageId, step.to);
+                        } catch (error) {
+                            console.error("[custom-flows] onSendBack failed", error);
+                        }
+                    }
+                }
             } catch (error) {
                 if (signal.aborted) return need(runId);
                 const reason = (error instanceof Error ? error.message : String(error)).slice(0, 2_000) || "The stage failed.";
@@ -205,13 +211,21 @@ export function createCustomFlowRunner({ store, execute, onChange }: CustomFlowR
             if (run.state.kind !== "waiting" || run.state.promptId !== promptId) return { accepted: false, run };
             const text = requireText(answer, "answer", CUSTOM_FLOW_LIMITS.answer);
             const stages = versionOf(run).draft.stages;
+            const waitingOn = stages.find(({ id }) => id === (run.state.kind === "waiting" ? run.state.stageId : ""));
+            const made = waitingOn ? run.outputs[waitingOn.id] : undefined;
+            const chosen = made?.kind === "arena" ? pickedOption(text, made.candidates.length) : null;
+            if (waitingOn?.kind === "arena" && chosen === null) throw new CustomFlowValidationError(["Pick one of the options."]);
             // The check and the commit share a transaction, so only one answer can win.
             const updated = store.updateRun(runId, (r) => {
                 if (r.state.kind !== "waiting" || r.state.promptId !== promptId) return null;
                 const { stageId } = r.state;
-                // Validation guarantees a user stage is never last.
-                const next = stages[stages.findIndex((s) => s.id === stageId) + 1]!;
-                return { outputs: { ...r.outputs, [stageId]: { kind: "user", answer: text } }, state: { kind: "running", stageId: next.id } };
+                const next = stages[stages.findIndex((s) => s.id === stageId) + 1];
+                const prior = r.outputs[stageId];
+                const output: CustomFlowOutput = prior?.kind === "arena" && chosen !== null
+                    ? { kind: "arena", candidates: prior.candidates, chosen, ...(pickedOption(text, prior.candidates.length) !== null && text.trim().length > 12 ? { why: text } : {}) }
+                    : { kind: "user", answer: text };
+                // Validation guarantees the last stage is an agent stage, so a wait always has a next stage.
+                return { outputs: { ...r.outputs, [stageId]: output }, state: next ? { kind: "running", stageId: next.id } : { kind: "completed", finalStageId: stageId } };
             });
             if (!updated) return { accepted: false, run: need(runId) };
             // The loop that began the wait may not have unregistered yet. It has already returned.
@@ -235,6 +249,14 @@ export function createCustomFlowRunner({ store, execute, onChange }: CustomFlowR
             const { stageId, promptId } = run.state;
             const version = versionOf(run);
             const stage = version.draft.stages.find((s) => s.id === stageId);
+            const made = stage ? run.outputs[stageId] : undefined;
+            if (stage?.kind === "arena" && made?.kind === "arena") {
+                return {
+                    runId, promptId, stageId, title: stage.title, question: stage.question,
+                    card: { choices: made.candidates.map((_, i) => `Option ${i + 1}`) },
+                    inputs: made.candidates.map(({ markdown }, i) => ({ source: { kind: "stage", stageId }, label: `Option ${i + 1}`, text: markdown })),
+                };
+            }
             if (stage?.kind !== "user") return null;
             return { runId, promptId, stageId, title: stage.title, question: stage.question, ...(stage.card ? { card: stage.card } : {}), inputs: resolveInputs(version, run, stage) };
         },
@@ -244,14 +266,4 @@ export function createCustomFlowRunner({ store, execute, onChange }: CustomFlowR
             active.clear();
         },
     };
-}
-
-/** Settles as soon as `signal` aborts, even if the executor is slow to notice. */
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-    return new Promise((resolve, reject) => {
-        const onAbort = () => reject(new Error("Aborted."));
-        if (signal.aborted) onAbort();
-        else signal.addEventListener("abort", onAbort, { once: true });
-        work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
-    });
 }

@@ -1,9 +1,13 @@
 export interface FlowCanvasStage {
     id: string;
     title: string;
-    kind: "agent" | "user";
-    /** Candidate models of an agent stage, drawn stacked in its column like Design's. */
+    kind: "agent" | "user" | "arena" | "split" | "check" | "builtin";
+    /** Candidate models of a stage a model does, drawn stacked in its column like Design's. */
     models?: readonly string[] | undefined;
+    /** An arena's number of contestants. */
+    contestants?: number | undefined;
+    /** A split's lanes, each drawn as its own captioned band. */
+    lanes?: ReadonlyArray<{ id: string; title: string }> | undefined;
     /** What the stage does, for its stage card: an agent's role and instructions, or your question. */
     detail?: string | undefined;
 }
@@ -17,6 +21,10 @@ export interface FlowCanvasView {
     currentState?: "running" | "waiting" | "paused" | undefined;
     /** The model that did (or is doing) each stage, by stage id. */
     stageModels?: Readonly<Record<string, string>> | undefined;
+    /** The models of an arena's contestants or a split's lanes, in order, by stage id. */
+    slotModels?: Readonly<Record<string, readonly string[]>> | undefined;
+    /** The contestant an arena picked, by stage id. */
+    chosen?: Readonly<Record<string, number>> | undefined;
 }
 
 export interface FlowOption {
@@ -25,6 +33,8 @@ export interface FlowOption {
     description: string;
     stages?: readonly FlowCanvasStage[];
     stageModelPools?: Record<string, string[]>;
+    /** The Flow Architect has a change to suggest, from how a recent run went. */
+    suggested?: boolean;
 }
 
 export const PLAN_STAGES = [

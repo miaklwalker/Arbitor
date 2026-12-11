@@ -5,7 +5,9 @@ import { CustomFlowValidationError, validateCustomFlowDraft } from "#shared/cust
 import type {
     CustomFlowDraft,
     CustomFlowInput,
+    CustomFlowLane,
     CustomFlowStage,
+    CustomFlowStageKind,
     FlowArchitectMessage,
     FlowArchitectReply,
     FlowArchitectTurn,
@@ -34,6 +36,8 @@ export interface FlowEditorState {
     error: string | null;
     /** Drafts before each edit, oldest first, for undo. */
     history: CustomFlowDraft[];
+    /** The open proposal is the Architect's suggestion from a recent run, not a reply. */
+    suggested?: boolean;
 }
 
 export function openFlowEditor(source: FlowEditSource): FlowEditorState {
@@ -44,10 +48,12 @@ export function openFlowEditor(source: FlowEditSource): FlowEditorState {
         seed: source.seed ?? null,
         note: source.note ?? null,
         selectedId: source.draft?.stages[0]?.id ?? null,
-        conversation: [],
+        // A suggestion from a recent run opens as the Architect's proposal, waiting for Accept or Discard.
+        conversation: source.suggestion ? [{ role: "architect", text: `From your last run: ${source.suggestion.reason}` }] : [],
         message: "",
         focus: [],
-        proposal: null,
+        proposal: source.suggestion ? { reply: source.suggestion.reason, draft: source.suggestion.draft } : null,
+        ...(source.suggestion ? { suggested: true } : {}),
         pending: null,
         error: null,
         history: [],
@@ -94,31 +100,118 @@ export function selectStage(s: FlowEditorState, id: string): FlowEditorState {
     return s.draft?.stages.some((stage) => stage.id === id) ? { ...s, selectedId: id } : s;
 }
 
-type StagePatch = Partial<{ title: string; role: string; instructions: string; output: string; question: string }>;
+type StagePatch = Partial<{
+    title: string; role: string; instructions: string; output: string; question: string;
+    contestants: number; pick: "user" | "judge"; criteria: string; sendBackTo: string; maxRounds: number;
+}>;
 
+/** Applies the fields of `patch` the stage's kind has. */
 export function updateStage(s: FlowEditorState, id: string, patch: StagePatch): FlowEditorState {
     if (!s.draft) return s;
     const stages = s.draft.stages.map((stage): CustomFlowStage => {
         if (stage.id !== id) return stage;
-        if (stage.kind === "agent") {
-            const { title = stage.title, role = stage.role, instructions = stage.instructions, output = stage.output } = patch;
-            return { ...stage, title, role, instructions, output };
+        const title = patch.title ?? stage.title;
+        switch (stage.kind) {
+            case "agent": {
+                const { role = stage.role, instructions = stage.instructions, output = stage.output } = patch;
+                return { ...stage, title, role, instructions, output };
+            }
+            case "user":
+                return { ...stage, title, question: patch.question ?? stage.question };
+            case "arena": {
+                const { role = stage.role, instructions = stage.instructions, output = stage.output, question = stage.question, contestants = stage.contestants, pick = stage.pick } = patch;
+                const criteria = patch.criteria ?? stage.criteria;
+                return { ...stage, title, role, instructions, output, question, contestants, pick, ...(criteria ? { criteria } : { criteria: undefined }) };
+            }
+            case "split":
+                return { ...stage, title, output: patch.output ?? stage.output };
+            case "check": {
+                const { role = stage.role, instructions = stage.instructions, sendBackTo = stage.sendBackTo, maxRounds = stage.maxRounds } = patch;
+                return { ...stage, title, role, instructions, sendBackTo, maxRounds };
+            }
+            case "builtin":
+                return stage;
         }
-        const { title = stage.title, question = stage.question } = patch;
-        return { ...stage, title, question };
     });
     return edit(s, { ...s.draft, stages });
 }
 
-/** Switches a stage between an agent doing work and you answering a question. */
-export function setStageKind(s: FlowEditorState, id: string, kind: CustomFlowStage["kind"]): FlowEditorState {
+type LanePatch = Partial<{ title: string; role: string; instructions: string }>;
+
+function editLanes(s: FlowEditorState, id: string, change: (lanes: CustomFlowLane[]) => CustomFlowLane[]): FlowEditorState {
     if (!s.draft) return s;
-    const stages = s.draft.stages.map((stage): CustomFlowStage => {
-        if (stage.id !== id || stage.kind === kind) return stage;
+    const stages = s.draft.stages.map((stage): CustomFlowStage => stage.id === id && stage.kind === "split" ? { ...stage, lanes: change(stage.lanes) } : stage);
+    return edit(s, { ...s.draft, stages });
+}
+
+export function updateLane(s: FlowEditorState, id: string, laneId: string, patch: LanePatch): FlowEditorState {
+    return editLanes(s, id, (lanes) => lanes.map((lane) => lane.id === laneId ? { ...lane, ...patch } : lane));
+}
+
+export function addLane(s: FlowEditorState, id: string): FlowEditorState {
+    return editLanes(s, id, (lanes) => {
+        const taken = new Set(lanes.map((lane) => lane.id));
+        let n = lanes.length + 1;
+        while (taken.has(`lane-${n}`)) n += 1;
+        return [...lanes, { id: `lane-${n}`, title: `Lane ${n}`, role: "Writer", instructions: "" }];
+    });
+}
+
+export function removeLane(s: FlowEditorState, id: string, laneId: string): FlowEditorState {
+    return editLanes(s, id, (lanes) => lanes.length > 2 ? lanes.filter((lane) => lane.id !== laneId) : lanes);
+}
+
+/** What each kind of stage does, in a few words, for the editor's kind picker. */
+/** The kinds you can add or switch a stage to; built-in stages belong to the UI Build flow. */
+export type EditableStageKind = Exclude<CustomFlowStageKind, "builtin">;
+
+export const STAGE_KIND_LABELS: Record<EditableStageKind, string> = {
+    agent: "An agent does it",
+    user: "You answer",
+    arena: "Models compete, one is picked",
+    split: "Lanes work in parallel",
+    check: "A check that can send work back",
+};
+
+/** A new stage of `kind`, keeping what the old one asked for as its brief. */
+function stageOfKind(kind: EditableStageKind, base: { id: string; title: string; inputs: CustomFlowInput[] }, brief: string, earlier: readonly CustomFlowStage[]): CustomFlowStage {
+    switch (kind) {
+        case "agent":
+            return { ...base, kind, role: "Writer", instructions: brief, output: "A Markdown document." };
+        case "user":
+            return { ...base, kind, question: brief };
+        case "arena":
+            return { ...base, kind, role: "Contestant", instructions: brief, output: "One complete candidate.", contestants: 3, pick: "user", question: "Which one should go on?" };
+        case "split":
+            return {
+                ...base, kind, output: "Each lane's work.",
+                lanes: [
+                    { id: "lane-1", title: "Lane 1", role: "Writer", instructions: brief },
+                    { id: "lane-2", title: "Lane 2", role: "Writer", instructions: "" },
+                ],
+            };
+        case "check":
+            return { ...base, kind, role: "Reviewer", instructions: brief, sendBackTo: [...earlier].reverse().find((stage) => stage.kind !== "user")?.id ?? "", maxRounds: 2 };
+    }
+}
+
+function briefOf(stage: CustomFlowStage): string {
+    switch (stage.kind) {
+        case "user": return stage.question;
+        case "split": return stage.lanes[0]?.instructions ?? "";
+        case "builtin": return "";
+        default: return stage.instructions;
+    }
+}
+
+/** Changes what kind of stage it is, keeping its title, inputs and brief. */
+export function setStageKind(s: FlowEditorState, id: string, kind: EditableStageKind): FlowEditorState {
+    if (!s.draft) return s;
+    const all = s.draft.stages;
+    const stages = all.map((stage, index): CustomFlowStage => {
+        if (stage.id !== id || stage.kind === kind || stage.kind === "builtin") return stage;
         const { id: stageId, title, inputs } = stage;
-        return kind === "agent"
-            ? { id: stageId, title, inputs, kind, role: "Writer", instructions: stage.kind === "user" ? stage.question : "", output: "A Markdown document." }
-            : { id: stageId, title, inputs, kind, question: stage.kind === "agent" ? stage.instructions : "" };
+        return stageOfKind(kind, { id: stageId, title, inputs }, briefOf(stage), all.slice(0, index));
     });
     return edit(s, { ...s.draft, stages });
 }
@@ -131,22 +224,20 @@ function freshId(draft: CustomFlowDraft): string {
 }
 
 /** Inserts a stage at `index`, fed by the stage before it (or the request when it is first). */
-export function addStage(s: FlowEditorState, index: number, kind: CustomFlowStage["kind"]): FlowEditorState {
+export function addStage(s: FlowEditorState, index: number, kind: EditableStageKind): FlowEditorState {
     if (!s.draft) return s;
     const at = Math.max(0, Math.min(index, s.draft.stages.length));
     const id = freshId(s.draft);
     const before = s.draft.stages[at - 1];
     const inputs: CustomFlowInput[] = before ? [{ kind: "stage", stageId: before.id }] : [{ kind: "request" }];
-    const stage: CustomFlowStage = kind === "agent"
-        ? { id, kind, title: "New stage", inputs, role: "Writer", instructions: "", output: "A Markdown document." }
-        : { id, kind, title: "Your input", inputs, question: "" };
+    const stage = stageOfKind(kind, { id, title: kind === "user" ? "Your input" : "New stage", inputs }, "", s.draft.stages.slice(0, at));
     const stages = [...s.draft.stages.slice(0, at), stage, ...s.draft.stages.slice(at)];
     return { ...edit(s, { ...s.draft, stages }), selectedId: id };
 }
 
 /** Removes a stage and every input that pointed at it. */
 export function removeStage(s: FlowEditorState, id: string): FlowEditorState {
-    if (!s.draft || s.draft.stages.length <= 1) return s;
+    if (!s.draft || s.draft.stages.length <= 1 || s.draft.stages.some((stage) => stage.id === id && stage.kind === "builtin")) return s;
     const stages = s.draft.stages
         .filter((stage) => stage.id !== id)
         .map((stage) => ({ ...stage, inputs: stage.inputs.filter((input) => input.kind !== "stage" || input.stageId !== id) }));
@@ -155,7 +246,8 @@ export function removeStage(s: FlowEditorState, id: string): FlowEditorState {
 
 /** Moves a stage one place; inputs that would now point forward are dropped. */
 export function moveStage(s: FlowEditorState, id: string, by: -1 | 1): FlowEditorState {
-    if (!s.draft) return s;
+    // Built-in stages keep their places; added stages move around them.
+    if (!s.draft || s.draft.stages.some((stage) => stage.id === id && stage.kind === "builtin")) return s;
     const from = s.draft.stages.findIndex((stage) => stage.id === id);
     const to = from + by;
     if (from < 0 || to < 0 || to >= s.draft.stages.length) return s;
@@ -214,7 +306,7 @@ export function ask(s: FlowEditorState): { state: FlowEditorState; turn: FlowArc
     const turn: FlowArchitectTurn = { draft: s.draft, message, conversation: s.conversation, ...(s.focus.length ? { focus: s.focus } : {}) };
     return {
         turn,
-        state: { ...s, conversation: [...s.conversation, { role: "you", text: shown }], message: "", focus: [], proposal: null, pending: "architect", error: null },
+        state: { ...s, conversation: [...s.conversation, { role: "you", text: shown }], message: "", focus: [], proposal: null, suggested: false, pending: "architect", error: null },
     };
 }
 
@@ -236,11 +328,11 @@ export function architectFailed(s: FlowEditorState, error: string): FlowEditorSt
 
 export function acceptProposal(s: FlowEditorState): FlowEditorState {
     if (!s.proposal) return s;
-    return { ...edit(s, s.proposal.draft), proposal: null };
+    return { ...edit(s, s.proposal.draft), proposal: null, suggested: false };
 }
 
 export function discardProposal(s: FlowEditorState): FlowEditorState {
-    return { ...s, proposal: null };
+    return { ...s, proposal: null, suggested: false };
 }
 
 // ── Diff, validity, saving ───────────────────────────────────────────────────
@@ -270,7 +362,8 @@ export function changeCount(s: FlowEditorState): number {
 export function draftIssues(draft: CustomFlowDraft | null): string[] {
     if (!draft) return [];
     try {
-        validateCustomFlowDraft(draft);
+        // A draft with built-in stages is the UI Build flow, checked by its rules.
+        validateCustomFlowDraft(draft, { main: draft.stages.some(({ kind }) => kind === "builtin") });
         return [];
     } catch (error) {
         if (!(error instanceof CustomFlowValidationError)) return [String(error)];
@@ -300,4 +393,15 @@ export function saved(s: FlowEditorState, flowId: string): FlowEditorState {
 
 export function saveFailed(s: FlowEditorState, error: string): FlowEditorState {
     return { ...s, pending: null, error };
+}
+
+/** Whether a stage reads only an arena's chosen candidate or all of them. */
+export function setInputTake(s: FlowEditorState, id: string, stageId: string, take: "chosen" | "all"): FlowEditorState {
+    if (!s.draft) return s;
+    const stages = s.draft.stages.map((stage): CustomFlowStage => stage.id !== id ? stage : {
+        ...stage,
+        inputs: stage.inputs.map((input) => input.kind === "stage" && input.stageId === stageId
+            ? (take === "all" ? { ...input, take } : { kind: "stage", stageId }) : input),
+    });
+    return edit(s, { ...s.draft, stages });
 }

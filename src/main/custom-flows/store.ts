@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { desc, eq, sql } from "drizzle-orm";
 import type { CustomFlowOutput, CustomFlowRun, CustomFlowRunState, CustomFlowVersion } from "#shared/custom-flows.ts";
+import { MAIN_FLOW_ID } from "#shared/main-flow.ts";
 import type { Db } from "../db/client.ts";
 import { customFlowRuns, customFlowVersions } from "../db/schema.ts";
 import { CUSTOM_FLOW_LIMITS, CustomFlowValidationError, requireText, validateCustomFlowDraft } from "./validate.ts";
@@ -18,6 +19,8 @@ export interface CustomFlowStore {
      * new flow; with one it is that flow's next version. Starts nothing.
      */
     approve(draft: unknown, options?: { flowId?: string }): CustomFlowVersion;
+    /** Stores `draft` as flow `flowId` unless that flow already exists (it may have evolved); returns its latest version. */
+    ensure(flowId: string, draft: unknown): CustomFlowVersion;
     /** The latest version of each flow, newest first. */
     listFlows(): CustomFlowVersion[];
     latestVersion(flowId: string): CustomFlowVersion | null;
@@ -67,9 +70,17 @@ export function createCustomFlowStore(db: Db, options: { now?: () => number } = 
         getRun,
 
         approve(draft, { flowId } = {}) {
-            const clean = validateCustomFlowDraft(draft);
+            const clean = validateCustomFlowDraft(draft, { main: flowId === MAIN_FLOW_ID });
             if (flowId !== undefined && !latestVersion(flowId)) throw new CustomFlowNotFoundError("flow", flowId);
             const row = { versionId: randomUUID(), flowId: flowId ?? `custom:${randomUUID()}`, draft: clean, createdAt: now() };
+            db.insert(customFlowVersions).values(row).run();
+            return toVersion(row);
+        },
+
+        ensure(flowId, draft) {
+            const existing = latestVersion(flowId);
+            if (existing) return existing;
+            const row = { versionId: randomUUID(), flowId, draft: validateCustomFlowDraft(draft, { main: flowId === MAIN_FLOW_ID }), createdAt: now() };
             db.insert(customFlowVersions).values(row).run();
             return toVersion(row);
         },
@@ -77,7 +88,8 @@ export function createCustomFlowStore(db: Db, options: { now?: () => number } = 
         listFlows() {
             const flows = new Map<string, CustomFlowVersion>();
             for (const row of db.select().from(customFlowVersions).orderBy(...newest).all()) {
-                if (!flows.has(row.flowId)) flows.set(row.flowId, toVersion(row));
+                // The UI Build flow's definition is stored here too, but it is not a custom flow.
+                if (row.flowId !== MAIN_FLOW_ID && !flows.has(row.flowId)) flows.set(row.flowId, toVersion(row));
             }
             return [...flows.values()];
         },

@@ -285,6 +285,8 @@ export interface ViewState {
     /** Selection for the next idea. An active run keeps its pinned flow. */
     selectedFlowId: string;
     flowGraph?: FlowCanvasView;
+    /** The UI Build flow's added stages and their progress, when stages were added to it. */
+    mainFlowGraph?: FlowCanvasView;
     flowId?: "plan-flesh-out" | `custom:${string}`;
     featureId: string | null;
     stage: StageKey;
@@ -348,7 +350,7 @@ export type FlowEvent =
     /** The whole run goes back from one column to an earlier one (recordings before this name none: Review to Design). */
     | { kind: "return"; from?: string; to?: string }
     /** Animate a return from a stage node to one or more earlier nodes. */
-    | { kind: "sendBack"; from: string; to: string[]; rewindTo?: LoopBackTarget }
+    | { kind: "sendBack"; from: string; to: string[]; rewindTo?: string }
     | { kind: "reset" };
 
 /** Everything the renderer can ask the orchestrator to do. */
@@ -357,6 +359,7 @@ export type Action =
     | { type: "selectFlow"; flowId: string }
     | { type: "plan.finish" }
     | { type: "customFlow.finish" }
+    | { type: "customFlow.dismissSuggestion"; flowId: string }
     /** Save the project's preview command (and URL for web apps), then restart the preview. */
     | { type: "preview.configure"; command: string; url?: string }
     | { type: "preview.restart" }

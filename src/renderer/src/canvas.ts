@@ -328,10 +328,13 @@ export class StageCanvas {
      * has no node of its own.
      */
     sendBack(from: string, to: string[], rewindTo?: string): void {
-        const origin = this.find(from) ?? this.anchorNode(from);
+        // A column id stands for the nodes that did its work.
+        const origin = this.find(from) ?? this.anchorNode(from) ?? this.litColumnNodes(from)[0];
         if (!origin) return;
+        from = origin.id;
+        const targets = to.flatMap((id) => this.find(id) ? [id] : this.litColumnNodes(id).map((n) => n.id));
         if (rewindTo) this.rewind(rewindTo);
-        to.forEach((id, i) => {
+        targets.forEach((id, i) => {
             const destination = this.find(id);
             if (!destination) return;
             const forward = `${id}>${from}`;
@@ -558,7 +561,10 @@ export class StageCanvas {
     /** The nodes standing for `id`: a stage's candidate model nodes, or the node itself. */
     private columnNodes(id: string): GraphNode[] {
         const models = this.nodes.filter((n) => n.spec?.target === id);
-        return models.length ? models : this.nodes.filter((n) => n.id === id);
+        if (models.length) return models;
+        const node = this.nodes.filter((n) => n.id === id);
+        // A column id with no node of its own stands for its nodes.
+        return node.length ? node : this.nodes.filter((n) => n.column === id && !n.step);
     }
     private litColumnNodes(id: string): GraphNode[] {
         const all = this.columnNodes(id);

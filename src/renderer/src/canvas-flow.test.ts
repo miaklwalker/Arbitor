@@ -86,3 +86,29 @@ it("lights only the model a definition flow's run picked, and only names its sta
     expect(flow.columns.map(({ editable }) => editable)).toEqual([false, true, false]);
     expect(flow.columns[2]?.nodes?.[0]?.caption).toEqual({ idle: "Your input", waiting: "Waiting for you" });
 });
+
+it("lays out stages added to UI Build among its own columns, wired through, and lights them as the run reaches them", () => {
+    const added = {
+        key: "f1", title: "UI Build", completedIds: ["custom-flow:audience"], currentId: "custom-flow:stories", currentState: "running" as const,
+        stages: [
+            { id: "custom-flow:audience", title: "Audience", kind: "agent" as const, models: ["Opus"] },
+            { id: "custom-flow:stories", title: "User stories", kind: "arena" as const, models: ["Opus", "Hydrogen"], contestants: 2 },
+            { id: "custom-flow:design", title: "Design", kind: "builtin" as const },
+            { id: "custom-flow:spec", title: "Behavior", kind: "builtin" as const },
+            { id: "custom-flow:build", title: "Build & Test", kind: "builtin" as const },
+            { id: "custom-flow:verify", title: "Verify", kind: "builtin" as const },
+            { id: "custom-flow:review", title: "Review", kind: "builtin" as const },
+        ],
+    };
+    const flow = mainCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] }, ["idea"], added);
+    expect(flow.columns.map(({ title }) => title)).toEqual(["Idea", "Audience", "User stories", "Design", "Behavior", "Build & Test", "Verify", "Review"]);
+    expect(flow.reached).toEqual(expect.arrayContaining(["custom-flow:audience@Opus", "custom-flow:stories#0", "custom-flow:stories#1"]));
+    expect(flow.current).toBe("custom-flow:stories");
+    withCanvas((canvas, edges) => {
+        canvas.setFlow(flow);
+        expect(edges()).toContain("idea>custom-flow:audience@Opus");
+        expect(edges()).toContain("custom-flow:stories#1>d_" + DEFAULT_STAGE_CONFIGS.design[0]!.toLowerCase());
+    });
+    // With nothing added, UI Build is laid out exactly as before.
+    expect(mainCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] }, ["idea"], undefined)).toEqual(idleMain());
+});

@@ -1,7 +1,9 @@
 import { Fragment, useEffect, useEffectEvent, useRef } from "react";
 import type { CustomFlowDraft, CustomFlowStage } from "#shared/custom-flows.ts";
+import { BUILTIN_STAGES } from "#shared/main-flow.ts";
 import {
     acceptProposal,
+    addLane,
     addStage,
     canAsk,
     discardProposal,
@@ -9,19 +11,38 @@ import {
     type FlowEditorState,
     inputKey,
     moveStage,
+    removeLane,
     removeStage,
     selectStage,
+    setInputTake,
     setFlowText,
     setMessage,
     setStageKind,
+    STAGE_KIND_LABELS,
+    type EditableStageKind,
     type StageChange,
     stageChanges,
     startFromSeed,
     toggleFocus,
     toggleInput,
     undo,
+    updateLane,
     updateStage,
 } from "./flow-editor-state.ts";
+
+const KINDS = Object.keys(STAGE_KIND_LABELS) as EditableStageKind[];
+
+/** One line under a stage's title: who does it and how. */
+function stageSummary(stage: CustomFlowStage): string {
+    switch (stage.kind) {
+        case "user": return "You answer";
+        case "arena": return `${stage.contestants} compete · ${stage.pick === "user" ? "you pick" : "a judge picks"}`;
+        case "split": return stage.lanes.map(({ title }) => title).join(" ∥ ");
+        case "check": return `${stage.role || "Check"} · can send back`;
+        case "builtin": return "Built-in code stage";
+        default: return stage.role || "Agent";
+    }
+}
 
 type Update = (transition: (state: FlowEditorState) => FlowEditorState) => void;
 
@@ -35,7 +56,7 @@ const marker: Record<StageChange, { text: string; className: string }> = {
     removed: { text: "removed", className: "border-red-300/60 text-red-300" },
 };
 
-export function FlowEditor({ state, update, ask }: { state: FlowEditorState; update: Update; ask: () => void }) {
+export function FlowEditor({ state, update, ask, dismissSuggestion }: { state: FlowEditorState; update: Update; ask: () => void; dismissSuggestion?: () => void }) {
     const onKey = useEffectEvent((event: KeyboardEvent) => {
         if (event.isComposing || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== "z") return;
         if (event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable]")) return;
@@ -61,7 +82,7 @@ export function FlowEditor({ state, update, ask }: { state: FlowEditorState; upd
                         </div>
                     ) : <p className={`text-sm ${muted}`} role={state.error ? "alert" : "status"}>{state.error ?? "Loading flow…"}</p>}
             </div>
-            <ArchitectPanel state={state} update={update} ask={ask} />
+            <ArchitectPanel state={state} update={update} ask={ask} dismissSuggestion={dismissSuggestion} />
         </main>
     );
 }
@@ -134,6 +155,16 @@ function Insert({ index, disabled, update }: { index: number; disabled: boolean;
         <span className="flex flex-col gap-1">
             <button type="button" className={tiny} disabled={disabled} title="Add an agent stage here" onClick={() => update((s) => addStage(s, index, "agent"))}>+ agent</button>
             <button type="button" className={tiny} disabled={disabled} title="Add a stage where you answer a question here" onClick={() => update((s) => addStage(s, index, "user"))}>+ you</button>
+            <select className={tiny} disabled={disabled} aria-label="Add another kind of stage here" value=""
+                onChange={(event) => {
+                    const kind = event.currentTarget.value as EditableStageKind;
+                    if (kind) update((s) => addStage(s, index, kind));
+                }}>
+                <option value="">+ more</option>
+                <option value="arena">arena</option>
+                <option value="split">split</option>
+                <option value="check">check</option>
+            </select>
         </span>
     );
 }
@@ -143,15 +174,16 @@ function StageCard({ stage, index, count, change, selected, focused, readOnly, u
     selected: boolean; focused: boolean; readOnly: boolean; update: Update;
 }) {
     const you = stage.kind === "user";
+    const builtin = stage.kind === "builtin";
     return (
-        <article className={`flex w-48 flex-col gap-2 rounded-xl border p-3 ${you ? "border-amber-300/45 bg-amber-300/5" : "border-[var(--border)] bg-[var(--card)]/95"} ${selected ? "outline-2 outline-offset-2 outline-[var(--foreground)] outline-solid" : ""}`}>
+        <article className={`flex w-48 flex-col gap-2 rounded-xl border p-3 ${you ? "border-amber-300/45 bg-amber-300/5" : builtin ? "border-dashed border-[var(--border)] bg-[var(--background)]" : "border-[var(--border)] bg-[var(--card)]/95"} ${selected ? "outline-2 outline-offset-2 outline-[var(--foreground)] outline-solid" : ""}`}>
             <button type="button" className="min-w-0 text-left disabled:cursor-default" disabled={readOnly} aria-pressed={selected} onClick={() => update((s) => selectStage(s, stage.id))}>
                 <span className={`block font-mono text-[10px] ${muted}`}>{index + 1}</span>
                 <span className="block text-[13px] font-semibold [overflow-wrap:anywhere]">{stage.title || "Untitled"}</span>
-                <span className={`block text-[11px] ${you ? "text-amber-300" : muted} [overflow-wrap:anywhere]`}>{you ? "You answer" : stage.role || "Agent"}</span>
+                <span className={`block text-[11px] ${you ? "text-amber-300" : muted} [overflow-wrap:anywhere]`}>{stageSummary(stage)}</span>
             </button>
             {change ? <span className={`self-start rounded-full border px-2 py-px font-mono text-[10px] ${marker[change].className}`}>{marker[change].text}</span> : null}
-            {readOnly ? null : (
+            {readOnly || builtin ? null : (
                 <div className="mt-auto flex flex-wrap gap-1">
                     <button type="button" className={`${tiny} ${focused ? "!border-sky-300 !text-sky-300" : ""}`} aria-pressed={focused} title="Point your next Architect message at this stage"
                         onClick={() => update((s) => toggleFocus(s, stage.id))}>@</button>
@@ -168,6 +200,14 @@ function StageDetails({ draft, stage, update }: { draft: CustomFlowDraft; stage:
     const earlier = draft.stages.slice(0, draft.stages.findIndex(({ id }) => id === stage.id));
     const has = new Set(stage.inputs.map(inputKey));
     const set = (patch: Parameters<typeof updateStage>[2]) => update((s) => updateStage(s, stage.id, patch));
+    if (stage.kind === "builtin") {
+        return (
+            <section className="modal-card shrink-0 space-y-1.5 rounded-2xl px-4 py-3.5" aria-label={`${stage.title} details`}>
+                <h3 className="text-[13px] font-semibold">{stage.title} <span className={`font-mono text-[10.5px] ${muted}`}>built in</span></h3>
+                <p className={`text-[12.5px] ${muted}`}>{BUILTIN_STAGES.find(({ id }) => id === stage.id)?.about} It keeps its place; add stages before or after it with the + buttons. Its models are set on its stage card on the canvas.</p>
+            </section>
+        );
+    }
 
     return (
         <section className="modal-card shrink-0 space-y-3 rounded-2xl px-4 py-3.5" aria-label={`${stage.title} details`}>
@@ -176,47 +216,36 @@ function StageDetails({ draft, stage, update }: { draft: CustomFlowDraft; stage:
                     <span className={label}>Stage title</span>
                     <input type="text" className={field} value={stage.title} onChange={(event) => set({ title: event.currentTarget.value })} />
                 </label>
-                <div className="flex gap-1" role="radiogroup" aria-label="Who does this stage">
-                    {(["agent", "user"] as const).map((kind) => (
+                <div className="flex flex-wrap gap-1" role="radiogroup" aria-label="What kind of stage">
+                    {KINDS.map((kind) => (
                         <button key={kind} type="button" role="radio" aria-checked={stage.kind === kind} onClick={() => update((s) => setStageKind(s, stage.id, kind))}
                             className={`rounded-full border px-3 py-1.5 font-mono text-[11px] ${stage.kind === kind ? "border-emerald-300 bg-emerald-300/9 text-emerald-300" : `border-[var(--border)] ${muted}`}`}>
-                            {kind === "agent" ? "An agent does it" : "You answer"}
+                            {STAGE_KIND_LABELS[kind]}
                         </button>
                     ))}
                 </div>
             </div>
-            {stage.kind === "agent" ? (
-                <>
-                    <label className="block space-y-1">
-                        <span className={label}>Role</span>
-                        <input type="text" className={field} value={stage.role} placeholder="e.g. Copy editor" onChange={(event) => set({ role: event.currentTarget.value })} />
-                    </label>
-                    <label className="block space-y-1">
-                        <span className={label}>Instructions</span>
-                        <textarea rows={4} className={field} value={stage.instructions} placeholder="What this stage should do with its inputs." onChange={(event) => set({ instructions: event.currentTarget.value })} />
-                    </label>
-                    <label className="block space-y-1">
-                        <span className={label}>It produces</span>
-                        <input type="text" className={field} value={stage.output} placeholder="e.g. A Markdown outline" onChange={(event) => set({ output: event.currentTarget.value })} />
-                    </label>
-                </>
-            ) : (
-                <label className="block space-y-1">
-                    <span className={label}>Question for you</span>
-                    <textarea rows={3} className={field} value={stage.question} placeholder="What you’ll be asked at this point." onChange={(event) => set({ question: event.currentTarget.value })} />
-                </label>
-            )}
+            <KindFields draft={draft} stage={stage} update={update} />
             <fieldset className="space-y-1.5">
                 <legend className={label}>It reads</legend>
                 <div className="flex flex-wrap gap-1.5">
-                    {[{ input: { kind: "request" as const }, title: "Your request" }, ...earlier.map((other) => ({ input: { kind: "stage" as const, stageId: other.id }, title: other.title }))]
-                        .map(({ input, title }) => {
+                    {[{ input: { kind: "request" as const }, title: "Your request", arena: false }, ...earlier.map((other) => ({ input: { kind: "stage" as const, stageId: other.id }, title: other.title, arena: other.kind === "arena" }))]
+                        .map(({ input, title, arena }) => {
                             const on = has.has(inputKey(input));
+                            const all = input.kind === "stage" && stage.inputs.some((item) => item.kind === "stage" && item.stageId === input.stageId && item.take === "all");
                             return (
-                                <button key={inputKey(input)} type="button" aria-pressed={on} onClick={() => update((s) => toggleInput(s, stage.id, input))}
-                                    className={`rounded-full border px-2.5 py-1 font-mono text-[11px] ${on ? "border-sky-300/60 bg-sky-300/10 text-sky-100" : `border-[var(--border)] ${muted}`}`}>
-                                    {on ? "✓ " : ""}{title}
-                                </button>
+                                <span key={inputKey(input)} className="flex items-center gap-1">
+                                    <button type="button" aria-pressed={on} onClick={() => update((s) => toggleInput(s, stage.id, input))}
+                                        className={`rounded-full border px-2.5 py-1 font-mono text-[11px] ${on ? "border-sky-300/60 bg-sky-300/10 text-sky-100" : `border-[var(--border)] ${muted}`}`}>
+                                        {on ? "✓ " : ""}{title}
+                                    </button>
+                                    {on && arena && input.kind === "stage" ? (
+                                        <button type="button" className={tiny} aria-pressed={all} title="Read every option, the chosen one marked, instead of only the chosen one"
+                                            onClick={() => update((s) => setInputTake(s, stage.id, input.stageId, all ? "chosen" : "all"))}>
+                                            {all ? "all options" : "chosen only"}
+                                        </button>
+                                    ) : null}
+                                </span>
                             );
                         })}
                 </div>
@@ -225,7 +254,97 @@ function StageDetails({ draft, stage, update }: { draft: CustomFlowDraft; stage:
     );
 }
 
-function ArchitectPanel({ state, update, ask }: { state: FlowEditorState; update: Update; ask: () => void }) {
+function Text({ name, value, rows, placeholder, onChange }: { name: string; value: string; rows?: number; placeholder?: string; onChange: (value: string) => void }) {
+    return (
+        <label className="block space-y-1">
+            <span className={label}>{name}</span>
+            {rows ? <textarea rows={rows} className={field} value={value} placeholder={placeholder} onChange={(event) => onChange(event.currentTarget.value)} />
+                : <input type="text" className={field} value={value} placeholder={placeholder} onChange={(event) => onChange(event.currentTarget.value)} />}
+        </label>
+    );
+}
+
+function Choice<T extends string | number>({ name, value, options, onChange }: { name: string; value: T; options: ReadonlyArray<{ value: T; label: string }>; onChange: (value: T) => void }) {
+    return (
+        <fieldset className="space-y-1">
+            <legend className={label}>{name}</legend>
+            <div className="flex flex-wrap gap-1">
+                {options.map((option) => (
+                    <button key={String(option.value)} type="button" aria-pressed={value === option.value} onClick={() => onChange(option.value)}
+                        className={`rounded-full border px-2.5 py-1 font-mono text-[11px] ${value === option.value ? "border-sky-300/60 bg-sky-300/10 text-sky-100" : `border-[var(--border)] ${muted}`}`}>
+                        {option.label}
+                    </button>
+                ))}
+            </div>
+        </fieldset>
+    );
+}
+
+/** The fields of the stage's kind. */
+function KindFields({ draft, stage, update }: { draft: CustomFlowDraft; stage: CustomFlowStage; update: Update }) {
+    const set = (patch: Parameters<typeof updateStage>[2]) => update((s) => updateStage(s, stage.id, patch));
+    switch (stage.kind) {
+        case "user":
+            return <Text name="Question for you" rows={3} value={stage.question} placeholder="What you’ll be asked at this point." onChange={(question) => set({ question })} />;
+        case "agent":
+            return (
+                <>
+                    <Text name="Role" value={stage.role} placeholder="e.g. Copy editor" onChange={(role) => set({ role })} />
+                    <Text name="Instructions" rows={4} value={stage.instructions} placeholder="What this stage should do with its inputs." onChange={(instructions) => set({ instructions })} />
+                    <Text name="It produces" value={stage.output} placeholder="e.g. A Markdown outline" onChange={(output) => set({ output })} />
+                </>
+            );
+        case "arena":
+            return (
+                <>
+                    <Text name="Each contestant's role" value={stage.role} placeholder="e.g. Inventor" onChange={(role) => set({ role })} />
+                    <Text name="What each contestant does" rows={4} value={stage.instructions} placeholder="The same brief goes to every model." onChange={(instructions) => set({ instructions })} />
+                    <Text name="Each produces" value={stage.output} onChange={(output) => set({ output })} />
+                    <div className="flex flex-wrap gap-4">
+                        <Choice name="Contestants" value={stage.contestants} options={[2, 3, 4].map((n) => ({ value: n, label: String(n) }))} onChange={(contestants) => set({ contestants })} />
+                        <Choice name="Who picks" value={stage.pick} options={[{ value: "user" as const, label: "You" }, { value: "judge" as const, label: "A judge model" }]} onChange={(pick) => set({ pick })} />
+                    </div>
+                    {stage.pick === "user"
+                        ? <Text name="Question when you pick" value={stage.question} onChange={(question) => set({ question })} />
+                        : <Text name="What the judge weighs" rows={2} value={stage.criteria ?? ""} placeholder="e.g. Originality, then feasibility." onChange={(criteria) => set({ criteria })} />}
+                </>
+            );
+        case "split":
+            return (
+                <div className="space-y-2">
+                    <span className={label}>Lanes, run in parallel</span>
+                    {stage.lanes.map((lane) => (
+                        <div key={lane.id} className="space-y-1.5 rounded-xl border border-[var(--border)] p-2.5">
+                            <div className="flex gap-2">
+                                <input type="text" className={field} value={lane.title} aria-label="Lane title" onChange={(event) => { const title = event.currentTarget.value; update((s) => updateLane(s, stage.id, lane.id, { title })); }} />
+                                <input type="text" className={field} value={lane.role} aria-label="Lane role" placeholder="Role" onChange={(event) => { const role = event.currentTarget.value; update((s) => updateLane(s, stage.id, lane.id, { role })); }} />
+                                <button type="button" className={`${tiny} hover:!border-red-300 hover:!text-red-300`} disabled={stage.lanes.length <= 2} aria-label={`Remove lane ${lane.title}`} onClick={() => update((s) => removeLane(s, stage.id, lane.id))}>×</button>
+                            </div>
+                            <textarea rows={3} className={field} value={lane.instructions} aria-label={`${lane.title} instructions`} placeholder="This lane's brief."
+                                onChange={(event) => { const instructions = event.currentTarget.value; update((s) => updateLane(s, stage.id, lane.id, { instructions })); }} />
+                        </div>
+                    ))}
+                    <button type="button" className={tiny} disabled={stage.lanes.length >= 4} onClick={() => update((s) => addLane(s, stage.id))}>+ lane</button>
+                    <Text name="Each lane produces" value={stage.output} onChange={(output) => set({ output })} />
+                </div>
+            );
+        case "check": {
+            const earlier = draft.stages.slice(0, draft.stages.findIndex(({ id }) => id === stage.id)).filter(({ kind }) => kind !== "user");
+            return (
+                <>
+                    <Text name="Role" value={stage.role} placeholder="e.g. Copy chief" onChange={(role) => set({ role })} />
+                    <Text name="What it checks" rows={4} value={stage.instructions} placeholder="What passing means." onChange={(instructions) => set({ instructions })} />
+                    <div className="flex flex-wrap gap-4">
+                        <Choice name="On a fail, send back to" value={stage.sendBackTo} options={earlier.map(({ id, title }) => ({ value: id, label: title }))} onChange={(sendBackTo) => set({ sendBackTo })} />
+                        <Choice name="At most" value={stage.maxRounds} options={[1, 2, 3, 4, 5].map((n) => ({ value: n, label: `${n}×` }))} onChange={(maxRounds) => set({ maxRounds })} />
+                    </div>
+                </>
+            );
+        }
+    }
+}
+
+function ArchitectPanel({ state, update, ask, dismissSuggestion }: { state: FlowEditorState; update: Update; ask: () => void; dismissSuggestion?: (() => void) | undefined }) {
     const log = useRef<HTMLOListElement>(null);
     const count = state.conversation.length;
     useEffect(() => {
@@ -262,7 +381,11 @@ function ArchitectPanel({ state, update, ask }: { state: FlowEditorState; update
                     </ul>
                     <div className="flex gap-2">
                         <button type="button" className="selected-fill rounded-full px-3 py-1 font-semibold" onClick={() => update(acceptProposal)}>Accept</button>
-                        <button type="button" className={tiny} onClick={() => update(discardProposal)}>Discard</button>
+                        <button type="button" className={tiny} onClick={() => {
+                            // Discarding a suggestion from a run is final; it won't be offered again for this version.
+                            if (state.suggested) dismissSuggestion?.();
+                            update(discardProposal);
+                        }}>Discard</button>
                     </div>
                 </div>
             ) : null}

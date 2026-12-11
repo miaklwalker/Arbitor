@@ -1,7 +1,11 @@
-/** A stage can consume the run's original request or a prior stage's output. */
+/**
+ * A stage can consume the run's original request or a prior stage's output.
+ * From an arena, `take: "all"` passes every candidate (the chosen one marked)
+ * instead of only the chosen one.
+ */
 export type CustomFlowInput =
     | { kind: "request" }
-    | { kind: "stage"; stageId: string };
+    | { kind: "stage"; stageId: string; take?: "chosen" | "all" | undefined };
 
 export interface FlowQuestionCard {
     html?: string | undefined;
@@ -12,6 +16,14 @@ interface CustomFlowStageBase {
     id: string;
     title: string;
     inputs: CustomFlowInput[];
+}
+
+/** One lane of a split stage: its own role and brief, run in parallel with the others. */
+export interface CustomFlowLane {
+    id: string;
+    title: string;
+    role: string;
+    instructions: string;
 }
 
 export type CustomFlowStage =
@@ -25,7 +37,40 @@ export type CustomFlowStage =
         kind: "user";
         question: string;
         card?: FlowQuestionCard | undefined;
-    });
+    })
+    /** Several models do the same task in parallel; you (or a judge model) pick the one that goes on. */
+    | (CustomFlowStageBase & {
+        kind: "arena";
+        role: string;
+        instructions: string;
+        output: string;
+        /** How many candidates, each from a different model where the pool allows. */
+        contestants: number;
+        pick: "user" | "judge";
+        /** What you are asked when you pick. */
+        question: string;
+        /** What the judge weighs when it picks. */
+        criteria?: string | undefined;
+    })
+    /** Lanes with their own roles run in parallel, like Build and Test; their outputs go on together. */
+    | (CustomFlowStageBase & {
+        kind: "split";
+        lanes: CustomFlowLane[];
+        output: string;
+    })
+    /** A gate: a model checks the work and, when it fails, sends it back to an earlier stage with its feedback. */
+    | (CustomFlowStageBase & {
+        kind: "check";
+        role: string;
+        instructions: string;
+        sendBackTo: string;
+        /** Send-backs allowed before the work goes on anyway, with the findings attached. */
+        maxRounds: number;
+    })
+    /** One of the UI Build flow's code stages (see main-flow.ts); only valid in that flow. */
+    | (CustomFlowStageBase & { kind: "builtin" });
+
+export type CustomFlowStageKind = CustomFlowStage["kind"];
 
 /** The Architect proposes a draft. The app assigns identity on approval. */
 export interface CustomFlowDraft {
@@ -40,9 +85,19 @@ export interface CustomFlowVersion {
     draft: CustomFlowDraft;
 }
 
+export interface CustomFlowCandidate {
+    modelKey: string;
+    markdown: string;
+}
+
 export type CustomFlowOutput =
     | { kind: "agent"; markdown: string; modelKey: string }
-    | { kind: "user"; answer: string };
+    | { kind: "user"; answer: string }
+    /** `chosen` is null until the pick; `why` is the judge's reasoning. */
+    | { kind: "arena"; candidates: CustomFlowCandidate[]; chosen: number | null; why?: string | undefined }
+    | { kind: "split"; lanes: Record<string, CustomFlowCandidate> }
+    /** `exhausted`: failed with no send-backs left, so the work went on with the findings. */
+    | { kind: "check"; passed: boolean; round: number; markdown: string; modelKey: string; exhausted?: boolean | undefined };
 
 export type CustomFlowRunState =
     | { kind: "running"; stageId: string }
@@ -98,4 +153,6 @@ export interface FlowEditSource {
     draft: CustomFlowDraft | null;
     seed?: CustomFlowDraft | undefined;
     note?: string | undefined;
+    /** A revision the Architect suggests from a recent run, opened as its proposal. */
+    suggestion?: { reason: string; draft: CustomFlowDraft } | undefined;
 }

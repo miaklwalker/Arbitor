@@ -6,6 +6,8 @@ export interface Clarification {
     question: string;
     source?: string;
     card?: FlowQuestionCard;
+    /** What you need in front of you to answer, e.g. the options you pick between. */
+    context?: Array<{ label: string; text: string }>;
 }
 
 interface Entry extends Clarification {
@@ -25,7 +27,7 @@ export class ClarificationQueue {
     constructor(private readonly onChange: () => void = () => {}) {}
 
     /** Waits for the answer. An aborted `signal` withdraws just this question. */
-    ask(question: string, signal?: AbortSignal, source?: string, card?: FlowQuestionCard): Promise<string> {
+    ask(question: string, signal?: AbortSignal, source?: string, card?: FlowQuestionCard, context?: Clarification["context"]): Promise<string> {
         if (signal?.aborted) return Promise.resolve("");
         return new Promise((resolve) => {
             const entry: Entry = {
@@ -33,6 +35,7 @@ export class ClarificationQueue {
                 question,
                 source,
                 ...(card ? { card } : {}),
+                ...(context?.length ? { context } : {}),
                 resolve,
                 cleanup: () => signal?.removeEventListener("abort", onAbort),
             };
@@ -46,7 +49,10 @@ export class ClarificationQueue {
     /** The one question on screen. */
     current(): Clarification | null {
         const head = this.entries[0];
-        return head ? { id: head.id, question: head.question, ...(head.source ? { source: head.source } : {}), ...(head.card ? { card: head.card } : {}) } : null;
+        return head ? {
+            id: head.id, question: head.question, ...(head.source ? { source: head.source } : {}), ...(head.card ? { card: head.card } : {}),
+            ...(head.context ? { context: head.context } : {}),
+        } : null;
     }
 
     get size(): number {

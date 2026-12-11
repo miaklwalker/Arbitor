@@ -6,6 +6,7 @@ import { customFlowModels, PROVIDER_LABELS, type Provider } from "#shared/models
 import { AgentStreams } from "./agent-streams.tsx";
 import { type CanvasNodeTarget, StageCanvas } from "./canvas.ts";
 import { type CanvasFlow, definitionCanvasFlow } from "./canvas-flow.ts";
+import { MAIN_FLOW_ID } from "#shared/main-flow.ts";
 import { MAIN_FLOW_STAGES as STAGES, mainCanvasFlow, returnColumns } from "./main-flow-canvas.ts";
 import { HistoryPanel } from "./history-panel.tsx";
 import { LovedView } from "./loved-view.tsx";
@@ -80,7 +81,7 @@ function canvasFlow(view: ViewState, lit = view.lit): CanvasFlow {
         design: [...new Set([...stageConfigs.design, ...participants])],
         spec: activeSpecModel ? [...new Set([...stageConfigs.spec, activeSpecModel])] : stageConfigs.spec,
     };
-    return mainCanvasFlow({ ...view, stageConfigs: configs }, lit);
+    return mainCanvasFlow({ ...view, stageConfigs: configs }, lit, view.mainFlowGraph);
 }
 
 function syncCanvas(canvas: StageCanvas, view: ViewState, lit = view.lit): void {
@@ -399,7 +400,7 @@ export function App() {
             (key) => {
                 const v = latest.current.view;
                 // A custom flow's columns open the same stage card as the pipeline's.
-                if (key.startsWith("custom-flow:") && v?.flowGraph?.stages.some(({ id }) => id === key)) {
+                if (key.startsWith("custom-flow:") && (v?.flowGraph ?? v?.mainFlowGraph)?.stages.some(({ id }) => id === key)) {
                     setInspecting(null);
                     setEditingStageKey((current) => current === key ? null : key);
                     return;
@@ -530,7 +531,7 @@ export function App() {
     // biome-ignore lint/correctness/useExhaustiveDependencies: clear the inspector when the feature changes
     useEffect(() => setInspecting(null), [featureId]);
     // A flow stage's card closes when its stage leaves the canvas (another flow, or an edited one).
-    const flowStageIds = view?.flowGraph?.stages.map(({ id }) => id).join(",") ?? "";
+    const flowStageIds = (view?.flowGraph ?? view?.mainFlowGraph)?.stages.map(({ id }) => id).join(",") ?? "";
     useEffect(() => {
         setEditingStageKey((key) => key?.startsWith("custom-flow:") && !flowStageIds.split(",").includes(key) ? null : key);
     }, [flowStageIds]);
@@ -559,11 +560,15 @@ export function App() {
 
     // Permission and spec-gap prompts take the screen back; the draft survives underneath.
     const flowEdit = flowEditOpen && !interrupt && !onboarding ? (flowDraft?.state ?? null) : null;
+    // The flow on the canvas, whose editor "Edit flow" opens.
+    const canvasFlowOption = view.flows?.find(({ id }) => id === (view.featureId ? (view.flowId ?? "feature-ui") : (selectedFlow?.id ?? "feature-ui")));
     const openFlowEdit = () => {
         // The flow on the canvas: the loaded run's, else the selected one.
         const key = view.featureId ? (view.flowId ?? "feature-ui") : (selectedFlow?.id ?? "feature-ui");
-        // An unsaved draft of the same flow is kept across closing and reopening.
-        if (flowDraft?.key !== key) {
+        // An unsaved draft of the same flow is kept across closing and reopening,
+        // unless it is untouched and the Architect has since suggested a change.
+        const stale = flowDraft?.key === key && canvasFlowOption?.suggested && !flowDraft.state.suggested && changeCount(flowDraft.state) === 0;
+        if (flowDraft?.key !== key || stale) {
             setFlowDraft(null);
             void withFlowBridge(() => window.arbiter.customFlowEditSource(key)).then(
                 (source) => setFlowDraft((draft) => (draft?.key === key ? draft : { key, state: openFlowEditor(source) })),
@@ -863,7 +868,10 @@ export function App() {
                                 ) : null}
                                 {!interrupt ? (
                                     <>
-                                        <button type="button" onClick={openFlowEdit} className={`${TOOL_CLASS} ${flowEdit ? TOOL_ACTIVE_CLASS : ""}`}>Edit flow</button>
+                                        <button type="button" onClick={openFlowEdit} className={`${TOOL_CLASS} ${flowEdit ? TOOL_ACTIVE_CLASS : ""}`}
+                                            title={canvasFlowOption?.suggested ? "The Flow Architect suggests a change from your last run" : undefined}>
+                                            Edit flow{canvasFlowOption?.suggested ? <span className="ml-1.5 inline-block size-1.5 rounded-full bg-emerald-300 align-middle" aria-label="suggestion waiting" /> : null}
+                                        </button>
                                         <button type="button" onClick={() => { setLovedOpen(false); setCreatingFlow(true); }} className={TOOL_CLASS}>＋ Create a flow</button>
                                     </>
                                 ) : null}
@@ -1004,9 +1012,10 @@ export function App() {
                     />
                 ) : null}
                 {editingStageKey && !view.flowGraph && isStageKey(editingStageKey) ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
-                {editingStageKey && view.flowGraph ? <FlowStageEditor stageId={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
+                {editingStageKey && (view.flowGraph || (view.mainFlowGraph && !isStageKey(editingStageKey))) ? <FlowStageEditor stageId={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
                 {flowEditOpen && !interrupt && !onboarding ? (
-                    flowEdit ? <FlowEditor state={flowEdit} update={updateFlowEdit} ask={askFlowArchitect} />
+                    flowEdit ? <FlowEditor state={flowEdit} update={updateFlowEdit} ask={askFlowArchitect}
+                        dismissSuggestion={() => { if (flowEdit.flowId) act({ type: "customFlow.dismissSuggestion", flowId: flowEdit.flowId }); }} />
                         : <main className="dot-field absolute inset-0 z-[25] grid place-items-center bg-[var(--background)] text-sm text-[var(--muted-foreground)]" role="status">Loading flow…</main>
                 ) : null}
                 {lovedOpen && !interrupt && !onboarding ? (
@@ -1138,18 +1147,22 @@ function StageCard({ title, badge, description, close, children }: {
 }
 
 function FlowStageEditor({ stageId, view, act, close }: { stageId: string; view: ViewState; act: (a: Action) => void; close: () => void }) {
-    const stage = view.flowGraph?.stages.find(({ id }) => id === stageId);
-    const flowId = view.flowId ?? view.selectedFlowId;
+    const graph = view.flowGraph ?? view.mainFlowGraph;
+    const stage = graph?.stages.find(({ id }) => id === stageId);
+    // Stages added to UI Build belong to it, whichever flow is selected for the next idea.
+    const flowId = view.flowGraph ? view.flowId ?? view.selectedFlowId : MAIN_FLOW_ID;
     const flow = view.flows.find(({ id }) => id === flowId);
     if (!stage || !flow || !flowId) return null;
     const rawId = stageId.slice("custom-flow:".length);
     const models = flow.stageModelPools?.[rawId] ?? [];
     const eligible = new Set(customFlowModels().map(({ key }) => key));
     const choices = view.models.filter(({ key }) => eligible.has(key));
-    const agent = stage.kind === "agent";
+    // Every stage a model does has a model pool; arenas and splits spread their slots over it.
+    const agent = stage.kind !== "user";
+    const spread = stage.kind === "arena" || stage.kind === "split";
     return (
         <StageCard title={stage.title} close={close}
-            badge={agent ? (models.length === 1 ? `Pinned to ${models[0]}` : `${models.length} candidate models`) : "You answer"}
+            badge={agent ? (models.length === 1 ? `Pinned to ${models[0]}` : spread ? `${models.length} models, one per ${stage.kind === "arena" ? "contestant" : "lane"}` : `${models.length} candidate models`) : "You answer"}
             description={stage.detail ?? (agent ? "An agent stage of this flow." : "This stage stops to ask you a question.")}>
             {agent ? <>
                 <p className="text-[var(--muted-foreground)]">Tool-free stages use Claude Code. Changes apply to the next run.</p>

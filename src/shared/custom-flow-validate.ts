@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { CustomFlowDraft } from "./custom-flows.ts";
+import { BUILTIN_STAGES } from "./main-flow.ts";
 
 /** Size caps, checked before anything is stored or sent to a model. Lengths are in characters. */
 export const CUSTOM_FLOW_LIMITS = {
@@ -19,6 +20,9 @@ export const CUSTOM_FLOW_LIMITS = {
     markdown: 100_000,
     /** Everything one stage receives or presents, summed over its inputs. */
     stageInput: 250_000,
+    contestants: 4,
+    lanes: 4,
+    checkRounds: 5,
 } as const;
 
 export class CustomFlowValidationError extends Error {
@@ -39,8 +43,15 @@ const stageId = z
 
 const input = z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("request") }),
-    z.object({ kind: z.literal("stage"), stageId }),
+    z.object({ kind: z.literal("stage"), stageId, take: z.enum(["chosen", "all"]).optional() }),
 ]);
+
+const lane = z.object({
+    id: stageId,
+    title: text(CUSTOM_FLOW_LIMITS.title),
+    role: text(CUSTOM_FLOW_LIMITS.role),
+    instructions: text(CUSTOM_FLOW_LIMITS.instructions),
+});
 
 const base = {
     id: stageId,
@@ -62,6 +73,32 @@ const stage = z.discriminatedUnion("kind", [
         output: text(CUSTOM_FLOW_LIMITS.expectedOutput),
     }),
     z.object({ ...base, kind: z.literal("user"), question: text(CUSTOM_FLOW_LIMITS.question), card: flowQuestionCardSchema.optional() }),
+    z.object({
+        ...base,
+        kind: z.literal("arena"),
+        role: text(CUSTOM_FLOW_LIMITS.role),
+        instructions: text(CUSTOM_FLOW_LIMITS.instructions),
+        output: text(CUSTOM_FLOW_LIMITS.expectedOutput),
+        contestants: z.number().int().min(2, "an arena needs at least 2 contestants").max(CUSTOM_FLOW_LIMITS.contestants, `at most ${CUSTOM_FLOW_LIMITS.contestants} contestants`),
+        pick: z.enum(["user", "judge"]),
+        question: text(CUSTOM_FLOW_LIMITS.question),
+        criteria: text(CUSTOM_FLOW_LIMITS.instructions).optional(),
+    }),
+    z.object({
+        ...base,
+        kind: z.literal("split"),
+        lanes: z.array(lane).min(2, "a split needs at least 2 lanes").max(CUSTOM_FLOW_LIMITS.lanes, `at most ${CUSTOM_FLOW_LIMITS.lanes} lanes`),
+        output: text(CUSTOM_FLOW_LIMITS.expectedOutput),
+    }),
+    z.object({
+        ...base,
+        kind: z.literal("check"),
+        role: text(CUSTOM_FLOW_LIMITS.role),
+        instructions: text(CUSTOM_FLOW_LIMITS.instructions),
+        sendBackTo: stageId,
+        maxRounds: z.number().int().min(1).max(CUSTOM_FLOW_LIMITS.checkRounds, `at most ${CUSTOM_FLOW_LIMITS.checkRounds} rounds`),
+    }),
+    z.object({ ...base, kind: z.literal("builtin") }),
 ]);
 
 export const customFlowDraftSchema = z.object({
@@ -70,14 +107,14 @@ export const customFlowDraftSchema = z.object({
     stages: z
         .array(stage)
         .min(1, "a flow needs at least one stage")
-        .max(CUSTOM_FLOW_LIMITS.stages, `at most ${CUSTOM_FLOW_LIMITS.stages} stages`),
+        .max(CUSTOM_FLOW_LIMITS.stages + BUILTIN_STAGES.length, `at most ${CUSTOM_FLOW_LIMITS.stages} stages`),
 });
 
 /**
  * Checks an untrusted draft (Architect output or an approval request) and returns
  * a clean copy: strings trimmed, unknown properties dropped.
  */
-export function validateCustomFlowDraft(value: unknown): CustomFlowDraft {
+export function validateCustomFlowDraft(value: unknown, { main = false }: { main?: boolean } = {}): CustomFlowDraft {
     const parsed = customFlowDraftSchema.safeParse(value);
     if (!parsed.success) {
         throw new CustomFlowValidationError(parsed.error.issues.map((issue) => `${issue.path.join(".") || "draft"}: ${issue.message}`));
@@ -98,9 +135,42 @@ export function validateCustomFlowDraft(value: unknown): CustomFlowDraft {
                 issues.push(`stages.${index}.inputs: ${name} ${all.has(ref.stageId) ? "is not an earlier stage" : "does not exist"}`);
             }
         }
+        if (s.kind === "split") {
+            const lanes = new Set<string>();
+            for (const { id } of s.lanes) {
+                if (lanes.has(id)) issues.push(`stages.${index}.lanes: "${id}" is used twice`);
+                lanes.add(id);
+            }
+        }
+        if (s.kind === "check") {
+            const target = draft.stages.find(({ id }) => id === s.sendBackTo);
+            if (!target || !earlier.has(s.sendBackTo)) issues.push(`stages.${index}.sendBackTo: "${s.sendBackTo}" ${target ? "is not an earlier stage" : "does not exist"}`);
+            else if (target.kind === "user") issues.push(`stages.${index}.sendBackTo: "${s.sendBackTo}" is a stage you answer; send work back to a stage a model does`);
+        }
         earlier.add(s.id);
     });
-    if (draft.stages.at(-1)?.kind !== "agent") issues.push("stages: the last stage must be an agent stage");
+    const builtins = draft.stages.filter(({ kind }) => kind === "builtin");
+    if (main) {
+        if (builtins.map(({ id }) => id).join() !== BUILTIN_STAGES.map(({ id }) => id).join()) {
+            issues.push(`stages: the UI Build flow keeps its built-in stages ${BUILTIN_STAGES.map(({ title }) => title).join(", ")}, once each and in that order`);
+        }
+        if (draft.stages.at(-1)?.kind !== "builtin") issues.push("stages: nothing can come after Review");
+        const build = draft.stages.findIndex(({ id, kind }) => kind === "builtin" && id === "build");
+        if (build >= 0 && draft.stages[build + 1]?.kind !== "builtin") issues.push("stages: Build & Test and Verify run as one loop; nothing can go between them");
+        if (draft.stages.length - builtins.length > CUSTOM_FLOW_LIMITS.stages) issues.push(`stages: at most ${CUSTOM_FLOW_LIMITS.stages} added stages`);
+        // A check sends work back only within its own run of added stages, never into the code pipeline.
+        draft.stages.forEach((stage, index) => {
+            if (stage.kind !== "check") return;
+            const target = draft.stages.findIndex(({ id }) => id === stage.sendBackTo);
+            if (target >= 0 && draft.stages.slice(target, index).some(({ kind }) => kind === "builtin")) {
+                issues.push(`stages.${index}.sendBackTo: a check can only send work back to an added stage after the last built-in stage before it`);
+            }
+        });
+    } else {
+        if (builtins.length) issues.push("stages: built-in stages belong to the UI Build flow");
+        if (draft.stages.at(-1)?.kind !== "agent") issues.push("stages: the last stage must be an agent stage");
+        if (draft.stages.length > CUSTOM_FLOW_LIMITS.stages) issues.push(`stages: at most ${CUSTOM_FLOW_LIMITS.stages} stages`);
+    }
     if (JSON.stringify(draft).length > CUSTOM_FLOW_LIMITS.draft) issues.push(`draft: larger than ${CUSTOM_FLOW_LIMITS.draft} characters`);
     if (issues.length) throw new CustomFlowValidationError(issues);
     return draft;

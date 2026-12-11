@@ -6,7 +6,7 @@
  * animates it the same way.
  */
 import type { WorkflowStepView } from "#shared/contract.ts";
-import { type FlowCanvasView, flowModelNodeId } from "#shared/flows.ts";
+import { type FlowCanvasStage, type FlowCanvasView, flowModelNodeId } from "#shared/flows.ts";
 
 /** The learned routing weights behind a node: which arm (stage and model) it is. */
 export interface CanvasRoute {
@@ -85,39 +85,71 @@ export interface CanvasFlow {
     current?: string | null | undefined;
 }
 
-/** A definition flow (Plan, custom, shared) as canvas columns: one column per stage, its models stacked. */
+/**
+ * One stage of a definition flow as a canvas column: an arena's contestants
+ * or a stage's candidate models stacked, a split's lanes as captioned bands,
+ * a stage you answer as one node. Pushes the nodes work has reached onto `reached`.
+ */
+export function stageColumn(stage: FlowCanvasStage, flow: FlowCanvasView, reached: string[]): CanvasFlowColumn {
+    const editable = stage.id.startsWith("custom-flow:");
+    const pool = stage.models ?? [];
+    const stageReached = reached.includes(stage.id);
+    const modelNode = (id: string, model: string, pinned: boolean): CanvasFlowNode => ({
+        id, label: model, pinned, route: { stage: stage.id, model }, clampLabel: true, target: stage.id, exact: true,
+    });
+    // Arena contestants and split lanes: one node per slot, its model the one that ran it (or will).
+    const slotModel = (i: number) => flow.slotModels?.[stage.id]?.[i] || pool[i % Math.max(1, pool.length)] || "";
+    if (stage.kind === "arena") {
+        const ids = Array.from({ length: stage.contestants ?? 2 }, (_, i) => `${stage.id}#${i}`);
+        if (stageReached) reached.push(...ids);
+        const chosen = flow.chosen?.[stage.id];
+        return {
+            id: stage.id, title: stage.title, editable,
+            nodes: ids.map((id, i) => modelNode(id, slotModel(i), false)),
+            ...(chosen === undefined ? {} : { feeds: [`${stage.id}#${chosen}`] }),
+        };
+    }
+    if (stage.kind === "split" && stage.lanes?.length) {
+        const ids = stage.lanes.map((_, i) => `${stage.id}#${i}`);
+        if (stageReached) reached.push(...ids);
+        return {
+            id: stage.id, title: stage.title, editable,
+            groups: stage.lanes.map((lane, i) => ({ label: lane.title.toUpperCase(), nodes: [modelNode(ids[i]!, slotModel(i), false)] })),
+        };
+    }
+    if (stage.kind !== "user" && pool.length) {
+        const chosen = flow.stageModels?.[stage.id];
+        const lead = chosen && pool.includes(chosen) ? chosen : pool[0];
+        // Only the model that did the stage lights up, as in Design after the pick.
+        if (stageReached && lead) reached.push(flowModelNodeId(stage.id, lead));
+        return {
+            id: stage.id, title: stage.title, editable,
+            nodes: pool.map((model) => modelNode(flowModelNodeId(stage.id, model), model, pool.length === 1)),
+        };
+    }
+    return {
+        id: stage.id, title: stage.title, editable,
+        nodes: [{
+            id: stage.id, label: stage.title, y: 0.51, pinned: true, quiet: true, clampLabel: true, exact: true,
+            inspectable: stage.kind !== "user",
+            ...(stage.kind === "user" ? { caption: { idle: "Your input", waiting: "Waiting for you" } } : {}),
+        }],
+    };
+}
+
+/** The stages a flow's run has reached: done, and the one it is on. */
+export function reachedStages(flow: FlowCanvasView): string[] {
+    return [...flow.completedIds, ...(flow.currentId ? [flow.currentId] : [])];
+}
+
+/** A definition flow (Plan, custom, shared) as canvas columns: one column per stage. */
 export function definitionCanvasFlow(flow: FlowCanvasView): CanvasFlow {
-    const reached = ["idea", ...flow.completedIds, ...(flow.currentId ? [flow.currentId] : [])];
+    const reached = ["idea", ...reachedStages(flow)];
     const columns: CanvasFlowColumn[] = [{
         id: "idea", title: "Idea", editable: false,
         nodes: [{ id: "idea", label: "Idea", y: 0.51, pinned: true, quiet: true, inspectable: false, exact: true }],
     }];
-    for (const stage of flow.stages) {
-        const editable = stage.id.startsWith("custom-flow:");
-        const models = stage.kind === "agent" ? stage.models ?? [] : [];
-        if (models.length) {
-            const chosen = flow.stageModels?.[stage.id];
-            const lead = chosen && models.includes(chosen) ? chosen : models[0];
-            // Only the model that did the stage lights up, as in Design after the pick.
-            if (reached.includes(stage.id) && lead) reached.push(flowModelNodeId(stage.id, lead));
-            columns.push({
-                id: stage.id, title: stage.title, editable,
-                nodes: models.map((model) => ({
-                    id: flowModelNodeId(stage.id, model), label: model, pinned: models.length === 1,
-                    route: { stage: stage.id, model }, clampLabel: true, target: stage.id, exact: true,
-                })),
-            });
-        } else {
-            columns.push({
-                id: stage.id, title: stage.title, editable,
-                nodes: [{
-                    id: stage.id, label: stage.title, y: 0.51, pinned: true, quiet: true, clampLabel: true, exact: true,
-                    inspectable: stage.kind === "agent",
-                    ...(stage.kind === "user" ? { caption: { idle: "Your input", waiting: "Waiting for you" } } : {}),
-                }],
-            });
-        }
-    }
+    for (const stage of flow.stages) columns.push(stageColumn(stage, flow, reached));
     const moving = flow.currentState === "running" || flow.currentState === "waiting";
     return { key: flow.key, columns, reached, current: moving ? flow.currentId ?? null : null };
 }
