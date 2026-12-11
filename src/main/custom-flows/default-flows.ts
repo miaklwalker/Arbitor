@@ -1,4 +1,5 @@
 import type { FlowDraft } from "#shared/custom-flows.ts";
+import { MAIN_FLOW_DRAFT, MAIN_FLOW_ID } from "#shared/main-flow.ts";
 
 /**
  * Flows Arbiter ships with. They are ordinary flow definitions: you can edit,
@@ -124,7 +125,38 @@ export const BODY_COPY_FLOW: FlowDraft = {
 };
 
 /** The default flows by their fixed ids. */
+/** The Plan flow: clarifying questions, your answers, then the implementation plan. */
+export const PLAN_FLOW: FlowDraft = {
+    name: "Plan",
+    description: "Turn an idea into a reviewable implementation plan.",
+    stages: [
+        {
+            id: "clarify", kind: "agent", title: "Clarify",
+            inputs: [{ kind: "request" }],
+            role: "Planning lead",
+            instructions: "Identify only the decisions that materially change the implementation plan. List two to five concise questions if clarification is needed, or say that none is needed.",
+            output: "A short numbered list of clarifying questions, or “No questions”.",
+        },
+        {
+            id: "answers", kind: "user", title: "Your answers",
+            inputs: [{ kind: "stage", stageId: "clarify" }],
+            question: "Answer the clarifying questions above, or reply “none” if there were none.",
+        },
+        {
+            id: "draft", kind: "agent", title: "Draft",
+            inputs: [{ kind: "request" }, { kind: "stage", stageId: "clarify" }, { kind: "stage", stageId: "answers" }],
+            role: "Planning lead",
+            instructions: "Write a Markdown implementation plan with scope, decisions, milestones, risks, and acceptance criteria. Use the idea and clarifications as evidence. Explicitly mark assumptions and repo details that need verification.",
+            output: "A Markdown implementation plan.",
+        },
+    ],
+};
+
+export const PLAN_FLOW_ID = "plan-flesh-out";
+
 export const DEFAULT_FLOWS: ReadonlyArray<{ flowId: string; draft: FlowDraft }> = [
+    { flowId: MAIN_FLOW_ID, draft: MAIN_FLOW_DRAFT },
+    { flowId: PLAN_FLOW_ID, draft: PLAN_FLOW },
     { flowId: "custom:brainstorm", draft: BRAINSTORM_FLOW },
     { flowId: "custom:body-copy", draft: BODY_COPY_FLOW },
 ];

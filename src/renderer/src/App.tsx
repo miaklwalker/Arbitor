@@ -5,8 +5,9 @@ import type { Action, StageKey, ViewState } from "#shared/contract.ts";
 import { PROVIDER_LABELS, type Provider } from "#shared/models.ts";
 import { AgentStreams } from "./agent-streams.tsx";
 import { type CanvasNodeTarget, StageCanvas } from "./canvas.ts";
-import { type CanvasFlow, definitionCanvasFlow } from "./canvas-flow.ts";
-import { MAIN_FLOW_STAGES as STAGES, mainCanvasFlow, returnColumns } from "./main-flow-canvas.ts";
+import type { CanvasFlow } from "./canvas-flow.ts";
+import { MAIN_FLOW_STAGES as STAGES, returnColumns, runCanvasFlow } from "./main-flow-canvas.ts";
+import { builtinColumn } from "#shared/main-flow.ts";
 import { HistoryPanel } from "./history-panel.tsx";
 import { LovedView } from "./loved-view.tsx";
 import { RunInspector } from "./inspector.tsx";
@@ -71,9 +72,8 @@ async function withFlowBridge<T>(call: () => Promise<T>): Promise<T> {
     }
 }
 
-/** The flow the canvas draws for this view: a definition flow's stages, or the UI Build run. */
+/** The flow the canvas draws for this view: the run's flow, or the one selected for the next idea. */
 function canvasFlow(view: ViewState, lit = view.lit): CanvasFlow {
-    if (view.flowGraph) return definitionCanvasFlow(view.flowGraph);
     const { stageConfigs, activeSpecModel } = view;
     const participants = view.models.filter(({ key }) => view.designModels.includes(`d_${key.toLowerCase()}`)).map(({ key }) => key);
     const configs = {
@@ -81,7 +81,7 @@ function canvasFlow(view: ViewState, lit = view.lit): CanvasFlow {
         design: [...new Set([...stageConfigs.design, ...participants])],
         spec: activeSpecModel ? [...new Set([...stageConfigs.spec, activeSpecModel])] : stageConfigs.spec,
     };
-    return mainCanvasFlow({ ...view, stageConfigs: configs }, lit, view.mainFlowGraph);
+    return runCanvasFlow({ ...view, stageConfigs: configs }, lit, view.flowGraph);
 }
 
 function syncCanvas(canvas: StageCanvas, view: ViewState, lit = view.lit): void {
@@ -121,7 +121,7 @@ function resolveRailMode(view: ViewState, editing: boolean, interrupt: boolean):
         return stopped ? "stopped" : "failed";
     }
     if (view.modal?.kind === "review" && view.modal.passed) return "finished";
-    if (view.flowGraph && !view.flowGraph.currentId && view.modal?.kind === "customFlowReview") return "finished";
+    if (view.modal?.kind === "result") return "finished";
     if (interrupt || view.flowGraph?.currentState === "waiting") return "waiting";
     if (view.flowGraph?.currentState === "paused") return "stopped";
     if (view.moving) return "running";
@@ -160,8 +160,7 @@ function resolveWaitingInfo(
         case "spec":
         case "behaviorAnswers":
             return { waitingDetail: `${currentLabel ?? "Behavior"} needs an answer`, waitingCount };
-        case "planReview":
-        case "customFlowReview":
+        case "result":
             return { waitingDetail: "Ready for your review", waitingCount };
         case "review":
             return { waitingDetail: "Review final implementation", waitingCount };
@@ -528,7 +527,7 @@ export function App() {
     // biome-ignore lint/correctness/useExhaustiveDependencies: clear the inspector when the feature changes
     useEffect(() => setInspecting(null), [featureId]);
     // A flow stage's card closes when its stage leaves the canvas (another flow, or an edited one).
-    const flowStageIds = (view?.flowGraph ?? view?.mainFlowGraph)?.stages.map(({ id }) => id).join(",") ?? "";
+    const flowStageIds = view?.flowGraph?.stages.map(({ id }) => id).join(",") ?? "";
     useEffect(() => {
         setEditingStageKey((key) => key?.startsWith("custom-flow:") && !flowStageIds.split(",").includes(key) ? null : key);
     }, [flowStageIds]);
@@ -545,7 +544,7 @@ export function App() {
     const selectedFlow = view.flows?.find(({ id }) => id === view.selectedFlowId);
     const hasModal = Boolean(view.modal || interrupt);
     const overlayHidden = !hasModal || peeking;
-    const canExpand = !interrupt && (view.modal?.kind === "design" || view.modal?.kind === "spec" || view.modal?.kind === "review" || view.modal?.kind === "planReview" || view.modal?.kind === "customFlowReview");
+    const canExpand = !interrupt && (view.modal?.kind === "design" || view.modal?.kind === "spec" || view.modal?.kind === "review" || view.modal?.kind === "result");
     const expanded = canExpand && expandedPanel === modalKey;
 
     // Onboarding has no canvas peek: its card is the only way through.
@@ -639,14 +638,17 @@ export function App() {
         setHistoryFocus({ view: "runs", days: undefined, runId });
         setHistoryOpen(true);
     };
+    // Only a flow with the code pipeline works on a branch.
+    const buildsCode = view.flowGraph?.stages.some(({ kind }) => kind === "builtin") ?? true;
     const branch = view.modal?.kind === "review" ? view.modal.branch
-        : view.featureId && !view.flowId ? `arbiter/${view.featureId}/feature${view.iteration > 1 ? `-r${view.iteration}` : ""}`
+        : view.featureId && buildsCode ? `arbiter/${view.featureId}/feature${view.iteration > 1 ? `-r${view.iteration}` : ""}`
         : null;
 
     const runInProgress = view.featureId !== null;
-    const runStages = view.flowGraph?.stages ?? (view.flowId ? view.flows.find(({ id }) => id === view.flowId)?.stages : undefined);
-    // While editing, the rail shows the stages being drafted.
-    const railFlowStages = flowEdit?.draft ? flowEdit.draft.stages : runInProgress ? runStages : selectedFlow?.stages;
+    // Every flow's rail is its stages, as the canvas draws them; while editing, the stages being drafted.
+    const railFlowStages = flowEdit?.draft
+        ? flowEdit.draft.stages.map(({ id, title, kind }) => ({ id: (kind === "builtin" ? builtinColumn(id) : undefined) ?? id, title }))
+        : view.flowGraph?.stages;
     const railSteps = railFlowStages?.length
         ? railFlowStages.map(({ id, title }) => ({ id, label: title }))
         : STAGES.map(({ key, title }) => ({ id: key, label: title }));
@@ -657,7 +659,7 @@ export function App() {
         ? (view.flowGraph ? (view.flowGraph.currentId ?? null) : view.stage)
         : null;
     const completedStepIds = runInProgress
-        ? (view.flowGraph ? view.flowGraph.completedIds : view.lit)
+        ? (view.flowGraph ? [...view.flowGraph.completedIds, ...view.lit] : view.lit)
         : [];
 
     if (view !== clockSyncViewRef.current) {

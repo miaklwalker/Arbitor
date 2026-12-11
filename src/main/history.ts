@@ -11,12 +11,13 @@ const strings = z.array(z.string());
 const stageSchema = z.enum(["idea", "design", "spec", "parallel", "verify", "review"]);
 const snapshotSchema = z.object({
     stage: stageSchema,
+    // Any flow's graph, every stage kind; what the canvas draws besides is kept as recorded.
     flowGraph: z.object({
         key: z.string(), title: z.string(), completedIds: strings,
-        stages: z.array(z.object({ id: z.string(), title: z.string(), kind: z.enum(["agent", "user"]) })),
+        stages: z.array(z.object({ id: z.string(), title: z.string(), kind: z.enum(["agent", "user", "arena", "split", "check", "builtin"]) }).passthrough()),
         currentId: z.string().optional(),
         currentState: z.enum(["running", "waiting", "paused"]).optional(),
-    }).optional(),
+    }).passthrough().optional(),
     iteration: z.number().int().positive(),
     stageConfigs: z.object({ design: strings, spec: strings, verify: strings }),
     designModels: strings,
@@ -37,7 +38,7 @@ const flowSchema = z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("light"), pairs: z.array(z.object({ from: z.string(), to: z.string() })), duration: z.number().optional() }),
     z.object({
         kind: z.literal("sendBack"), from: z.string(), to: strings,
-        rewindTo: z.enum(["design", "spec", "parallel", "verify"]).optional(),
+        rewindTo: z.string().optional(),
     }),
 ]);
 
@@ -108,6 +109,8 @@ export function loadHistoryOverview(db: Db, days?: unknown): HistoryOverview {
 const advisorySchema = z.object({ title: z.string(), summary: z.string() });
 const checkpointSummarySchema = z.object({
     summary: z.string().nullish().catch(undefined),
+    result: z.string().optional().catch(undefined),
+    /** Older runs kept a flow's result here. */
     customMarkdown: z.string().optional().catch(undefined),
     plan: z.object({ markdown: z.string().optional() }).optional().catch(undefined),
     tasteReview: advisorySchema.nullish().catch(undefined),
@@ -126,8 +129,8 @@ export function loadFeatureSummary(db: Db, featureId: unknown): FeatureRunSummar
     const { checkpoint, ...run } = feature;
     const saved = checkpointSummarySchema.safeParse(checkpoint);
     const data = saved.success ? saved.data : undefined;
-    const planMarkdown = data?.plan?.markdown;
-    let summary = data?.customMarkdown ?? planMarkdown ?? data?.summary ?? "";
+    const resultMarkdown = data?.result ?? data?.customMarkdown ?? data?.plan?.markdown;
+    let summary = resultMarkdown ?? data?.summary ?? "";
     if (!summary) {
         const verdict = db.select({ data: t.artifacts.data }).from(t.artifacts)
             .where(and(eq(t.artifacts.featureId, featureId), eq(t.artifacts.kind, "verdict")))
@@ -137,8 +140,7 @@ export function loadFeatureSummary(db: Db, featureId: unknown): FeatureRunSummar
     }
     return {
         ...run, summary,
-        ...(planMarkdown ? { planMarkdown } : {}),
-        ...(data?.customMarkdown ? { customMarkdown: data.customMarkdown } : {}),
+        ...(resultMarkdown ? { resultMarkdown } : {}),
         advisories: [...(data?.tasteReview ? [data.tasteReview] : []), ...(data?.workflowAdvisories ?? [])],
     };
 }

@@ -363,7 +363,7 @@ export function draftIssues(draft: FlowDraft | null): string[] {
     if (!draft) return [];
     try {
         // A draft with built-in stages is the UI Build flow, checked by its rules.
-        validateFlowDraft(draft, { main: draft.stages.some(({ kind }) => kind === "builtin") });
+        validateFlowDraft(draft);
         return [];
     } catch (error) {
         if (!(error instanceof FlowValidationError)) return [String(error)];

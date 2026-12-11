@@ -33,19 +33,19 @@ import { WORK_TYPES } from "../routing/work-types.ts";
 import { createChallengerPromptCandidate, gardenerPrompt, gardenerProposalSchema, type ComparableRunOutcome, type GardenerEvidenceRecord, type PromptCandidate } from "../prompt-gardener/index.ts";
 import { assignPrompt, baselinePrompt, evaluateExperiment, gardenerDue, tunableStages, withPromptExperiment, type PromptExperiments, type TunableStage } from "./prompt-experiments.ts";
 import * as P from "./prompts.ts";
-import { BUILTIN_STAGES, type BuiltinStageId, insertedStages, isBuiltinStageId, MAIN_FLOW_DRAFT, MAIN_FLOW_ID } from "#shared/main-flow.ts";
-import { flowStageNodeId, FLOWS, flowDefinition, PLAN_STAGES, type FlowCanvasStage, type FlowCanvasView, type FlowOption } from "#shared/flows.ts";
-import type { FlowDraft, StageOutput, CustomFlowRun, FlowStage, FlowVersion, FlowArchitectReply, FlowEditSource } from "#shared/custom-flows.ts";
-import { PLAN_EDIT_DRAFT, UI_BUILD_SEED_DRAFT } from "./flow-edit-sources.ts";
+import { BUILTIN_STAGES, type BuiltinStageId, builtinColumn, buildsCode, insertedStages, isBuiltinStageId, MAIN_FLOW_DRAFT, MAIN_FLOW_ID, type StageGroup } from "#shared/main-flow.ts";
+import { flowStageNodeId, type FlowCanvasStage, type FlowCanvasView, type FlowOption } from "#shared/flows.ts";
+import type { FlowDraft, StageOutput, FlowStage, FlowVersion, FlowArchitectReply, FlowEditSource } from "#shared/custom-flows.ts";
 import {
-    createCustomFlowRunner, createFlowStore, flowDraftSchema, FLOW_LIMITS, DEFAULT_FLOWS, finalMarkdown, flowQuestionCardSchema, outputDone, outputText, runStageSequence, type StageCall, type KnownOutput,
-    requireText, validateFlowDraft, type CustomFlowAgentCall, type CustomFlowRunner, type FlowStore,
+    createFlowStore, flowDraftSchema, FLOW_LIMITS, DEFAULT_FLOWS, flowQuestionCardSchema, outputDone, outputText, runStageSequence, type StageCall, type KnownOutput,
+    requireText, validateFlowDraft, type FlowStore,
 } from "../custom-flows/index.ts";
 
-const CUSTOM_FLOW_PROJECT = "local-custom-flows";
-const FLOW_ARCHITECT_RULES = `Design a sequential workflow for the requested text deliverable. Arbiter already starts every run with a single Intent field. The first proposed stage must do useful work with that text, or ask a specific decision question the work genuinely needs. Never add a generic intake, initial prompt, seed idea, or restatement stage. Declare the original request as an input wherever it is needed. Stage kinds: "agent" (one model does text work), "user" (the developer decides or gives feedback), "arena" (2 to 4 models each produce a full candidate from the same brief in parallel; the developer picks with pick "user", or a judge model picks by criteria with pick "judge"; later stages get the chosen candidate, or every candidate with the chosen one marked when their input sets take "all"), "split" (2 to 4 lanes, each with its own title, role and instructions, run in parallel by different models; later stages get every lane's work under its title), and "check" (a model checks earlier work; on FAIL it sends the work back to the earlier non-user stage named in sendBackTo, which reruns with the findings, at most maxRounds times, then the run goes on with the findings attached). Use an arena where exploring alternatives beats a single answer, a split where distinct perspectives or parts should be worked independently, and a check where quality gates matter. For a user stage, optionally supply card.choices for meaningful alternatives or card.html for a compact visual comparison using static HTML with inline styles. Keep the written question understandable on its own. Each stage receives only its declared inputs. Preserve IDs for unchanged stages when revising, and refer only to stages earlier in the sequence. End with an agent stage that produces the requested artifact. Tools, data writes and external connections are unavailable. If a request depends on those capabilities, describe the text-only deliverable and its limits clearly.`;
+/** Where older versions ran flows without the code pipeline; never a project you chose. */
+const LEGACY_TEXT_PROJECT = "local-custom-flows";
+const FLOW_ARCHITECT_RULES = `Design a sequential workflow for the requested deliverable. Arbiter already starts every run with a single Intent field. The first proposed stage must do useful work with that text, or ask a specific decision question the work genuinely needs. Never add a generic intake, initial prompt, seed idea, or restatement stage. Declare the original request as an input wherever it is needed. Stage kinds: "agent" (one model does text work), "user" (the developer decides or gives feedback), "arena" (2 to 4 models each produce a full candidate from the same brief in parallel; the developer picks with pick "user", or a judge model picks by criteria with pick "judge"; later stages get the chosen candidate, or every candidate with the chosen one marked when their input sets take "all"), "split" (2 to 4 lanes, each with its own title, role and instructions, run in parallel by different models; later stages get every lane's work under its title), and "check" (a model checks earlier work; on FAIL it sends the work back to the earlier non-user stage named in sendBackTo, which reruns with the findings, at most maxRounds times, then the run goes on with the findings attached). Use an arena where exploring alternatives beats a single answer, a split where distinct perspectives or parts should be worked independently, and a check where quality gates matter. For a user stage, optionally supply card.choices for meaningful alternatives or card.html for a compact visual comparison using static HTML with inline styles. Keep the written question understandable on its own. Each stage receives only its declared inputs. Preserve IDs for unchanged stages when revising, and refer only to stages earlier in the sequence. End with an agent stage that produces the requested artifact. Stages of these kinds work in text only. When the flow should change code in the developer's project, end it with the code pipeline instead of a final agent stage: five stages of kind "builtin" with ids design, spec, build, verify and review (titles Design, Behavior, Build & Test, Verify, Review, empty inputs), in that order and last. Other external connections are unavailable; if a request depends on them, describe the deliverable and its limits clearly.`;
 /** Extra rules when the draft is the UI Build flow. */
-const MAIN_FLOW_RULES = "This draft is the UI Build flow, which writes, tests and merges code. Its stages of kind \"builtin\" (Design, Behavior, Build & Test, Verify, Review) are that pipeline: keep each exactly as it is (same id, title and empty inputs), all five, in that order, and nothing after Review. Add or change other stages before or between them; an added stage runs when the pipeline reaches it, can read built-in stages before it as inputs (design is the chosen prototype, spec the behavior spec, build the build summary), and everything added stages produce is given to the built-in stages after them. Nothing can go between Build & Test and Verify. A check may only send work back to an added stage after the last built-in stage before it. The last-stage-is-an-agent rule does not apply to this flow.";
+const MAIN_FLOW_RULES = "This draft includes the code pipeline, which writes, tests and merges code. Its stages of kind \"builtin\" (Design, Behavior, Build & Test, Verify, Review) are that pipeline: keep each exactly as it is (same id, title and empty inputs), all five, in that order, and nothing after Review. Add or change other stages before or between them; an added stage runs when the pipeline reaches it, can read built-in stages before it as inputs (design is the chosen prototype, spec the behavior spec, build the build summary), and everything added stages produce is given to the built-in stages after them. Nothing can go between Build & Test and Verify. A check may only send work back to an added stage after the last built-in stage before it. The last-stage-is-an-agent rule does not apply to a flow with these stages.";
 const FLOW_EDITOR_RULES = `You are the Flow Architect, editing an existing flow together with the developer. The developer's latest message says what to change; earlier messages are context. Change only what the message asks for and keep every other stage, field and ID exactly as it is. If the message is only a question, answer it and return the draft unchanged. Stage IDs listed in focus are the stages the message points at. In reply, say in one or two plain sentences what you changed and why, or answer the question. ${FLOW_ARCHITECT_RULES}`;
 const flowSuggestionSchema = z.object({
     change: z.boolean(),
@@ -70,7 +70,6 @@ const customAuthoringSchema = z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("create"), description: z.string() }),
     z.object({ kind: z.literal("revise"), draft: z.unknown(), feedback: z.string() }),
 ]);
-import { planDraftPrompt, planDraftSchema, planQuestionsSchema } from "./plan-flow.ts";
 import { featureBranch, taskBranches } from "./branches.ts";
 import { extractRequirements, reviewDurations } from "./review-brief.ts";
 import { resolveTargetNode, routeVerifyFindings, upstreamTargets } from "./return-targets.ts";
@@ -186,13 +185,18 @@ interface Checkpoint {
     baseCommit?: string;
     idea: string;
     workTypes?: string[];
-    customRunId?: string;
+    /** The flow this run runs, and its definition as it was when the run started. */
+    flowId?: string;
+    flow?: FlowDraft;
     /** The run's stage pools, by pool key, fixed when it started. */
     stagePools?: Record<string, string[]>;
     /** Older checkpoints' name for `stagePools`. */
     customStageModels?: Record<string, string[]>;
-    customMarkdown?: string;
-    plan?: { questions?: string[]; answers: { question: string; answer: string }[]; markdown?: string };
+    /** What a flow without the code pipeline produced: its last stage's output. */
+    result?: string;
+    /** Set by older versions, which ran Plan and flows without code on their own paths; such runs cannot resume. */
+    customRunId?: string;
+    plan?: unknown;
     workflowVersionId?: string;
     workflowRouting?: WorkflowRouting;
     workflowAdvisories?: AdvisoryResult[];
@@ -200,11 +204,11 @@ interface Checkpoint {
     reviewChoices?: { chips: string[]; reflections: string[]; followUpIdea?: string };
     clarificationAnswers?: Record<string, { question: string; answer: string }[]>;
     reflection?: "saved" | "none";
-    /** The UI Build flow as it was when the run started, when stages were added to it. */
+    /** Older checkpoints' `flow`: UI Build as it was when the run started, when stages were added to it. */
     mainFlow?: FlowDraft;
     /** Set once the Architect has looked back at this run for a better flow. */
     flowReviewed?: boolean;
-    /** Outputs of the added stages, by `${iteration}:${stageId}`. */
+    /** Outputs of the flow's own stages, by `${iteration}:${stageId}`. */
     addedOutputs?: Record<string, StageOutput>;
     evolutionProposal?: SuggestionCandidate;
     evolutionPending?: boolean;
@@ -324,14 +328,12 @@ export class Orchestrator {
     private activeAdvisory?: { featureId: string; stepId: string };
     private readonly savedIdeas: SavedIdeasStore;
     private readonly flowStore: FlowStore;
-    /** The model each running custom stage is on, by `${featureId}:${role}`. */
+    /** The model each running flow stage is on, by `${featureId}:${role}`. */
     private readonly runningFlowModels = new Map<string, string>();
-    /** The added UI Build stage running now. */
+    /** The flow's own stage running now. */
     private activeAddedStage: { featureId: string; stageId: string } | undefined;
-    private flows: FlowOption[] = [...FLOWS];
-    private selectedFlowId = "feature-ui";
-    private lastFlowGraph?: FlowCanvasView | undefined;
-    private readonly customRunner: CustomFlowRunner;
+    private flows: FlowOption[] = [];
+    private selectedFlowId = MAIN_FLOW_ID;
     private startingFeature = false;
     private abort = new AbortController();
     private lastPrompt = "";
@@ -346,24 +348,15 @@ export class Orchestrator {
     constructor(private readonly d: OrchestratorDeps) {
         this.savedIdeas = createSavedIdeasStore(d.db);
         this.flowStore = createFlowStore(d.db);
-        this.customRunner = createCustomFlowRunner({
-            store: this.flowStore,
-            execute: (call) => this.executeCustomStage(call),
-            // Every flow asks you the same way: UI Build's added stages do too.
-            ask: (question, card, inputs, stage, signal) => this.clarifications.ask(question, signal, stage.title, card, inputs.map(({ label, text }) => ({ label, text }))),
-            onChange: (run) => this.showCustomRun(run),
-            onOutput: (run, stage, output) => {
-                const f = this.feature;
-                if (f?.customRunId === run.id) this.learnFromStage(f, run.flowId, stage, output);
-            },
-            // Emitted while the run's old nodes are still on the canvas; the next state moves it back.
-            onSendBack: (run, from, to, redone) => {
-                const f = this.feature;
-                if (f?.customRunId !== run.id) return;
-                this.learnFromSendBack(f, run.flowId, to, redone);
-                this.d.emitFlow({ kind: "sendBack", from: flowStageNodeId(from), to: [flowStageNodeId(to)], rewindTo: flowStageNodeId(to) });
-            },
-        });
+        // The flows Arbiter ships with are stored like yours, from the start.
+        for (const { flowId, draft } of DEFAULT_FLOWS) {
+            try {
+                this.flowStore.ensure(flowId, draft);
+            } catch (error) {
+                d.log(`[custom-flows] Could not add the default flow ${flowId}: ${String(error)}`);
+            }
+        }
+        this.refreshFlows();
         this.quotaWake = new QuotaWake(d.clock ?? systemClock, (featureId) => this.onQuotaWake(featureId));
     }
 
@@ -373,7 +366,6 @@ export class Orchestrator {
 
     /** Cancels pending timers; call on app quit. */
     dispose(): void {
-        this.customRunner.dispose();
         this.quotaWake.cancel();
     }
 
@@ -386,14 +378,6 @@ export class Orchestrator {
 
     async init(): Promise<void> {
         this.seedCalibrationTaste();
-        for (const { flowId, draft } of [{ flowId: MAIN_FLOW_ID, draft: MAIN_FLOW_DRAFT }, ...DEFAULT_FLOWS]) {
-            try {
-                this.flowStore.ensure(flowId, draft);
-            } catch (error) {
-                this.d.log(`[custom-flows] Could not add the default flow ${flowId}: ${String(error)}`);
-            }
-        }
-        this.refreshFlows();
         const selected = this.getSetting("selectedFlow");
         if (this.flows.some(({ id }) => id === selected) && typeof selected === "string") this.selectedFlowId = selected;
         const limit = this.getSetting("designModelLimit");
@@ -423,10 +407,12 @@ export class Orchestrator {
         if (open?.checkpoint) {
             this.feature = open.checkpoint as Checkpoint;
             this.feature.workflowVersionId ??= open.workflowVersionId ?? undefined;
-            if (open.status === "paused" && this.feature.customRunId) {
-                const run = this.flowStore.getRun(this.feature.customRunId);
-                if (run) this.showCustomRun(run);
-                else this.fail("The custom flow run is unavailable.");
+            if (this.feature.customRunId || this.feature.plan) {
+                this.feature.step = "waiting";
+                this.d.db.update(t.features).set({ status: "abandoned", updatedAt: new Date() }).where(eq(t.features.id, open.id)).run();
+                this.lastPrompt = this.feature.idea;
+                this.feature = null;
+                this.showIdea({ saveError: "That run was started by an older version of Arbiter, which ran this flow on a separate path. Start it again: every flow now runs, records and replays the same way." });
                 return;
             }
             if (open.status === "paused") {
@@ -466,8 +452,7 @@ export class Orchestrator {
         const f = this.feature?.passed && (this.modal?.kind === "idea" || this.modal?.kind === "savedIdeas") ? null : this.feature;
         const projectId = this.currentProject()?.id;
         const stageConfigs = this.configuredStagePools(projectId);
-        const customRun = f?.customRunId ? this.flowStore.getRun(f.customRunId) : null;
-        const flowGraph = this.textFlowGraph(f, customRun);
+        const flowGraph = this.flowGraph(f);
         const winner = f?.prototypes.find(({ id }) => id === f.pickedProtoId);
         const workers = f ? this.runWorkerModels(f) : this.workerModels;
         const candidates = (track: WorkerTrack) => {
@@ -479,10 +464,8 @@ export class Orchestrator {
             flows: this.flowOptions(projectId),
             selectedFlowId: this.selectedFlowId,
             ...(flowGraph ? { flowGraph } : {}),
-            ...(() => { const main = flowGraph ? undefined : this.mainFlowGraph(f); return main ? { mainFlowGraph: main } : {}; })(),
             featureId: f?.id ?? null,
-            ...(customRun ? { flowId: customRun.flowId as `custom:${string}` }
-                : f?.plan ? { flowId: "plan-flesh-out" as const } : {}),
+            ...(f ? { flowId: this.runFlowId(f) } : {}),
             stage: f?.stage ?? "idea",
             status: this.status,
             iteration: f?.iteration ?? 1,
@@ -501,7 +484,7 @@ export class Orchestrator {
             ...(f?.specModel ? { activeSpecModel: f.specModel } : {}),
             designModels: f?.designModels.map(nodeId.design) ?? [],
             parallelNodes: f ? this.parallelNodes(f) : [],
-            ...this.routeWeights(f, projectId, stageConfigs, candidates, this.canvasFlowPools(f, customRun, projectId)),
+            ...this.routeWeights(f, projectId, stageConfigs, candidates, this.canvasFlowPools(f, projectId)),
             workflowSteps: this.canvasWorkflowSteps(f, projectId, stageConfigs),
             verify: f ? this.verifyState(f) : { tasks: [], rounds: [] },
             lit: f?.lit ?? ["idea"],
@@ -513,36 +496,45 @@ export class Orchestrator {
         };
     }
 
-    private textFlowGraph(f: Checkpoint | null, customRun: CustomFlowRun | null): FlowCanvasView | undefined {
-        if (customRun) {
-            const version = this.flowStore.getVersion(customRun.versionId);
-            if (!version) return undefined;
-            const { state } = customRun;
-            const pools = f?.stagePools ?? f?.customStageModels ?? this.stagePools(customRun.flowId, f?.projectId);
-            const progress = this.flowProgress(version.draft.stages, customRun.outputs, f?.id, state.kind === "running" ? state.stageId : undefined);
-            return {
-                key: customRun.id, title: version.draft.name,
-                stages: this.flowCanvasStages(version.draft.stages, pools),
-                completedIds: Object.entries(customRun.outputs).filter(([, output]) => outputDone(output)).map(([id]) => flowStageNodeId(id)),
-                ...progress,
-                ...(state.kind === "completed" ? {} : { currentId: flowStageNodeId(state.stageId), currentState: this.clarifications.current() ? "waiting" : state.kind }),
-            };
-        }
-        if (f?.plan) {
-            const stageIndex = f.plan.markdown ? 2
-                : f.plan.questions && f.plan.answers.length === f.plan.questions.length ? 1 : 0;
-            const currentState = this.clarifications.current() || f.plan.markdown ? "waiting" : this.moving ? "running" : "paused";
-            return {
-                key: f.id, title: "Plan", stages: PLAN_STAGES,
-                completedIds: PLAN_STAGES.slice(0, stageIndex).map(({ id }) => id),
-                currentId: PLAN_STAGES[stageIndex].id, currentState,
-            };
-        }
-        if (!f && !this.onboarding) {
-            const selected = this.flowOptions(this.currentProject()?.id).find(({ id }) => id === this.selectedFlowId);
-            if (selected?.stages) return { key: selected.id, title: selected.label, stages: selected.stages, completedIds: [] };
-        }
-        return undefined;
+    /**
+     * The flow on the canvas, every flow the same way: its stages (built-in
+     * ones as their pipeline columns), and how far the run has got through
+     * them. With no run, the flow selected for the next idea.
+     */
+    private flowGraph(f: Checkpoint | null): FlowCanvasView | undefined {
+        if (!f && this.onboarding) return undefined;
+        const flowId = f ? this.runFlowId(f) : this.selectedFlowId;
+        const draft = f ? this.runDraft(f) : this.flowStore.latestVersion(flowId)?.draft;
+        if (!draft) return undefined;
+        const pools = (f ? f.stagePools ?? f.customStageModels : undefined) ?? this.stagePools(flowId, f?.projectId ?? this.currentProject()?.id);
+        const graph: FlowCanvasView = { key: flowId, title: draft.name, stages: this.flowCanvasStages(draft.stages, pools), completedIds: [] };
+        if (!f) return graph;
+        const outputs = this.addedOutputs(f);
+        const active = this.activeAddedStage?.featureId === f.id ? this.activeAddedStage.stageId : undefined;
+        // Built-in stages are done once the run is past them; Review once it merged.
+        const order: StageKey[] = ["idea", "design", "spec", "parallel", "verify", "review"];
+        const reached = order.indexOf(f.stage);
+        const builtinDone = (column: string) => order.indexOf(column as StageKey) < reached || (column === "review" && Boolean(f.passed));
+        const completedIds = draft.stages.flatMap((stage) => {
+            if (stage.kind === "builtin") {
+                const column = builtinColumn(stage.id);
+                return column && builtinDone(column) ? [column] : [];
+            }
+            const output = outputs[stage.id];
+            return output && outputDone(output) ? [flowStageNodeId(stage.id)] : [];
+        });
+        const finished = f.passed || (f.stage === "review" && !buildsCode(draft));
+        const currentId = active ? flowStageNodeId(active)
+            : finished ? undefined
+            : draft.stages.some((stage) => stage.kind === "builtin" && builtinColumn(stage.id) === f.stage) ? f.stage
+            : undefined;
+        const currentState = this.clarifications.current() || (!this.moving && f.step === "waiting") ? "waiting" as const
+            : this.moving ? "running" as const : "paused" as const;
+        return {
+            ...graph, completedIds,
+            ...this.flowProgress(draft.stages, outputs, f.id, active),
+            ...(currentId ? { currentId, currentState } : {}),
+        };
     }
 
     /** Which models did (or are doing) each stage, for the canvas. `running` is the stage running now. */
@@ -574,22 +566,6 @@ export class Orchestrator {
         return { stageModels, slotModels, chosen };
     }
 
-    /** The UI Build flow's added stages and their progress, when it has any; the canvas lays them out among its own. */
-    private mainFlowGraph(f: Checkpoint | null): FlowCanvasView | undefined {
-        if (f && (f.customRunId || f.plan)) return undefined;
-        const draft = f ? f.mainFlow : this.selectedFlowId === MAIN_FLOW_ID ? this.mainFlowDraft() : undefined;
-        if (!draft?.stages.some(({ kind }) => kind !== "builtin")) return undefined;
-        const outputs = f ? this.addedOutputs(f) : {};
-        const active = f && this.activeAddedStage?.featureId === f.id ? this.activeAddedStage.stageId : undefined;
-        return {
-            key: f?.id ?? MAIN_FLOW_ID, title: draft.name,
-            stages: this.flowCanvasStages(draft.stages, f?.stagePools ?? this.stagePools(MAIN_FLOW_ID, f?.projectId)),
-            completedIds: Object.entries(outputs).filter(([, output]) => outputDone(output)).map(([id]) => flowStageNodeId(id)),
-            ...this.flowProgress(draft.stages, outputs, f?.id, active),
-            ...(active ? { currentId: flowStageNodeId(active), currentState: this.clarifications.current() ? "waiting" as const : "running" as const } : {}),
-        };
-    }
-
     private flowCanvasStages(stages: readonly FlowStage[], pools: Record<string, readonly string[]> = {}): FlowCanvasStage[] {
         return stages.map((stage) => {
             const { id, title, kind } = stage;
@@ -601,7 +577,7 @@ export class Orchestrator {
                 : stage.kind === "check" ? `${stage.role}: ${stage.instructions}\nSends work back to ${stages.find((item) => item.id === stage.sendBackTo)?.title ?? stage.sendBackTo}, at most ${stage.maxRounds}×.`
                 : `${stage.role}: ${stage.instructions}`;
             return {
-                id: flowStageNodeId(id), title, kind, detail: detail.length > 600 ? `${detail.slice(0, 599)}…` : detail,
+                id: (kind === "builtin" ? builtinColumn(id) : undefined) ?? flowStageNodeId(id), title, kind, detail: detail.length > 600 ? `${detail.slice(0, 599)}…` : detail,
                 ...(models?.length ? { models: [...models] } : {}),
                 ...(stage.kind === "arena" ? { contestants: stage.contestants } : {}),
                 ...(stage.kind === "split" ? {
@@ -632,8 +608,7 @@ export class Orchestrator {
             test: ["test", [...candidates("test"), ...(f?.tasks.map((task) => task.testModel) ?? [])]],
         };
         for (const [stageId, pool] of Object.entries(flow?.pools ?? {})) {
-            const builtinPool = flow!.flowId === MAIN_FLOW_ID
-                && (isBuiltinStageId(stageId) || BUILTIN_STAGES.some(({ pools: keys }) => keys.some(({ key }) => key === stageId)));
+            const builtinPool = isBuiltinStageId(stageId) || BUILTIN_STAGES.some(({ pools: keys }) => keys.some(({ key }) => key === stageId));
             if (!builtinPool) routes[flowStageNodeId(stageId)] = [flowRoute(flow!.flowId, stageId), [...pool]];
         }
         const key = JSON.stringify([project, workTypes, routes]);
@@ -651,28 +626,13 @@ export class Orchestrator {
     }
 
     /** The flow whose stages are on the canvas, with the pools it draws. */
-    private canvasFlowPools(f: Checkpoint | null, customRun: CustomFlowRun | null, projectId: string | undefined) {
-        const flowId = customRun?.flowId ?? (f ? (f.plan ? undefined : MAIN_FLOW_ID) : this.selectedFlowId);
-        if (!flowId) return undefined;
+    private canvasFlowPools(f: Checkpoint | null, projectId: string | undefined) {
+        const flowId = f ? this.runFlowId(f) : this.selectedFlowId;
         return { flowId, pools: (f ? f.stagePools ?? f.customStageModels : undefined) ?? this.stagePools(flowId, projectId) };
     }
 
     push(): void {
-        const view = this.view();
-        const graph = view.featureId ? view.flowGraph : undefined;
-        const previous = this.lastFlowGraph;
-        this.lastFlowGraph = graph;
-        this.d.emitState(view);
-
-        if (!graph?.currentId) return;
-        const previousId = previous?.key === graph.key ? previous.currentId : undefined;
-        const index = graph.stages.findIndex(({ id }) => id === graph.currentId);
-        if (previousId === graph.currentId || index === -1) return;
-        // Going back (a check's send-back) has its own arc.
-        if (previousId && graph.stages.findIndex(({ id }) => id === previousId) > index) return;
-        const from = graph.stages[index - 1]?.id ?? "idea";
-        // A recovered run already paints its travelled path from its checkpoint.
-        if (previousId || index === 0) this.d.emitFlow({ kind: "light", pairs: [{ from, to: graph.currentId }] });
+        this.d.emitState(this.view());
     }
 
     async act(action: Action): Promise<void> {
@@ -688,11 +648,9 @@ export class Orchestrator {
                 this.refreshFlows();
                 this.push();
                 return;
-            case "customFlow.finish":
-                if (this.feature?.customMarkdown && this.modal?.kind === "customFlowReview") this.finishTextRun(this.feature);
+            case "flow.finish":
+                if (this.feature?.result !== undefined && this.modal?.kind === "result") this.finishFlow(this.feature);
                 return;
-            case "plan.finish":
-                return this.finishPlan();
             case "selectFlow":
                 if (!this.flows.some(({ id }) => id === action.flowId) || this.selectedFlowId === action.flowId) return;
                 this.setSetting("selectedFlow", action.flowId);
@@ -961,7 +919,7 @@ export class Orchestrator {
         this.modal = {
             kind: "savedIdeas", ideas: this.savedIdeas.list({ includeArchived: true }),
             projects: this.d.db.select({ id: t.projects.id, name: t.projects.name }).from(t.projects).orderBy(asc(t.projects.name)).all()
-                .filter(({ id }) => id !== CUSTOM_FLOW_PROJECT),
+                .filter(({ id }) => id !== LEGACY_TEXT_PROJECT),
             flows: this.flowOptions(this.currentProject()?.id),
             ...(error ? { error } : {}),
         };
@@ -970,7 +928,7 @@ export class Orchestrator {
 
     private async actSavedIdeas(action: Extract<Action, { type: `savedIdeas.${string}` }>): Promise<void> {
         if (action.type === "savedIdeas.capture") {
-            this.savedIdeas.create({ prompt: action.prompt, projectId: this.feature?.projectId === CUSTOM_FLOW_PROJECT ? null : this.feature?.projectId ?? this.currentProject()?.id ?? null, flowId: this.selectedFlowId });
+            this.savedIdeas.create({ prompt: action.prompt, projectId: this.feature?.projectId ?? this.currentProject()?.id ?? null, flowId: this.selectedFlowId });
             // Refresh the saved count if the run finished while the capture form was open.
             if (this.modal?.kind === "idea") {
                 const savedCount = this.d.db.select({ total: count() }).from(t.savedIdeas).where(eq(t.savedIdeas.status, "saved")).get()?.total ?? 0;
@@ -1020,7 +978,7 @@ export class Orchestrator {
                 case "savedIdeas.start": {
                     const idea = this.savedIdeas.get(action.id);
                     if (idea?.status !== "saved") throw new Error("This idea is no longer available to start.");
-                    if (!flowDefinition(idea.flowId) && !(idea.flowId && this.flowStore.latestVersion(idea.flowId))) throw new Error("This idea’s flow is unavailable. Choose an available flow to start it.");
+                    if (!this.flowStore.latestVersion(idea.flowId ?? MAIN_FLOW_ID)) throw new Error("This idea’s flow is unavailable. Choose an available flow to start it.");
                     const prompt = idea.notes ? `${idea.prompt}\n\nNotes:\n${idea.notes}` : idea.prompt;
                     await this.start(prompt, idea);
                     return;
@@ -1070,24 +1028,24 @@ export class Orchestrator {
     }
 
     private async startFeature(prompt: string, savedIdea?: SavedIdeaRecord): Promise<void> {
-        const flowId = savedIdea ? savedIdea.flowId ?? "feature-ui" : this.selectedFlowId;
-        const customVersion = flowId.startsWith("custom:") ? this.flowStore.latestVersion(flowId) : null;
-        if (!customVersion && !flowDefinition(flowId)) {
+        const flowId = savedIdea ? savedIdea.flowId ?? MAIN_FLOW_ID : this.selectedFlowId;
+        const version = this.flowStore.latestVersion(flowId);
+        if (!version) {
             if (savedIdea) return this.showSavedIdeas("This idea’s flow is no longer available.");
             return this.showIdea({ saveError: "The selected flow is no longer available." });
         }
-        const project = savedIdea?.projectId
-            ? this.d.db.select().from(t.projects).where(eq(t.projects.id, savedIdea.projectId)).get()
-            : customVersion ? { id: CUSTOM_FLOW_PROJECT, path: this.d.scratchRoot, name: "Custom flows", baseBranch: "main" }
-                : this.currentProject() ?? (await this.chooseProject());
+        // Every flow runs in a project, so its runs are kept, replayed and learned from with that project's.
+        const saved = savedIdea?.projectId && savedIdea.projectId !== LEGACY_TEXT_PROJECT
+            ? this.d.db.select().from(t.projects).where(eq(t.projects.id, savedIdea.projectId)).get() : undefined;
+        const project = saved ?? this.currentProject() ?? (await this.chooseProject());
         if (!project) {
             if (savedIdea) return this.showSavedIdeas();
             return this.showIdea();
         }
         this.lastPrompt = prompt;
         await this.stopPreview();
-        const isPlan = flowId === "plan-flesh-out";
-        const textRun = isPlan || Boolean(customVersion);
+        // Only the code pipeline works in worktrees, so only a flow with it needs the base branch checked out and clean.
+        const textRun = !buildsCode(version.draft);
         const current = textRun ? project.baseBranch : await gitOps.currentBranch(project.path);
         const clean = textRun || await gitOps.isClean(project.path);
         if (current !== project.baseBranch || !clean) {
@@ -1111,7 +1069,9 @@ export class Orchestrator {
             repo: project.path,
             baseBranch: project.baseBranch,
             ...(baseCommit ? { baseCommit } : {}),
-            ...(isPlan ? { plan: { answers: [] } } : {}),
+            flowId: version.flowId,
+            flow: version.draft,
+            stagePools: this.stagePools(version.flowId, project.id),
             idea: this.lastPrompt,
             iteration: 1,
             stage: "idea",
@@ -1125,19 +1085,7 @@ export class Orchestrator {
             lit: ["idea"],
         };
         const activeVersionId = this.getSetting(`activeWorkflow:${project.id}`);
-        if (!textRun) {
-            const main = this.mainFlowDraft();
-            if (main.stages.some(({ kind }) => kind !== "builtin")) {
-                feature.mainFlow = main;
-                feature.stagePools = this.stagePools(MAIN_FLOW_ID, project.id);
-            }
-        }
         this.d.db.transaction((tx) => {
-            if (customVersion) {
-                if (project.id === CUSTOM_FLOW_PROJECT) tx.insert(t.projects).values(project).onConflictDoNothing().run();
-                feature.stagePools = this.stagePools(customVersion.flowId, project.id);
-                feature.customRunId = this.customRunner.create({ flowId: customVersion.flowId, versionId: customVersion.versionId, request: prompt }).id;
-            }
             const workflowVersionId = textRun ? undefined : pinWorkflow(tx, activeVersionId, workflowRouting, `nextWorkflow:${project.id}`);
             feature.workflowVersionId = workflowVersionId;
             const pinned = workflowVersionId ? tx.select({ graph: t.workflowVersions.graph }).from(t.workflowVersions)
@@ -1158,15 +1106,12 @@ export class Orchestrator {
         this.feature = feature;
         this.seededLovedPrototypes = [];
         if (previous) {
-            if (previous.customRunId) this.customRunner.abort(previous.customRunId);
             this.abort.abort();
             this.clarifications.drain();
             this.clearQuotaPause();
         }
         if (savedIdea?.projectId) this.setSetting("currentProject", project.id);
         this.abort = new AbortController();
-        if (feature.customRunId) return this.resumeCustomRun(feature.customRunId);
-        if (feature.plan) return this.runPlan(feature, feature.plan);
         await this.prepareDesign();
     }
 
@@ -1193,21 +1138,18 @@ export class Orchestrator {
         return version;
     }
 
-    /** What the flow editor opens: a custom flow's latest draft, or a starting copy of a built-in flow. */
+    /** What the flow editor opens: any flow's latest draft. Saving it versions that flow. */
     flowEditSource(flowId: unknown): FlowEditSource {
         const id = z.string().parse(flowId);
-        if (id === "plan-flesh-out") return { flowId: null, draft: structuredClone(PLAN_EDIT_DRAFT), note: "Plan is built in. Saving creates your own copy; the original Plan stays as it is." };
         const suggestion = this.flowSuggestion(id);
-        if (id === MAIN_FLOW_ID) {
-            return {
-                ...(suggestion ? { suggestion } : {}),
-                flowId: MAIN_FLOW_ID, draft: this.mainFlowDraft(),
-                note: "UI Build's five code stages are built in and keep their order. Add any kind of stage before or between them; it runs when the pipeline gets there, and what it produces goes on to the next built-in stage. Build & Test and Verify run as one loop, so nothing goes between those two.",
-            };
-        }
         const version = this.flowStore.latestVersion(id);
         if (!version) throw new Error("This flow no longer exists.");
-        return { flowId: version.flowId, draft: version.draft, ...(suggestion ? { suggestion } : {}) };
+        return {
+            flowId: version.flowId, draft: version.draft, ...(suggestion ? { suggestion } : {}),
+            ...(buildsCode(version.draft) ? {
+                note: "The five code stages (Design through Review) keep their order. Add any kind of stage before or between them; it runs when the pipeline gets there, and what it produces goes on to the next built-in stage. Build & Test and Verify run as one loop, so nothing goes between those two.",
+            } : {}),
+        };
     }
 
     /** One message to the Flow Architect about the draft open in the editor. */
@@ -1217,7 +1159,7 @@ export class Orchestrator {
         const main = Array.isArray((input.draft as { stages?: unknown } | null)?.stages)
             && (input.draft as { stages: Array<{ kind?: unknown }> }).stages.some(({ kind }) => kind === "builtin");
         const prompt = {
-            draft: validateFlowDraft(input.draft, { main }),
+            draft: validateFlowDraft(input.draft),
             message: requireText(input.message, "message", FLOW_LIMITS.answer),
             // Recent turns are enough context; the draft itself carries every decision made so far.
             conversation: input.conversation.slice(-12).map(({ role, text }) => ({ role, text: text.slice(0, 2_000) })),
@@ -1227,14 +1169,14 @@ export class Orchestrator {
             featureId: `architect-${randomUUID()}`, role: "flow-architect", title: "Flow Architect",
             system: main ? `${FLOW_EDITOR_RULES} ${MAIN_FLOW_RULES}` : FLOW_EDITOR_RULES, prompt: JSON.stringify(prompt), schema: flowArchitectReplySchema,
         });
-        return { reply: result.data.reply, draft: validateFlowDraft(result.data.draft, { main }) };
+        return { reply: result.data.reply, draft: validateFlowDraft(result.data.draft) };
     }
 
     /** Saves an edited draft as the flow's next version, or as a new flow (then selected). */
     saveFlowVersion(draft: unknown, flowId: unknown): FlowVersion {
         if (this.onboarding) throw new Error("Finish onboarding before saving a flow.");
         const id = z.string().nullable().parse(flowId);
-        if (id !== null && id !== MAIN_FLOW_ID && !id.startsWith("custom:")) throw new Error("Only custom flows and UI Build can be versioned.");
+        if (id !== null && !this.flowStore.latestVersion(id)) throw new Error("This flow no longer exists.");
         const version = this.flowStore.approve(draft, id === null ? {} : { flowId: id });
         // A saved version answers any suggestion made for the one before it.
         if (id !== null) this.deleteSetting(`flowSuggestion:${id}`);
@@ -1248,14 +1190,17 @@ export class Orchestrator {
         return version;
     }
 
+    /** Every stored flow: the ones Arbiter ships with first, then yours, newest first. */
     private refreshFlows(): void {
-        this.flows = [
-            ...FLOWS.map((flow) => flow.id === MAIN_FLOW_ID && this.flowSuggestion(MAIN_FLOW_ID) ? { ...flow, suggested: true } : flow),
-            ...this.flowStore.listFlows().map(({ flowId, draft }) => ({
-                id: flowId, label: draft.name, description: draft.description,
+        const shipped = DEFAULT_FLOWS.map(({ flowId }) => flowId);
+        const rank = (flowId: string) => shipped.includes(flowId) ? shipped.indexOf(flowId) : shipped.length;
+        this.flows = this.flowStore.listFlows()
+            .map((version, index) => ({ version, index }))
+            .sort((a, b) => rank(a.version.flowId) - rank(b.version.flowId) || a.index - b.index)
+            .map(({ version: { flowId, draft } }) => ({
+                id: flowId, label: draft.name, description: draft.description, stages: [],
                 ...(this.flowSuggestion(flowId) ? { suggested: true } : {}),
-            })),
-        ];
+            }));
     }
 
     /** Every flow as the view shows it: its stages and every stage's model pool, read fresh. */
@@ -1264,11 +1209,7 @@ export class Orchestrator {
             const version = this.flowStore.latestVersion(flow.id);
             if (!version) return flow;
             const pools = this.stagePools(flow.id, projectId);
-            return {
-                ...flow, stageModelPools: pools,
-                // UI Build's canvas draws its own built-in columns; other flows are drawn from their stages.
-                ...(flow.id === MAIN_FLOW_ID ? {} : { stages: this.flowCanvasStages(version.draft.stages, pools) }),
-            };
+            return { ...flow, stageModelPools: pools, stages: this.flowCanvasStages(version.draft.stages, pools) };
         });
     }
 
@@ -1279,7 +1220,7 @@ export class Orchestrator {
      * pool, and routing ranks the pool for each run.
      */
     private stagePools(flowId: string, projectId = this.currentProject()?.id): Record<string, string[]> {
-        const draft = this.flowStore.latestVersion(flowId)?.draft ?? (flowId === MAIN_FLOW_ID ? MAIN_FLOW_DRAFT : undefined);
+        const draft = this.flowStore.latestVersion(flowId)?.draft;
         const known = MODELS.map(({ key }) => key);
         const saved = (this.getSetting(`stageModels:${flowId}`) ?? this.getSetting(`customStageModels:${flowId}`)) as Record<string, unknown> | undefined;
         const pools: Record<string, string[]> = {};
@@ -1321,10 +1262,10 @@ export class Orchestrator {
         const pools = this.stagePools(flowId);
         const pool = [...new Set(models.map(resolveModelKey))];
         if (!Object.hasOwn(pools, poolKey) || !pool.length || !pool.every((key) => MODELS.some((model) => model.key === key))) return;
-        const builtin = flowId === MAIN_FLOW_ID && BUILTIN_STAGES.some(({ pools: keys }) => keys.some(({ key }) => key === poolKey));
-        if (!builtin) {
-            const builtinKeys = new Set<string>(BUILTIN_STAGES.flatMap(({ pools: keys }) => keys.map(({ key }) => key)));
-            const own = Object.fromEntries(Object.entries(pools).filter(([key]) => !(flowId === MAIN_FLOW_ID && (isBuiltinStageId(key) || builtinKeys.has(key)))));
+        // The code pipeline's pools are one set, whichever flow it is in.
+        const builtinKeys = new Set<string>(BUILTIN_STAGES.flatMap(({ pools: keys }) => keys.map(({ key }) => key)));
+        if (!builtinKeys.has(poolKey)) {
+            const own = Object.fromEntries(Object.entries(pools).filter(([key]) => !isBuiltinStageId(key) && !builtinKeys.has(key)));
             this.setSetting(`stageModels:${flowId}`, { ...own, [poolKey]: pool });
         } else if (poolKey === "build:build" || poolKey === "build:test") {
             this.workerModels[poolKey === "build:build" ? "build" : "test"] = pool;
@@ -1356,7 +1297,7 @@ export class Orchestrator {
      * flow's next version.
      */
     private setArenaSize(flowId: string, stageId: string, size: number | null): void {
-        if (flowId === MAIN_FLOW_ID && stageId === "design") {
+        if (stageId === "design" && this.flowStore.latestVersion(flowId)?.draft.stages.some(({ id, kind }) => id === "design" && kind === "builtin")) {
             if (size !== null && (!Number.isSafeInteger(size) || size < 1 || size > MODELS.length)) return;
             if (size === null) this.deleteSetting("designModelLimit");
             else this.setSetting("designModelLimit", size);
@@ -1368,7 +1309,7 @@ export class Orchestrator {
         if (!version || stage?.kind !== "arena" || size === null || size === stage.contestants) return;
         const draft = { ...version.draft, stages: version.draft.stages.map((item) => item.id === stageId ? { ...stage, contestants: size } : item) };
         try {
-            this.saveFlowVersion(validateFlowDraft(draft, { main: flowId === MAIN_FLOW_ID }), flowId);
+            this.saveFlowVersion(validateFlowDraft(draft), flowId);
         } catch (error) {
             this.d.log(`[orchestrator] Arena size not saved: ${String(error)}`);
         }
@@ -1400,13 +1341,7 @@ export class Orchestrator {
         }
     }
 
-    private async executeCustomStage(call: CustomFlowAgentCall) {
-        const f = this.feature;
-        if (!f || f.customRunId !== call.runId) throw new Error("This flow is no longer active.");
-        return this.flowCall(f, call.flowId, call);
-    }
-
-    /** One model call of a flow stage (custom, or added to the UI Build flow), from the stage's model pool. */
+    /** One model call of a flow's own stage, from the stage's model pool. */
     private async flowCall(f: Checkpoint, flowId: string, call: StageCall) {
         const startedAt = new Date(this.now());
         const { role, instructions, output, inputs, slot } = call;
@@ -1445,7 +1380,7 @@ export class Orchestrator {
         const version = this.flowStore.latestVersion(flowId);
         if (!saved?.reason || !saved.draft || !version || saved.versionId !== version.versionId) return undefined;
         try {
-            return { reason: saved.reason, draft: validateFlowDraft(saved.draft, { main: flowId === MAIN_FLOW_ID }) };
+            return { reason: saved.reason, draft: validateFlowDraft(saved.draft) };
         } catch {
             return undefined;
         }
@@ -1467,18 +1402,18 @@ export class Orchestrator {
         }
     }
 
-    /** After a UI Build run merges: the run's picks and returns, for the Architect to look back at. */
-    private async reviewMainFlowRun(f: Checkpoint): Promise<void> {
-        if (f.flowReviewed || f.customRunId || f.plan) return;
+    /** After any flow's run finishes: its picks, returns and outputs, for the Architect to look back at. */
+    private async reviewFlowRun(f: Checkpoint): Promise<void> {
+        if (f.flowReviewed) return;
         f.flowReviewed = true;
-        this.checkpoint();
+        this.checkpoint(f.passed ? "running" : "waiting");
         const decisions = this.d.db.select({ stage: t.decisions.stage, kind: t.decisions.kind, data: t.decisions.data }).from(t.decisions)
             .where(eq(t.decisions.featureId, f.id)).orderBy(t.decisions.createdAt).limit(40).all()
             .map(({ stage, kind, data }) => ({ stage, kind, data: JSON.stringify(data).slice(0, 500) }));
-        const draft = f.mainFlow ?? MAIN_FLOW_DRAFT;
+        const draft = this.runDraft(f);
         const added = this.addedOutputs(f);
         const outputs = draft.stages.flatMap((stage) => added[stage.id] ? [{ stage: stage.title, kind: stage.kind, ...this.outputEvidence(added[stage.id]!, stage) }] : []);
-        await this.suggestFlowRevision(f, MAIN_FLOW_ID, { iterations: f.iteration, decisions, outputs });
+        await this.suggestFlowRevision(f, this.runFlowId(f), { iterations: f.iteration, decisions, outputs });
     }
 
     /**
@@ -1490,7 +1425,7 @@ export class Orchestrator {
         if (!this.d.enableEvolution) return;
         const version = this.flowStore.latestVersion(flowId);
         if (!version || this.flowSuggestion(flowId)) return;
-        const main = flowId === MAIN_FLOW_ID;
+        const main = buildsCode(version.draft);
         try {
             const result = await this.runFlowText({
                 featureId: `architect-${randomUUID()}`, role: "flow-architect", title: "Flow Architect",
@@ -1499,7 +1434,7 @@ export class Orchestrator {
                 schema: flowSuggestionSchema,
             });
             if (!result.data.change || this.flowStore.latestVersion(flowId)?.versionId !== version.versionId) return;
-            const draft = validateFlowDraft(result.data.draft, { main });
+            const draft = validateFlowDraft(result.data.draft);
             if (JSON.stringify(draft) === JSON.stringify(version.draft)) return;
             this.setSetting(`flowSuggestion:${flowId}`, { versionId: version.versionId, reason: result.data.reason, draft });
             this.refreshFlows();
@@ -1509,19 +1444,23 @@ export class Orchestrator {
         }
     }
 
-    /** The UI Build flow's current definition: its built-in stages and any added around them. */
-    private mainFlowDraft(): FlowDraft {
-        return this.flowStore.latestVersion(MAIN_FLOW_ID)?.draft ?? MAIN_FLOW_DRAFT;
+    /** The flow a run runs, as it was when the run started. Older UI Build runs kept it only when stages were added. */
+    private runDraft(f: Checkpoint): FlowDraft {
+        return f.flow ?? f.mainFlow ?? MAIN_FLOW_DRAFT;
     }
 
-    /** Outputs of the added stages in this iteration, by stage id. */
+    private runFlowId(f: Checkpoint): string {
+        return f.flowId ?? MAIN_FLOW_ID;
+    }
+
+    /** Outputs of the flow's own stages in this iteration, by stage id. */
     private addedOutputs(f: Checkpoint): Record<string, StageOutput> {
         const prefix = `${f.iteration}:`;
         return Object.fromEntries(Object.entries(f.addedOutputs ?? {})
             .filter(([key]) => key.startsWith(prefix)).map(([key, output]) => [key.slice(prefix.length), output]));
     }
 
-    /** What the built-in stages have produced so far, for added stages that read them. */
+    /** What the built-in stages have produced so far, for the flow's stages that read them. */
     private builtinOutputs(f: Checkpoint): Record<string, KnownOutput> {
         const known: Record<string, KnownOutput> = {};
         const text = (title: string, markdown: string, modelKey = "Arbiter") => ({ title, output: { kind: "agent" as const, markdown, modelKey } });
@@ -1534,10 +1473,9 @@ export class Orchestrator {
         return known;
     }
 
-    /** The request as built-in stages see it: with what the added stages before them produced. */
+    /** The request as built-in stages see it: with what the flow's stages before them produced. */
     private requestFor(f: Checkpoint): string {
-        const draft = f.mainFlow;
-        if (!draft) return f.idea;
+        const draft = this.runDraft(f);
         const outputs = this.addedOutputs(f);
         const notes = draft.stages.flatMap((stage) => {
             const output = outputs[stage.id];
@@ -1547,14 +1485,15 @@ export class Orchestrator {
     }
 
     /**
-     * Runs the stages added to the UI Build flow before built-in stage `before`.
-     * False when it stopped before they finished; the pipeline then waits, and
-     * a retry picks up from the last finished stage.
+     * Runs the flow's own stages before built-in stage `before` (`end`: after
+     * the last one, or all of them in a flow without the code pipeline).
+     * False when it stopped before they finished; the run then waits, and a
+     * retry picks up from the last finished stage.
      */
-    private async runAddedStages(f: Checkpoint, before: BuiltinStageId): Promise<boolean> {
-        const draft = f.mainFlow;
-        const stages = draft ? insertedStages(draft)[before] : [];
-        if (!draft || !stages.length) return true;
+    private async runAddedStages(f: Checkpoint, before: StageGroup): Promise<boolean> {
+        const draft = this.runDraft(f);
+        const stages = insertedStages(draft)[before];
+        if (!stages.length) return true;
         const signal = this.abort.signal;
         const outputs = this.addedOutputs(f);
         const known: Record<string, KnownOutput> = { ...this.builtinOutputs(f) };
@@ -1562,12 +1501,13 @@ export class Orchestrator {
             const output = outputs[stage.id];
             if (output && !stages.includes(stage)) known[stage.id] = { title: stage.title, output, stage };
         }
-        let lastColumn = { design: "idea", spec: "design", build: "spec", verify: "parallel", review: "verify" }[before];
+        let lastColumn = { design: "idea", spec: "design", build: "spec", verify: "parallel", review: "verify", end: buildsCode(draft) ? "review" : "idea" }[before];
+        const flowId = this.runFlowId(f);
         try {
             const result = await runStageSequence({
                 stages, all: draft.stages, request: f.idea, known,
                 saved: Object.fromEntries(stages.flatMap(({ id }) => outputs[id] ? [[id, outputs[id]]] : [])),
-                execute: (call) => this.flowCall(f, MAIN_FLOW_ID, call),
+                execute: (call) => this.flowCall(f, flowId, call),
                 ask: (question, card, inputs, stage) => this.clarifications.ask(question, signal, stage.title, card, inputs.map(({ label, text }) => ({ label, text }))),
                 signal,
                 onStage: (id) => {
@@ -1576,10 +1516,10 @@ export class Orchestrator {
                     const column = flowStageNodeId(id);
                     if (column !== lastColumn) this.d.emitFlow({ kind: "light", pairs: [{ from: lastColumn, to: column }] });
                     lastColumn = column;
-                    this.working(stage?.title ?? "Added stage");
+                    this.working(`${draft.name} · ${stage?.title ?? "stage"}`);
                 },
                 onOutput: (id, output) => {
-                    if (output) this.learnFromStage(f, MAIN_FLOW_ID, draft.stages.find((stage) => stage.id === id), output);
+                    if (output) this.learnFromStage(f, flowId, draft.stages.find((stage) => stage.id === id), output);
                     const key = `${f.iteration}:${id}`;
                     const next = { ...f.addedOutputs };
                     if (output) next[key] = output;
@@ -1589,7 +1529,7 @@ export class Orchestrator {
                     this.push();
                 },
                 onSendBack: (from, to, redone) => {
-                    this.learnFromSendBack(f, MAIN_FLOW_ID, to, redone);
+                    this.learnFromSendBack(f, flowId, to, redone);
                     this.d.emitFlow({ kind: "sendBack", from: flowStageNodeId(from), to: [flowStageNodeId(to)], rewindTo: flowStageNodeId(to) });
                 },
             });
@@ -1599,102 +1539,38 @@ export class Orchestrator {
         }
     }
 
-    private showCustomRun(run: CustomFlowRun): void {
-        const f = this.feature;
-        if (!f || f.customRunId !== run.id) return;
-        const version = this.flowStore.getVersion(run.versionId);
-        if (!version) return this.fail("The approved flow version is unavailable.");
-        const state = run.state;
-        const markdown = finalMarkdown(run);
-        if (markdown !== null) f.customMarkdown = markdown;
-        if (state.kind === "completed" && !f.flowReviewed) {
-            f.flowReviewed = true;
-            const outputs = version.draft.stages.flatMap((stage) => {
-                const output = run.outputs[stage.id];
-                return output ? [{ stage: stage.title, kind: stage.kind, ...this.outputEvidence(output, stage) }] : [];
-            });
-            void this.suggestFlowRevision(f, version.flowId, { outputs });
-        }
-        f.stage = state.kind === "completed" ? "review" : "idea";
-        this.moving = state.kind === "running";
-        f.step = this.moving ? "working" : "waiting";
-        const stageId = state.kind === "completed" ? state.finalStageId : state.stageId;
-        this.status = `${version.draft.name} · ${version.draft.stages.find((stage) => stage.id === stageId)?.title ?? state.kind}`;
-        this.modal = markdown !== null ? { kind: "customFlowReview", title: version.draft.name, markdown }
-            : state.kind === "paused" ? { kind: "error", message: state.reason, canRetry: true }
-            : null;
-        if (state.kind === "paused") {
-            this.d.db.update(t.features).set({ stage: f.stage, status: "paused", checkpoint: f, updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
-        } else {
-            this.checkpoint(this.moving ? "running" : "waiting");
-        }
-        this.push();
-    }
-
-    private async resumeCustomRun(runId: string): Promise<void> {
-        const run = this.flowStore.getRun(runId);
-        if (!run) return this.fail("The custom flow run is unavailable.");
-        this.showCustomRun(run);
-        await this.customRunner.resume(runId);
-    }
-
-    private async runPlan(f: Checkpoint, plan: NonNullable<Checkpoint["plan"]>): Promise<void> {
-        if (plan.markdown) return this.showPlanReview(plan.markdown);
-        const signal = this.abort.signal;
-        return this.guard(async () => {
-            this.working("plan · reviewing your idea");
-            const cwd = await this.scratch(f, "plan");
-            if (signal.aborted) return;
-            const call = {
-                featureId: f.id, cwd, signal,
-                writeScope: { patterns: [], outside: "deny" as const },
-            };
-            if (!plan.questions) {
-                const result = await this.routed("Opus", fallbacksFor("Opus"), (key) => this.recordedRun(f, "plan", {
-                    ...call, role: "plan:clarify", modelKey: key, label: `${key} · plan clarification`, schema: planQuestionsSchema,
-                    system: "Identify only the decisions that materially change the implementation plan. Ask two to five concise questions if clarification is needed. Return an empty list if you can proceed. Do not use tools.",
-                    prompt: f.idea,
-                }));
-                if (signal.aborted) return;
-                plan.questions = result.data.questions;
-                this.checkpoint();
-            }
-            for (const question of plan.questions.slice(plan.answers.length)) {
-                const answer = await this.askSpecGap(question, signal);
-                if (signal.aborted) return;
-                plan.answers.push({ question, answer });
-                this.checkpoint();
-            }
-            this.working("plan · drafting implementation plan");
-            const result = await this.routed("Opus", fallbacksFor("Opus"), (key) => this.recordedRun(f, "plan", {
-                ...call, role: "plan:draft", modelKey: key, label: `${key} · plan draft`, schema: planDraftSchema,
-                system: "Write a Markdown implementation plan with scope, decisions, milestones, risks, and acceptance criteria. Use the idea and clarifications as evidence. Explicitly mark assumptions and repo details that need verification. Do not use tools or implement the plan.",
-                prompt: planDraftPrompt(f.idea, plan.answers),
-            }));
-            if (signal.aborted) return;
-            plan.markdown = result.data.markdown;
+    /**
+     * A flow without the code pipeline: after the work-type pass, its stages
+     * run like any flow's, and the last one's output is the result you read.
+     */
+    private async runTextFlow(f: Checkpoint): Promise<void> {
+        if (f.stage === "review" && f.result !== undefined) return this.showResult(f);
+        await this.guard(async () => {
+            if (!(await this.runAddedStages(f, "end"))) return;
+            const draft = this.runDraft(f);
+            const last = draft.stages.at(-1);
+            const output = last ? this.addedOutputs(f)[last.id] : undefined;
+            if (!last || !output) throw new Error(`${draft.name} finished without a result.`);
+            f.result = outputText(output, last);
             f.stage = "review";
-            this.waiting("plan · ready for review");
-            this.showPlanReview(plan.markdown);
-        }, signal);
+            this.waiting(`${draft.name} · ready for review`);
+            this.showResult(f);
+            void this.reviewFlowRun(f);
+        });
     }
 
-    private showPlanReview(markdown: string): void {
+    private showResult(f: Checkpoint): void {
         this.moving = false;
-        this.status = "plan · ready for review";
-        this.modal = { kind: "planReview", markdown };
+        this.status = `${this.runDraft(f).name} · ready for review`;
+        this.modal = { kind: "result", title: this.runDraft(f).name, markdown: f.result ?? "" };
         this.push();
     }
 
-    private finishPlan(): void {
-        const f = this.feature;
-        if (!f?.plan?.markdown || this.modal?.kind !== "planReview") return;
-        this.finishTextRun(f);
-    }
-
-    private finishTextRun(f: Checkpoint): void {
+    /** You read the result: the run is done. */
+    private finishFlow(f: Checkpoint): void {
         this.d.db.update(t.features).set({ status: "ready", updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
         this.lastPrompt = "";
+        this.d.emitFlow({ kind: "reset" });
         this.showIdea();
     }
 
@@ -1745,6 +1621,7 @@ export class Orchestrator {
             f.workTypes = workTypes;
             this.d.db.update(t.features).set({ workTypes, checkpoint: f }).where(eq(t.features.id, f.id)).run();
         }
+        if (!buildsCode(this.runDraft(f))) return this.runTextFlow(f);
         if (!f.designDone) {
             const pool = this.runStageConfigs(f).design;
             const enabled = pool.filter((key) => !this.disabledProviders.has(modelByKey(key).provider));
@@ -1759,7 +1636,7 @@ export class Orchestrator {
         const f = this.need();
         const targets = f.designTargets?.length ? f.designTargets : f.designModels;
         this.working(f.designTargets?.length ? `design arena · revising ${targets.join(", ")}` : "design arena · generating 3 prototypes per model");
-        if (!f.designTargets?.length && insertedStages(f.mainFlow ?? MAIN_FLOW_DRAFT).design.length) {
+        if (!f.designTargets?.length && insertedStages(this.runDraft(f)).design.length) {
             let ready = false;
             await this.guard(async () => { ready = await this.runAddedStages(f, "design"); });
             if (!ready) return;
@@ -3278,7 +3155,7 @@ export class Orchestrator {
         this.showIdea(undefined, f);
         await this.distillTaste(f, "pass");
         // In the background: the Architect looking back at the run must not hold up the rest.
-        void this.reviewMainFlowRun(f);
+        void this.reviewFlowRun(f);
         await this.proposeEvolution(f);
         await this.tendPrompts(f);
     }
@@ -3484,10 +3361,6 @@ export class Orchestrator {
      */
     private stop(): void {
         const f = this.feature;
-        if (f?.customRunId) {
-            this.customRunner.abort(f.customRunId);
-            return;
-        }
         // Stop also cancels an automatic resume that is waiting on a usage reset.
         const waiting = this.clearQuotaPause();
         if (!f || !this.moving) {
@@ -3504,13 +3377,13 @@ export class Orchestrator {
         this.d.db.update(t.features).set({ status: "paused", checkpoint: f, updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
         this.moving = false;
         this.status = "stopped";
-        this.modal = { kind: "error", message: `Stopped during ${STAGE_NAMES[f.stage] ?? f.stage}. Retry picks it up from there, or start a new idea.`, canRetry: true };
+        const own = this.activeAddedStage?.featureId === f.id ? this.runDraft(f).stages.find(({ id }) => id === this.activeAddedStage!.stageId)?.title : undefined;
+        this.modal = { kind: "error", message: `Stopped during ${own ?? STAGE_NAMES[f.stage] ?? f.stage}. Retry picks it up from there, or start a new idea.`, canRetry: true };
         this.push();
     }
 
     private async reset(): Promise<void> {
         const f = this.feature;
-        if (f?.customRunId) this.customRunner.abort(f.customRunId);
         this.abort.abort();
         await this.stopPreview();
         if (f) {
@@ -3653,8 +3526,8 @@ export class Orchestrator {
     private async resume(): Promise<void> {
         const f = this.need();
         this.abort = new AbortController();
-        if (f.customRunId) return this.resumeCustomRun(f.customRunId);
-        if (f.plan) return this.runPlan(f, f.plan);
+        // A flow without the code pipeline is its own stages and a result.
+        if (!buildsCode(this.runDraft(f))) return f.stage === "idea" && f.workTypes === undefined ? this.prepareDesign() : this.runTextFlow(f);
         // Paused on the verify budget: Retry is your OK to spend one more pass per task.
         if ((f.verifyRuns ?? 0) >= (f.verifyAllowance ?? Number.POSITIVE_INFINITY)) f.verifyAllowance = (f.verifyRuns ?? 0) + Math.max(1, f.tasks.length);
         if (f.stage === "spec" && f.pendingBehaviors?.length) return this.showBehaviorAnswers(f.pendingBehaviors);
@@ -3775,9 +3648,9 @@ export class Orchestrator {
 
     private light(pairs: Array<{ from: string; to: string }>, duration?: number): void {
         const f = this.feature;
-        // Work reaches a built-in stage through the stages added before it.
-        if (f?.mainFlow) {
-            const groups = insertedStages(f.mainFlow);
+        // Work reaches a built-in stage through the flow's stages before it.
+        if (f) {
+            const groups = insertedStages(this.runDraft(f));
             pairs = pairs.map((pair) => {
                 const to = builtinOfNode(pair.to);
                 const last = to && to !== builtinOfNode(pair.from) ? groups[to].at(-1) : undefined;

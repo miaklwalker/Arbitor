@@ -221,8 +221,8 @@ export type ModalView =
     | OnboardingView
     | { kind: "idea"; prompt: string; project: string | null; followUpIdea?: string; completedReview?: boolean; reviewHasProposal?: boolean; savedCount?: number; saved?: boolean; saveError?: string }
     | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; flows: FlowOption[]; error?: string }
-    | { kind: "planReview"; markdown: string }
-    | { kind: "customFlowReview"; title: string; markdown: string }
+    /** What a flow without the code pipeline produced: its last stage's output, for you to read and finish. */
+    | { kind: "result"; title: string; markdown: string }
     | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string; pickedProtoId?: string; loveError?: string; /** Models that failed and have no prototypes here. */ failedModels?: string[] }
     | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
     | { kind: "behaviorAnswers"; specModel: string; protoName: string; items: BehaviorItem[] }
@@ -284,10 +284,10 @@ export interface ViewState {
     flows: FlowOption[];
     /** Selection for the next idea. An active run keeps its pinned flow. */
     selectedFlowId: string;
+    /** The flow on the canvas, every stage of it (built-in ones too), with the run's progress through it. */
     flowGraph?: FlowCanvasView;
-    /** The UI Build flow's added stages and their progress, when stages were added to it. */
-    mainFlowGraph?: FlowCanvasView;
-    flowId?: "plan-flesh-out" | `custom:${string}`;
+    /** The flow the run is running. */
+    flowId?: string;
     featureId: string | null;
     stage: StageKey;
     status: string;
@@ -358,8 +358,8 @@ export type FlowEvent =
 export type Action =
     | { type: "start"; prompt: string }
     | { type: "selectFlow"; flowId: string }
-    | { type: "plan.finish" }
-    | { type: "customFlow.finish" }
+    /** You have read a flow's result: the run is done. */
+    | { type: "flow.finish" }
     | { type: "customFlow.dismissSuggestion"; flowId: string }
     /** Save the project's preview command (and URL for web apps), then restart the preview. */
     | { type: "preview.configure"; command: string; url?: string }

@@ -51,8 +51,8 @@ export interface FeatureRunSummary {
     stage: string;
     branch: string | null;
     summary: string;
-    planMarkdown?: string;
-    customMarkdown?: string;
+    /** What a flow without the code pipeline produced. */
+    resultMarkdown?: string;
     advisories: { title: string; summary: string }[];
 }
 

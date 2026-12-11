@@ -1,7 +1,7 @@
 import type { Action, StageKey, ViewState } from "#shared/contract.ts";
 import { FLOW_LIMITS } from "#shared/custom-flow-validate.ts";
 import type { FlowCanvasStage } from "#shared/flows.ts";
-import { BUILTIN_STAGES, MAIN_FLOW_ID } from "#shared/main-flow.ts";
+import { BUILTIN_STAGES } from "#shared/main-flow.ts";
 import { STAGE_DESCRIPTIONS } from "./stage-details.tsx";
 import { MAIN_FLOW_STAGES } from "./main-flow-canvas.ts";
 
@@ -61,14 +61,12 @@ const ROUTING = "Arbiter ranks this pool by what routing has learned for each ru
 /** The built-in stage each canvas column of UI Build stands for. */
 const BUILTIN_OF_COLUMN: Partial<Record<StageKey, string>> = { design: "design", spec: "spec", parallel: "build", verify: "verify", review: "review" };
 
-/** The stage behind canvas column `columnId`, of whichever flow the canvas shows. */
+/** The stage behind canvas column `columnId`, of whichever flow the canvas shows: the run's, or the one selected for the next idea. */
 function cardStage(view: ViewState, columnId: string): CardStage | null {
+    const flowId = view.flowId ?? view.selectedFlowId;
     if (columnId.startsWith("custom-flow:")) {
-        const graph = view.flowGraph ?? view.mainFlowGraph;
-        const stage = graph?.stages.find(({ id }) => id === columnId);
-        // Stages added to UI Build belong to it, whichever flow is selected for the next idea.
-        const flowId = view.flowGraph ? view.flowId ?? view.selectedFlowId : MAIN_FLOW_ID;
-        if (!stage || !flowId) return null;
+        const stage = view.flowGraph?.stages.find(({ id }) => id === columnId);
+        if (!stage) return null;
         const id = columnId.slice("custom-flow:".length);
         const pools = stage.kind === "user" ? []
             : stage.kind === "split" && stage.lanes?.length
@@ -84,9 +82,9 @@ function cardStage(view: ViewState, columnId: string): CardStage | null {
     const column = MAIN_FLOW_STAGES.find(({ key }) => key === columnId);
     if (!column) return null;
     const builtin = BUILTIN_STAGES.find(({ id }) => id === BUILTIN_OF_COLUMN[column.key]);
-    if (!builtin) return { flowId: MAIN_FLOW_ID, id: column.key, title: column.title, kind: "input", description: STAGE_DESCRIPTIONS[column.key], pools: [] };
+    if (!builtin) return { flowId, id: column.key, title: column.title, kind: "input", description: STAGE_DESCRIPTIONS[column.key], pools: [] };
     return {
-        flowId: MAIN_FLOW_ID, id: builtin.id, title: column.title, kind: builtin.kind,
+        flowId, id: builtin.id, title: column.title, kind: builtin.kind,
         description: STAGE_DESCRIPTIONS[column.key], pools: builtin.pools,
         ...(builtin.kind === "arena" ? { contestants: view.designModelLimit ?? null, arena: { min: 1, whole: true } } : {}),
     };

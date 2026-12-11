@@ -1,8 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { DEFAULT_STAGE_CONFIGS } from "#shared/models.ts";
 import { StageCanvas } from "./canvas.ts";
-import { type CanvasFlow, definitionCanvasFlow } from "./canvas-flow.ts";
-import { mainCanvasFlow } from "./main-flow-canvas.ts";
+import type { FlowCanvasView } from "#shared/flows.ts";
+import type { CanvasFlow } from "./canvas-flow.ts";
+import { runCanvasFlow } from "./main-flow-canvas.ts";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -28,7 +29,9 @@ function withCanvas(test: (canvas: StageCanvas, edges: () => string[]) => void):
     }
 }
 
-const idleMain = () => mainCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] });
+const idleMain = () => runCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] });
+/** A flow without the code pipeline, drawn by the same producer as UI Build. */
+const flowOnly = (graph: FlowCanvasView) => runCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] }, ["idea"], graph);
 
 it("draws a stage inserted into the main flow like any other: wired between its neighbours", () => {
     const main = idleMain();
@@ -48,7 +51,7 @@ it("draws a stage inserted into the main flow like any other: wired between its 
 });
 
 it("passes over a column with no nodes yet, as Verify follows Behavior before any worker exists", () => {
-    const flow = mainCanvasFlow({ stage: "spec", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"], workerCandidates: { build: [], test: [] } });
+    const flow = runCanvasFlow({ stage: "spec", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"], workerCandidates: { build: [], test: [] } });
     withCanvas((canvas, edges) => {
         canvas.setFlow(flow);
         expect(edges().filter((edge) => edge.endsWith(">v_opus"))).toEqual(DEFAULT_STAGE_CONFIGS.spec.map((m) => `s_${m.toLowerCase()}>v_opus`));
@@ -56,7 +59,7 @@ it("passes over a column with no nodes yet, as Verify follows Behavior before an
 });
 
 it("attaches side steps to any flow's column, not only the main flow's", () => {
-    const flow = definitionCanvasFlow({
+    const flow = flowOnly({
         key: "run", title: "Notes", completedIds: [],
         stages: [{ id: "custom-flow:a", title: "Draft", kind: "agent", models: ["Opus"] }],
     });
@@ -71,8 +74,8 @@ it("attaches side steps to any flow's column, not only the main flow's", () => {
     });
 });
 
-it("lights only the model a definition flow's run picked, and only names its stages editable when they are custom", () => {
-    const flow = definitionCanvasFlow({
+it("lights only the model a flow's run picked, and opens a card for every stage it has a card for", () => {
+    const flow = flowOnly({
         key: "run", title: "Plan", completedIds: ["custom-flow:a"], currentId: "plan:review", currentState: "waiting",
         stageModels: { "custom-flow:a": "Sonnet" },
         stages: [
@@ -83,7 +86,7 @@ it("lights only the model a definition flow's run picked, and only names its sta
     expect(flow.reached).toContain("custom-flow:a@Sonnet");
     expect(flow.reached).not.toContain("custom-flow:a@Opus");
     expect(flow.current).toBe("plan:review");
-    expect(flow.columns.map(({ editable }) => editable)).toEqual([false, true, false]);
+    expect(flow.columns.map(({ editable }) => editable)).toEqual([true, true, false]);
     expect(flow.columns[2]?.nodes?.[0]?.caption).toEqual({ idle: "Your input", waiting: "Waiting for you" });
 });
 
@@ -100,7 +103,7 @@ it("lays out stages added to UI Build among its own columns, wired through, and 
             { id: "custom-flow:review", title: "Review", kind: "builtin" as const },
         ],
     };
-    const flow = mainCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] }, ["idea"], added);
+    const flow = runCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] }, ["idea"], added);
     expect(flow.columns.map(({ title }) => title)).toEqual(["Idea", "Audience", "User stories", "Design", "Behavior", "Build & Test", "Verify", "Review"]);
     expect(flow.reached).toEqual(expect.arrayContaining(["custom-flow:audience@Opus", "custom-flow:stories@Opus", "custom-flow:stories@Hydrogen"]));
     expect(flow.current).toBe("custom-flow:stories");
@@ -110,11 +113,13 @@ it("lays out stages added to UI Build among its own columns, wired through, and 
         expect(edges()).toContain("custom-flow:stories@Hydrogen>d_" + DEFAULT_STAGE_CONFIGS.design[0]!.toLowerCase());
     });
     // With nothing added, UI Build is laid out exactly as before.
-    expect(mainCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] }, ["idea"], undefined)).toEqual(idleMain());
+    expect(runCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] }, ["idea"], undefined)).toEqual(idleMain());
+    const pipeline = added.stages.slice(2).map((stage) => ({ ...stage, id: stage.id.replace("custom-flow:", "").replace("build", "parallel") }));
+    expect(runCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] }, ["idea"], { key: "feature-ui", title: "UI Build", completedIds: [], stages: pipeline })).toEqual(idleMain());
 });
 
 it("draws every model in an arena's pool while lighting only the competing contestants, and draws split lanes with their own pools", () => {
-    const flow = definitionCanvasFlow({
+    const flow = flowOnly({
         key: "run", title: "Mix", completedIds: ["custom-flow:arena"], currentId: "custom-flow:split", currentState: "running",
         slotModels: { "custom-flow:arena": ["Hydrogen", "GPT-6.2 Sol"], "custom-flow:split": ["Sonnet", "Opus"] },
         chosen: { "custom-flow:arena": 1 },

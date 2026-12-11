@@ -21,12 +21,17 @@ function heldNodeIds(input: ActiveNodesInput, fixing: string[]): Set<string> {
     return held;
 }
 
+/**
+ * The flow's own stage the run is on, in `state`. Built-in pipeline stages
+ * light per model and per task, from their agent runs, so they are not named here.
+ */
+function flowStageIn(input: ActiveNodesInput, state: "running" | "waiting"): string[] {
+    const { currentId, currentState } = input.flowGraph ?? {};
+    return currentId?.startsWith("custom-flow:") && currentState === state ? [currentId] : [];
+}
+
 export function activeNodeIds(input: ActiveNodesInput): string[] {
     if (!input.moving || input.featureId === null) return [];
-    if (input.flowGraph) {
-        const { currentId, currentState } = input.flowGraph;
-        return currentId && currentState === "running" ? [currentId] : [];
-    }
     const fixing = fixingNodeIds(input.verify, input.fixingNodes);
     const held = heldNodeIds(input, fixing);
     const active = new Set<string>();
@@ -37,17 +42,16 @@ export function activeNodeIds(input: ActiveNodesInput): string[] {
     }
     for (const id of fixing) active.add(id);
     for (const id of held) active.delete(id);
+    for (const id of flowStageIn(input, "running")) active.add(id);
     return [...active];
 }
 
 export function waitingNodeIds(input: ActiveNodesInput): string[] {
-    if (input.flowGraph) {
-        const { currentId, currentState } = input.flowGraph;
-        return currentId && currentState === "waiting" ? [currentId] : [];
-    }
-    if (!input.moving || input.featureId === null) return [];
+    if (input.featureId === null) return [];
+    const flowStage = flowStageIn(input, "waiting");
+    if (!input.moving) return flowStage;
     // The held IDs are excluded from activeNodeIds by the same prompt rule.
-    return [...heldNodeIds(input, input.specGap ? fixingNodeIds(input.verify, input.fixingNodes) : [])];
+    return [...new Set([...heldNodeIds(input, input.specGap ? fixingNodeIds(input.verify, input.fixingNodes) : []), ...flowStage])];
 }
 
 export function nodePhase(nodeId: string): number {

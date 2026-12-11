@@ -114,7 +114,7 @@ export const flowDraftSchema = z.object({
  * Checks an untrusted draft (Architect output or an approval request) and returns
  * a clean copy: strings trimmed, unknown properties dropped.
  */
-export function validateFlowDraft(value: unknown, { main = false }: { main?: boolean } = {}): FlowDraft {
+export function validateFlowDraft(value: unknown): FlowDraft {
     const parsed = flowDraftSchema.safeParse(value);
     if (!parsed.success) {
         throw new FlowValidationError(parsed.error.issues.map((issue) => `${issue.path.join(".") || "draft"}: ${issue.message}`));
@@ -149,10 +149,11 @@ export function validateFlowDraft(value: unknown, { main = false }: { main?: boo
         }
         earlier.add(s.id);
     });
+    // Any flow can include the code pipeline (Design through Review); one that does keeps all of it, in order.
     const builtins = draft.stages.filter(({ kind }) => kind === "builtin");
-    if (main) {
+    if (builtins.length) {
         if (builtins.map(({ id }) => id).join() !== BUILTIN_STAGES.map(({ id }) => id).join()) {
-            issues.push(`stages: the UI Build flow keeps its built-in stages ${BUILTIN_STAGES.map(({ title }) => title).join(", ")}, once each and in that order`);
+            issues.push(`stages: a flow that builds code keeps the built-in stages ${BUILTIN_STAGES.map(({ title }) => title).join(", ")}, once each and in that order`);
         }
         if (draft.stages.at(-1)?.kind !== "builtin") issues.push("stages: nothing can come after Review");
         const build = draft.stages.findIndex(({ id, kind }) => kind === "builtin" && id === "build");
@@ -163,11 +164,10 @@ export function validateFlowDraft(value: unknown, { main = false }: { main?: boo
             if (stage.kind !== "check") return;
             const target = draft.stages.findIndex(({ id }) => id === stage.sendBackTo);
             if (target >= 0 && draft.stages.slice(target, index).some(({ kind }) => kind === "builtin")) {
-                issues.push(`stages.${index}.sendBackTo: a check can only send work back to an added stage after the last built-in stage before it`);
+                issues.push(`stages.${index}.sendBackTo: a check can only send work back to a stage after the last built-in stage before it`);
             }
         });
     } else {
-        if (builtins.length) issues.push("stages: built-in stages belong to the UI Build flow");
         if (draft.stages.at(-1)?.kind !== "agent") issues.push("stages: the last stage must be an agent stage");
         if (draft.stages.length > FLOW_LIMITS.stages) issues.push(`stages: at most ${FLOW_LIMITS.stages} stages`);
     }

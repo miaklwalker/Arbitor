@@ -2,8 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type R
 import { META_ROLE_LABELS } from "#shared/contract.ts";
 import type { FeatureHistoryEntry, FeatureRunSummary, HistoryOverview, HistoryWindow, ModelOutcomeStats, ReplaySnapshot, RunReplay } from "#shared/history.ts";
 import { StageCanvas } from "./canvas.ts";
-import { definitionCanvasFlow } from "./canvas-flow.ts";
-import { mainCanvasFlow, returnColumns } from "./main-flow-canvas.ts";
+import { returnColumns, runCanvasFlow } from "./main-flow-canvas.ts";
 import { formatTokens, highlightParts, matchesQuery, sharePercent, sumBy } from "./history-studio.ts";
 import { formatDuration } from "./run-duration.ts";
 import { buildReelFrames, reelProgress, reelStageLabels, reelTotalMs, runMeta, scrubIndex, stageSegments, type StageSegment } from "./run-reel.ts";
@@ -489,7 +488,7 @@ function RunCard({ run, summary, project, query }: {
         if (!adjacent || event.kind === "snapshot" || event.data.kind === "reset") {
             instance.reset();
             const lit = event.kind === "flow" && event.data.kind === "reset" ? ["idea"] : snapshot.lit;
-            instance.setFlow(snapshot.flowGraph ? definitionCanvasFlow(snapshot.flowGraph) : mainCanvasFlow(snapshot, lit));
+            instance.setFlow(runCanvasFlow(snapshot, lit, snapshot.flowGraph));
         }
         if (!adjacent || event.kind !== "flow") return;
         const movement = event.data;
@@ -566,8 +565,8 @@ function RunCard({ run, summary, project, query }: {
     const recordedFlow = frames.at(-1)?.snapshot.flowGraph;
     const stageName = recordedFlow ? segments.at(-1)?.label : stage ? stageLabels[stage] ?? stage : undefined;
     const when = runMeta(run.status, stage ?? "", run.startedAt, Date.now()).split(" · ").at(-1);
-    const markdown = summary?.customMarkdown ?? summary?.planMarkdown;
-    const title = summary?.customMarkdown ? run.label : summary?.planMarkdown ? "Implementation plan" : summary?.summary.trim() || run.label;
+    const markdown = summary?.resultMarkdown;
+    const title = markdown ? run.label : summary?.summary.trim() || run.label;
     const request = summary?.request || run.label;
     const current = frame ? segments[active ?? 0]?.label : undefined;
 
@@ -624,7 +623,7 @@ function RunCard({ run, summary, project, query }: {
             <span className={`tabular-nums ${muted}`}>Stage {formatTokens(run.stageTokens)} · Background {formatTokens(run.backgroundTokens)}</span>
         </div>
         {markdown && <details className="rounded-xl subtle-fill px-3 py-2">
-            <summary className="cursor-pointer text-xs font-medium">{summary?.customMarkdown ? "Read result" : "Read plan"}</summary>
+            <summary className="cursor-pointer text-xs font-medium">Read result</summary>
             <pre className="mt-2 whitespace-pre-wrap wrap-anywhere font-mono text-xs">{markdown}</pre>
         </details>}
         {replay?.truncated && <p className={`text-xs ${muted}`}>Showing the first 4,000 recorded events.</p>}

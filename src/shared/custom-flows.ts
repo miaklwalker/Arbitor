@@ -99,21 +99,6 @@ export type StageOutput =
     /** `exhausted`: failed with no send-backs left, so the work went on with the findings. */
     | { kind: "check"; passed: boolean; round: number; markdown: string; modelKey: string; exhausted?: boolean | undefined };
 
-export type CustomFlowRunState =
-    | { kind: "running"; stageId: string }
-    | { kind: "waiting"; stageId: string; promptId: string }
-    | { kind: "paused"; stageId: string; reason: string }
-    | { kind: "completed"; finalStageId: string };
-
-export interface CustomFlowRun {
-    id: string;
-    flowId: string;
-    versionId: string;
-    request: string;
-    outputs: Record<string, StageOutput>;
-    state: CustomFlowRunState;
-}
-
 export type CustomFlowAuthoringRequest =
     | { kind: "create"; description: string }
     | { kind: "revise"; draft: FlowDraft; feedback: string };

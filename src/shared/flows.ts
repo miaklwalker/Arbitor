@@ -31,27 +31,13 @@ export interface FlowOption {
     id: string;
     label: string;
     description: string;
-    stages?: readonly FlowCanvasStage[];
+    stages: readonly FlowCanvasStage[];
     stageModelPools?: Record<string, string[]>;
     /** The Flow Architect has a change to suggest, from how a recent run went. */
     suggested?: boolean;
 }
 
-export const PLAN_STAGES = [
-    { id: "plan:clarify", title: "Clarify", kind: "agent" },
-    { id: "plan:draft", title: "Draft", kind: "agent" },
-    { id: "plan:review", title: "Review", kind: "user" },
-] as const satisfies readonly FlowCanvasStage[];
-
-export const FLOWS = [
-    { id: "feature-ui", label: "UI Build", description: "Design, implement, test, and review a feature." },
-    { id: "plan-flesh-out", label: "Plan", description: "Turn an idea into a reviewable implementation plan.", stages: PLAN_STAGES },
-] as const;
-
-export function flowDefinition(id: string | null) {
-    return FLOWS.find((flow) => flow.id === (id ?? "feature-ui"));
-}
-
+/** Canvas node (and rail step) id of a flow's own stage. A built-in stage is drawn as its pipeline column instead (see `builtinColumn`). */
 export function flowStageNodeId(stageId: string): string {
     return `custom-flow:${stageId}`;
 }

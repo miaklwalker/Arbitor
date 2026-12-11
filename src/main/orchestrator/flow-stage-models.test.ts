@@ -29,6 +29,9 @@ it("runs every flow's stages on any provider, by the routing rules UI Build's st
     const db = openDb(":memory:", path.resolve("drizzle"));
     try {
         db.insert(t.settings).values({ key: "onboarding.completedAt", value: 1 }).run();
+        // Every flow runs in a project, like UI Build; a flow without code stages never touches its repository.
+        db.insert(t.projects).values({ id: "notes", name: "Notes", path: root, baseBranch: "main" }).run();
+        db.insert(t.settings).values({ key: "currentProject", value: "notes" }).run();
         const calls: { role: string; modelKey: string; textOnly?: boolean }[] = [];
         const recorded: RoutingObservation[] = [];
         const ranked: string[] = [];
@@ -74,7 +77,7 @@ it("runs every flow's stages on any provider, by the routing rules UI Build's st
         expect(orch.view().routeWeights?.["custom-flow:pitch"]).toEqual({ Hydrogen: 0.5, "GPT-6.2 Sol": 0.5 });
 
         await orch.act({ type: "specGap", id: orch.view().specGap!.id, answer: "Option 2" });
-        await until(() => orch.view().modal?.kind === "customFlowReview");
+        await until(() => orch.view().modal?.kind === "result");
         expect(calls.at(-1)).toMatchObject({ role: "custom-flow:write", modelKey: "Hydrogen", textOnly: true });
         // Your pick teaches routing for that stage: the picked model wins, the other loses.
         expect(recorded.map(({ stage, modelKey, outcome }) => [stage, modelKey, outcome])).toEqual([
@@ -115,12 +118,13 @@ it("runs every flow's stages on any provider, by the routing rules UI Build's st
             "work:b": ["GPT-6.2 Sol"],
             summary: ["Opus", "Hydrogen", "Sonnet", "GPT-6.2 Sol"],
         });
-        await orch.act({ type: "customFlow.finish" });
+        await orch.act({ type: "flow.finish" });
         calls.length = 0;
         await orch.act({ type: "selectFlow", flowId: splitFlow.flowId });
         void orch.act({ type: "start", prompt: "Run both lanes" });
-        await until(() => orch.view().modal?.kind === "customFlowReview");
-        expect(calls.filter(({ role }) => role.startsWith("custom-flow:work")).map(({ role, modelKey }) => [role, modelKey])).toEqual([
+        await until(() => orch.view().modal?.kind === "result");
+        // Lanes run in parallel, so in either order.
+        expect(calls.filter(({ role }) => role.startsWith("custom-flow:work")).map(({ role, modelKey }) => [role, modelKey]).sort()).toEqual([
             ["custom-flow:work#0", "Sonnet"],
             ["custom-flow:work#1", "GPT-6.2 Sol"],
         ]);

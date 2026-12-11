@@ -89,8 +89,9 @@ it("opens Plan as a copy and UI Build as itself, its code stages built in and st
         });
         await orch.init();
 
+        // Plan is a flow like any other: editing it versions it.
         const plan = orch.flowEditSource("plan-flesh-out");
-        expect(plan.flowId).toBeNull();
+        expect(plan.flowId).toBe("plan-flesh-out");
         expect(plan.draft?.stages.map(({ kind }) => kind)).toEqual(["agent", "user", "agent"]);
         const ui = orch.flowEditSource("feature-ui");
         expect(ui.flowId).toBe("feature-ui");
@@ -101,18 +102,21 @@ it("opens Plan as a copy and UI Build as itself, its code stages built in and st
         const risks = { kind: "agent" as const, id: "risks", title: "Risk review", role: "Reviewer", instructions: "List the risks in the spec.", output: "Risks", inputs: [{ kind: "stage" as const, stageId: "spec" }] };
         orch.saveFlowVersion({ ...ui.draft, stages: [...stages.slice(0, 2), risks, ...stages.slice(2)] }, "feature-ui");
         expect(orch.flowEditSource("feature-ui").draft?.stages.map(({ id }) => id)).toEqual(["design", "spec", "risks", "build", "verify", "review"]);
-        expect(orch.view().mainFlowGraph?.stages.map(({ title }) => title)).toEqual(["Design", "Behavior", "Risk review", "Build & Test", "Verify", "Review"]);
+        expect(orch.view().flowGraph?.stages.map(({ title }) => title)).toEqual(["Design", "Behavior", "Risk review", "Build & Test", "Verify", "Review"]);
         expect(orch.view().flows.filter(({ id }) => id === "feature-ui")).toHaveLength(1);
-        // Its code stages cannot be dropped, and nothing goes between Build & Test and Verify.
+        // Its code stages are kept whole, and nothing goes between Build & Test and Verify.
         expect(() => orch.saveFlowVersion({ ...ui.draft, stages: stages.slice(1) }, "feature-ui")).toThrow(/built-in stages/);
         expect(() => orch.saveFlowVersion({ ...ui.draft, stages: [...stages.slice(0, 3), risks, ...stages.slice(3)] }, "feature-ui")).toThrow(/one loop/);
 
-        // Saving a built-in creates a new flow, selects it, and leaves the built-in alone.
-        const copy = orch.saveFlowVersion(plan.draft, null);
+        // Any flow can take on the code pipeline: a copy of Plan that builds what it plans.
+        const copy = orch.saveFlowVersion({ ...plan.draft!, name: "Plan and build", stages: [...plan.draft!.stages, ...stages] }, null);
         expect(copy.flowId).toMatch(/^custom:/);
-        expect(orch.view()).toMatchObject({ selectedFlowId: copy.flowId, flowGraph: { title: "Plan (edited)" } });
-        expect(orch.view().flows.find(({ id }) => id === "plan-flesh-out")).toMatchObject({ label: "Plan" });
-        expect(() => orch.saveFlowVersion(plan.draft, "plan-flesh-out")).toThrow("Only custom flows");
+        expect(orch.view()).toMatchObject({ selectedFlowId: copy.flowId, flowGraph: { title: "Plan and build" } });
+        expect(orch.view().flowGraph?.stages.map(({ id }) => id)).toEqual(["custom-flow:clarify", "custom-flow:answers", "custom-flow:draft", "design", "spec", "parallel", "verify", "review"]);
+        // Saving Plan versions Plan.
+        orch.saveFlowVersion({ ...plan.draft!, name: "Plan, sharper" }, "plan-flesh-out");
+        expect(orch.view().flows.find(({ id }) => id === "plan-flesh-out")).toMatchObject({ label: "Plan, sharper" });
+        expect(() => orch.saveFlowVersion(plan.draft, "custom:missing")).toThrow("no longer exists");
         expect(() => orch.saveFlowVersion({ ...plan.draft!, stages: [] }, null)).toThrow("at least one stage");
     } finally {
         db.$client.close();

@@ -6,7 +6,7 @@ import { stageCard } from "./stage-card.ts";
 const models = MODELS.map(({ key, provider }) => ({ key, provider }));
 const base = {
     models, stageConfigs: DEFAULT_STAGE_CONFIGS, workerModels: { build: ["Opus"], test: ["Opus"] }, workflowSteps: [], designModelLimit: null,
-    selectedFlowId: "custom:notes", flows: [
+    selectedFlowId: "feature-ui", flows: [
         {
             id: "feature-ui", label: "UI Build", description: "", stageModelPools: {
                 design: DEFAULT_STAGE_CONFIGS.design, spec: ["Hydrogen"], "build:build": ["Sonnet"], "build:test": ["Hydrogen", "GPT-6.2 Sol"], verify: ["Opus"], audience: ["Opus"],
@@ -18,7 +18,7 @@ const base = {
 
 it("describes a UI Build stage and a flow stage by the same rules, so one card draws both", () => {
     const design = stageCard(base, "design")!;
-    const view = { ...base, flowGraph: { key: "r", title: "Notes", completedIds: [], stages: [
+    const view = { ...base, selectedFlowId: "custom:notes", flowGraph: { key: "custom:notes", title: "Notes", completedIds: [], stages: [
         { id: "custom-flow:ideas", title: "Ideas", kind: "arena", models: ["Opus", "Hydrogen"], contestants: 2, detail: "Two models compete." },
         { id: "custom-flow:pick", title: "Pick", kind: "user" },
     ] } } as ViewState;
@@ -47,7 +47,7 @@ it("gives Build & Test one pool per lane, saved through the same action as every
 });
 
 it("gives a stage added to UI Build a card on UI Build's canvas, saving to UI Build", () => {
-    const view = { ...base, mainFlowGraph: { key: "f", title: "UI Build", completedIds: [], stages: [{ id: "custom-flow:audience", title: "Audience", kind: "agent", models: ["Opus"] }] } } as ViewState;
+    const view = { ...base, flowGraph: { key: "feature-ui", title: "UI Build", completedIds: [], stages: [{ id: "custom-flow:audience", title: "Audience", kind: "agent", models: ["Opus"] }] } } as ViewState;
     expect(stageCard(view, "custom-flow:audience")).toMatchObject({ badge: "Pinned to Opus" });
     expect(stageCard(view, "custom-flow:audience")!.pools[0]!.set(["Opus"])).toMatchObject({ flowId: "feature-ui", stageId: "audience" });
     expect(stageCard(view, "custom-flow:missing")).toBeNull();
@@ -57,7 +57,7 @@ it("gives a custom split stage one pool per lane, like Build & Test", () => {
     const view = {
         ...base,
         flows: [{
-            id: "custom:notes", label: "Notes", description: "",
+            id: "custom:notes", label: "Notes", description: "", stages: [],
             stageModelPools: { "work:first": ["Sonnet"], "work:second": ["Hydrogen", "GPT-6.2 Sol"] },
         }],
         flowId: "custom:notes",

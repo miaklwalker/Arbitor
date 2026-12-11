@@ -2,8 +2,7 @@ import type { StageCandidate, StageSource, StageOutput, FlowStage } from "#share
 import { FLOW_LIMITS, requireText } from "./validate.ts";
 
 /**
- * How every kind of stage executes, shared by the stored-run runner (custom
- * flows) and the stages inserted into the UI Build pipeline. Nothing here
+ * How every kind of stage executes, for every flow's run. Nothing here
  * persists anything or talks to the user; callers do that with the result.
  */
 

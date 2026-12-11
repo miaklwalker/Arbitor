@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { DEFAULT_STAGE_CONFIGS } from "#shared/models.ts";
 import type { TrackNode } from "#shared/contract.ts";
 import { StageCanvas } from "./canvas.ts";
-import { mainCanvasFlow } from "./main-flow-canvas.ts";
+import { runCanvasFlow } from "./main-flow-canvas.ts";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -27,7 +27,7 @@ it("keeps only the winning design route through subsequent graph rebuilds", () =
         const designRoutes = () => routes().filter(({ from }) => from.startsWith("d_")).map(({ from }) => from);
         const lit = ["idea", "d_opus", "d_hydrogen", "d_sonnet", "s_hydrogen"];
         const run = (parallelNodes: TrackNode[], designWinnerNodeId?: string) =>
-            mainCanvasFlow({ stage: "spec", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes, lit, designWinnerNodeId });
+            runCanvasFlow({ stage: "spec", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes, lit, designWinnerNodeId });
         canvas.setFlow(run([]));
         expect(designRoutes()).toEqual(["d_opus", "d_hydrogen", "d_sonnet"]);
         canvas.setFlow(run([], "d_hydrogen"));

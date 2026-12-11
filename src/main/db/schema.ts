@@ -1,5 +1,5 @@
 import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
-import type { FlowDraft, StageOutput, CustomFlowRunState } from "../../shared/custom-flows.ts";
+import type { FlowDraft, StageOutput } from "../../shared/custom-flows.ts";
 
 /** PLAN §6. M1 writes projects → features → stage runs, artifacts, decisions and checkpoints. */
 
@@ -259,7 +259,8 @@ export const customFlowRuns = sqliteTable(
         versionId: text("version_id").notNull().references(() => customFlowVersions.versionId),
         request: text("request").notNull(),
         outputs: json<Record<string, StageOutput>>("outputs").notNull(),
-        state: json<CustomFlowRunState>("state").notNull(),
+        /** Runs of older versions only: every flow now runs as a feature. */
+        state: json<unknown>("state").notNull(),
         createdAt: createdAt(),
         updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
     },

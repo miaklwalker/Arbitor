@@ -1,7 +1,8 @@
 /**
- * The built-in UI Build flow as canvas columns. This is the only place that
- * knows its stages: Idea, the Design arena, Behavior, Build & Test's two worker
- * groups, Verify and Review. The canvas draws it like any other flow.
+ * Any flow's run as canvas columns. This is the only place that knows the
+ * code pipeline's columns (the Design arena, Behavior, Build & Test's two
+ * worker groups, Verify and Review); every other stage is drawn by
+ * `stageColumn`, the same for every flow.
  */
 import type { StageKey, TrackNode, VerifyState, WorkflowStepView } from "#shared/contract.ts";
 import type { StageConfigs, WorkerTrack } from "#shared/models.ts";
@@ -55,15 +56,14 @@ function workerGroups(parallel: readonly TrackNode[], candidates: MainFlowRun["w
     });
 }
 
-/** The built-in stage each canvas column of the pipeline stands for. */
-const COLUMN_OF_BUILTIN: Record<string, StageKey> = { design: "design", spec: "spec", build: "parallel", verify: "verify", review: "review" };
-
 /**
- * The UI Build run (or the idle flow) as canvas columns. `lit` overrides the
- * run's lit nodes. `added` is the flow's definition when stages were added to
- * it: they are laid out in order among the built-in columns, spaced evenly.
+ * A flow's run (or the flow selected for the next idea) as canvas columns.
+ * `lit` overrides the run's lit nodes. `flow` is the flow with the run's
+ * progress: its stages are laid out in order, built-in ones as the pipeline's
+ * columns. The pipeline alone (or no flow, as in older recordings) keeps the
+ * pipeline's own spacing.
  */
-export function mainCanvasFlow(run: MainFlowRun, lit: readonly string[] = run.lit, added?: FlowCanvasView): CanvasFlow {
+export function runCanvasFlow(run: MainFlowRun, lit: readonly string[] = run.lit, flow?: FlowCanvasView): CanvasFlow {
     const { stageConfigs: configs } = run;
     const steps = run.workflowSteps ?? [];
     const content: Record<StageKey, Omit<CanvasFlowColumn, "id" | "title" | "x" | "editable">> = {
@@ -82,26 +82,28 @@ export function mainCanvasFlow(run: MainFlowRun, lit: readonly string[] = run.li
         const attached = steps.filter((step) => step.stage === key);
         return { id: key, title, ...(x === undefined ? {} : { x }), editable: true, ...content[key], ...(attached.length ? { steps: attached } : {}) };
     };
-    if (!added) {
+    const codeRun = !flow || flow.stages.some(({ kind }) => kind === "builtin");
+    if (!flow || flow.stages.every(({ kind }) => kind === "builtin")) {
         return {
-            key: MAIN_FLOW_KEY,
+            key: flow?.key ?? MAIN_FLOW_KEY,
             current: run.stage,
             reached: ["idea", ...lit],
             columns: MAIN_FLOW_STAGES.map(({ key, title, x }) => builtin(key, title, x)),
         };
     }
-    const reached = ["idea", ...lit, ...reachedStages(added)];
+    const reached = ["idea", ...lit, ...reachedStages(flow)];
     const columns: CanvasFlowColumn[] = [builtin("idea", "Idea")];
-    for (const stage of added.stages) {
-        const key = stage.kind === "builtin" ? COLUMN_OF_BUILTIN[stage.id.replace(/^custom-flow:/, "")] : undefined;
+    for (const stage of flow.stages) {
         if (stage.kind === "builtin") {
+            // Older recordings named a built-in stage by its flow stage id.
+            const key = stage.id.replace(/^custom-flow:/, "").replace(/^build$/, "parallel");
             const known = MAIN_FLOW_STAGES.find((item) => item.key === key);
             if (known) columns.push(builtin(known.key, known.title));
         } else {
-            columns.push(stageColumn(stage, added, reached));
+            columns.push(stageColumn(stage, flow, reached));
         }
     }
-    return { key: MAIN_FLOW_KEY, current: added.currentId ?? run.stage, reached, columns };
+    return { key: flow.key, current: flow.currentId ?? (codeRun ? run.stage : null), reached, columns };
 }
 
 /** The columns a recorded return travels between: an old event names none. */

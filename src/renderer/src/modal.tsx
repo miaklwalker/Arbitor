@@ -73,10 +73,8 @@ export function ModalBody(props: {
             return <OnboardingCard modal={modal satisfies OnboardingView} act={act} />;
         case "idea":
             return <IdeaCard modal={modal} act={act} selectedFlow={props.selectedFlow} workflowSteps={props.workflowSteps ?? []} />;
-        case "planReview":
-            return <MarkdownReview title="Implementation plan" markdown={modal.markdown} done={() => act({ type: "plan.finish" })} />;
-        case "customFlowReview":
-            return <MarkdownReview title={modal.title} markdown={modal.markdown} done={() => act({ type: "customFlow.finish" })} />;
+        case "result":
+            return <MarkdownReview title={modal.title} markdown={modal.markdown} done={() => act({ type: "flow.finish" })} />;
         case "savedIdeas":
             return <SavedIdeasCard modal={modal} act={act} />;
         case "design":
@@ -101,7 +99,7 @@ export function ModalBody(props: {
 }
 
 export function isWide(modal: ModalView | null, interrupt: boolean): boolean {
-    return !interrupt && (modal?.kind === "design" || modal?.kind === "spec" || modal?.kind === "behaviorAnswers" || modal?.kind === "review" || modal?.kind === "savedIdeas" || modal?.kind === "planReview" || modal?.kind === "customFlowReview");
+    return !interrupt && (modal?.kind === "design" || modal?.kind === "spec" || modal?.kind === "behaviorAnswers" || modal?.kind === "review" || modal?.kind === "savedIdeas" || modal?.kind === "result");
 }
 
 function MarkdownReview({ title, markdown, done }: { title: string; markdown: string; done: () => void }) {
@@ -193,7 +191,7 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow }: { selectedFlow?: 
                     </button>
                 </div>
             </div>
-            {(!selectedFlow || selectedFlow.id === "feature-ui") && workflowSteps.length > 0 && <ul className="space-y-1 text-xs font-mono text-[var(--muted-foreground)]" aria-label="Workflow steps for this run">
+            {(!selectedFlow || selectedFlow.stages.some(({ kind }) => kind === "builtin")) && workflowSteps.length > 0 && <ul className="space-y-1 text-xs font-mono text-[var(--muted-foreground)]" aria-label="Workflow steps for this run">
                 {workflowSteps.map((step) => <li key={step.id}>{step.label}{step.oneTime ? " · next run only" : ""}</li>)}
             </ul>}
             {modal.saveError && <p role="alert" className="text-xs">{modal.saveError}</p>}

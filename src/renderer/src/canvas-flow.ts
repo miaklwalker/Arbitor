@@ -1,9 +1,8 @@
 /**
  * What the stage canvas draws: any flow, described as columns of nodes. The
- * canvas knows nothing about particular stages; every flow (the built-in UI
- * Build flow, Plan, and every custom or shared flow) is turned into this
- * description by a producer, and the canvas lays out, connects, lights and
- * animates it the same way.
+ * canvas knows nothing about particular stages; every flow's run is turned
+ * into this description by one producer (`runCanvasFlow`), and the canvas
+ * lays out, connects, lights and animates it the same way.
  */
 import type { WorkflowStepView } from "#shared/contract.ts";
 import { type FlowCanvasStage, type FlowCanvasView, flowModelNodeId } from "#shared/flows.ts";
@@ -86,7 +85,7 @@ export interface CanvasFlow {
 }
 
 /**
- * One stage of a definition flow as a canvas column: an arena's contestants
+ * One of a flow's own stages as a canvas column: an arena's contestants
  * or a stage's candidate models stacked, a split's lanes as captioned bands,
  * a stage you answer as one node. Pushes the nodes work has reached onto `reached`.
  */
@@ -156,16 +155,4 @@ export function stageColumn(stage: FlowCanvasStage, flow: FlowCanvasView, reache
 /** The stages a flow's run has reached: done, and the one it is on. */
 export function reachedStages(flow: FlowCanvasView): string[] {
     return [...flow.completedIds, ...(flow.currentId ? [flow.currentId] : [])];
-}
-
-/** A definition flow (Plan, custom, shared) as canvas columns: one column per stage. */
-export function definitionCanvasFlow(flow: FlowCanvasView): CanvasFlow {
-    const reached = ["idea", ...reachedStages(flow)];
-    const columns: CanvasFlowColumn[] = [{
-        id: "idea", title: "Idea", editable: false,
-        nodes: [{ id: "idea", label: "Idea", y: 0.51, pinned: true, quiet: true, inspectable: false, exact: true }],
-    }];
-    for (const stage of flow.stages) columns.push(stageColumn(stage, flow, reached));
-    const moving = flow.currentState === "running" || flow.currentState === "waiting";
-    return { key: flow.key, columns, reached, current: moving ? flow.currentId ?? null : null };
 }

@@ -70,7 +70,7 @@ it("runs a stage added before Design first and gives what it wrote to the design
     expect(design.prompt).toContain("night-shift nurses");
     expect(orch.view().modal?.kind).toBe("design");
     // The canvas draws the added stage as done, before Design.
-    const graph = orch.view().mainFlowGraph!;
+    const graph = orch.view().flowGraph!;
     expect(graph.stages.map(({ title }) => title).slice(0, 2)).toEqual(["Audience", "Design"]);
     expect(graph.completedIds).toContain("custom-flow:audience");
     // Work flows idea → Audience → Design on the canvas.

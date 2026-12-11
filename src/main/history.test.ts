@@ -203,3 +203,37 @@ it("totals each run's stage and background tokens separately, with zero when not
         db.$client.close();
     }
 });
+
+it("replays any flow's run: its graph with every kind of stage, and its checks' send-backs", () => {
+    const db = openDb(":memory:", path.resolve("drizzle"));
+    try {
+        db.insert(t.projects).values({ id: "p", path: "/project", name: "Sample", baseBranch: "main" }).run();
+        db.insert(t.features).values({ id: "f", projectId: "p", idea: "Brainstorm onboarding", status: "ready", stage: "review", checkpoint: { result: "Pick the checklist." } }).run();
+        const createdAt = new Date();
+        const flowGraph = {
+            key: "custom:brainstorm", title: "Brainstorm", completedIds: ["custom-flow:ideas"], currentId: "custom-flow:monks", currentState: "running",
+            stages: [
+                { id: "custom-flow:ideas", title: "Ideas", kind: "arena", models: ["Opus", "Sonnet"], contestants: 2 },
+                { id: "custom-flow:monks", title: "Monks", kind: "split", lanes: [{ id: "for", title: "For" }, { id: "against", title: "Against" }] },
+                { id: "custom-flow:chief", title: "Chief", kind: "check" },
+            ],
+            slotModels: { "custom-flow:ideas": ["Opus", "Sonnet"] }, chosen: { "custom-flow:ideas": 1 },
+        };
+        const snapshot = {
+            stage: "idea", flowGraph, iteration: 1, stageConfigs: DEFAULT_STAGE_CONFIGS, designModels: [],
+            parallelNodes: [], lit: ["idea"], status: "Brainstorm · Monks", runs: [],
+        };
+        const sendBack = { kind: "sendBack", from: "custom-flow:chief", to: ["custom-flow:ideas"], rewindTo: "custom-flow:ideas" };
+        db.insert(t.topologyEvents).values([
+            { id: "a", featureId: "f", kind: "snapshot", data: snapshot, createdAt },
+            { id: "b", featureId: "f", kind: "flow", data: sendBack, createdAt },
+        ]).run();
+        expect(loadRunReplay(db, "f").events).toEqual([
+            { kind: "snapshot", at: createdAt.getTime(), data: snapshot },
+            { kind: "flow", at: createdAt.getTime(), data: sendBack },
+        ]);
+        expect(loadFeatureSummary(db, "f")).toMatchObject({ summary: "Pick the checklist.", resultMarkdown: "Pick the checklist." });
+    } finally {
+        db.$client.close();
+    }
+});

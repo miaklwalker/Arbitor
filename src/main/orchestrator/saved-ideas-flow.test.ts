@@ -101,7 +101,7 @@ it("parks and edits ideas without agents, then promotes a saved idea in its assi
     }
 });
 
-it("runs a saved idea as a read-only Plan, restores its review, and retains the finished summary", async () => {
+it("runs a saved idea through Plan the way every flow runs, restores its result, and keeps it in history", async () => {
     const root = await realpath(await mkdtemp(path.join(tmpdir(), "arbiter-plan-flow-")));
     const db = openDb(":memory:", path.resolve("drizzle"));
     try {
@@ -115,7 +115,7 @@ it("runs a saved idea as a read-only Plan, restores its review, and retains the 
 
         const calls: { role: string; prompt: string; cwd: string }[] = [];
         const markdown = "# Settings plan\n\n1. Define keyboard navigation.";
-        const question = "Which interaction should the plan cover?";
+        const question = "Answer the clarifying questions above, or reply “none” if there were none.";
         let showQuestion!: (id: string) => void;
         const questionShown = new Promise<string>((resolve) => { showQuestion = resolve; });
         const create = () => {
@@ -124,7 +124,7 @@ it("runs a saved idea as a read-only Plan, restores its review, and retains the 
                 db,
                 runtime: { run: async (call: typeof calls[number]) => {
                     calls.push(call);
-                    return { data: calls.length === 1 ? { questions: [question] } : { markdown }, threadId: `thread-${calls.length}`, usage: { inputTokens: 100, outputTokens: 20 } };
+                    return { data: { markdown: calls.length === 1 ? "1. Which interaction should the plan cover?" : markdown }, threadId: `thread-${calls.length}`, sessionId: null, usage: { inputTokens: 100, outputTokens: 20 } };
                 } } as unknown as OrchestratorDeps["runtime"],
                 broker: new PermissionBroker(() => {}, () => {}), hub: new RunHub(() => {}),
                 emitState: (view) => { if (view.specGap) showQuestion(view.specGap.id); }, emitFlow: () => {},
@@ -144,16 +144,17 @@ it("runs a saved idea as a read-only Plan, restores its review, and retains the 
         const running = orch.act({ type: "savedIdeas.start", id });
         const questionId = await Promise.race([questionShown, running.then(() => { throw new Error("Plan ended before clarification."); })]);
         await orch.act({ type: "specGap", id: questionId, answer: "Keyboard navigation" });
-        await running;
-        expect(orch.view().modal).toEqual({ kind: "planReview", markdown });
-        expect(orch.view().flowGraph).toMatchObject({
-            title: "Plan", completedIds: ["plan:clarify", "plan:draft"], currentId: "plan:review", currentState: "waiting",
-        });
-        expect(calls.map(({ role }) => role)).toEqual(["plan:clarify", "plan:draft"]);
-        // Both Plan runs count toward Usage.
+        await until(() => orch.view().modal?.kind === "result");
+        expect(orch.view().modal).toEqual({ kind: "result", title: "Plan", markdown });
+        expect(orch.view()).toMatchObject({ flowId: "plan-flesh-out", flowGraph: {
+            title: "Plan", completedIds: ["custom-flow:clarify", "custom-flow:answers", "custom-flow:draft"],
+        } });
+        expect(orch.view().flowGraph?.currentId).toBeUndefined();
+        expect(calls.map(({ role }) => role)).toEqual(["custom-flow:clarify", "custom-flow:draft"]);
+        // Both model stages count toward Usage, as every flow's do.
         expect(db.select().from(t.stageRuns).all().map(({ stage, role, inputTokens }) => ({ stage, role, inputTokens }))).toEqual([
-            { stage: "plan", role: "plan:clarify", inputTokens: 100 },
-            { stage: "plan", role: "plan:draft", inputTokens: 100 },
+            { stage: "custom-flow", role: "custom-flow:clarify", inputTokens: 100 },
+            { stage: "custom-flow", role: "custom-flow:draft", inputTokens: 100 },
         ]);
         expect(calls[1]?.prompt).toContain("Keep existing shortcuts");
         expect(calls[1]?.prompt).toContain("Keyboard navigation");
@@ -162,13 +163,14 @@ it("runs a saved idea as a read-only Plan, restores its review, and retains the 
 
         const restarted = create();
         await restarted.init();
-        expect(restarted.view().modal).toEqual({ kind: "planReview", markdown });
+        await until(() => restarted.view().modal?.kind === "result");
+        expect(restarted.view().modal).toEqual({ kind: "result", title: "Plan", markdown });
         expect(calls).toHaveLength(2);
-        await restarted.act({ type: "plan.finish" });
+        await restarted.act({ type: "flow.finish" });
         expect(restarted.view().modal?.kind).toBe("idea");
         const feature = db.select().from(t.features).get();
-        expect(feature).toMatchObject({ status: "ready", branch: null });
-        expect(loadFeatureSummary(db, feature?.id)).toMatchObject({ status: "ready", planMarkdown: markdown });
+        expect(feature).toMatchObject({ projectId: "target", status: "ready", branch: null });
+        expect(loadFeatureSummary(db, feature?.id)).toMatchObject({ status: "ready", resultMarkdown: markdown });
         expect(db.select().from(t.workflowVersions).all()).toEqual([]);
     } finally {
         db.$client.close();
@@ -182,11 +184,14 @@ async function until(check: () => boolean): Promise<void> {
     if (!check()) throw new Error("Timed out waiting.");
 }
 
-it("revises and approves a custom flow, then runs a saved idea through feedback without a repository", async () => {
+it("revises and approves a custom flow, then runs a saved idea through feedback in the current project", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "arbiter-custom-flow-"));
     const db = openDb(":memory:", path.resolve("drizzle"));
     try {
         db.insert(t.settings).values({ key: "onboarding.completedAt", value: 1 }).run();
+        // Not a repository: a flow without code stages never needs one, but it runs (and is kept) in a project like any flow.
+        db.insert(t.projects).values({ id: "shop", name: "Shop", path: root, baseBranch: "main" }).run();
+        db.insert(t.settings).values({ key: "currentProject", value: "shop" }).run();
         const calls: { role: string; prompt: string; textOnly: boolean; modelKey: string }[] = [];
         const events: FlowEvent[] = [];
         let onClarification!: (id: string) => void;
@@ -214,7 +219,7 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
             broker: new PermissionBroker(() => {}, () => {}), hub: new RunHub(() => {}),
             emitState: (view) => { if (view.specGap?.question === clarification) onClarification(view.specGap.id); },
             emitFlow: (event) => events.push(event),
-            pickProject: async () => { throw new Error("A text-only custom flow should not need a repository."); },
+            pickProject: async () => { throw new Error("The current project is used."); },
             scratchRoot: path.join(root, "scratch"), log: () => {},
         });
         const orch = create();
@@ -257,9 +262,9 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
         expect(prompt.card).toEqual(feedbackCard);
         await restarted.act({ type: "specGap", id: "stale", answer: "Ignore" });
         await restarted.act({ type: "specGap", id: prompt.id, answer: "Mention used books" });
-        await until(() => restarted.view().modal?.kind === "customFlowReview");
+        await until(() => restarted.view().modal?.kind === "result");
         expect(events).toContainEqual({ kind: "light", pairs: [{ from: "custom-flow:feedback", to: "custom-flow:polish" }] });
-        expect(restarted.view().modal).toMatchObject({ kind: "customFlowReview", markdown: "Polished website copy" });
+        expect(restarted.view().modal).toMatchObject({ kind: "result", markdown: "Polished website copy" });
         expect(calls.map(({ role }) => role)).toEqual(["flow-architect", "flow-architect", "custom-flow:draft", "custom-flow:polish"]);
         expect(calls.at(-1)?.prompt).toContain("Mention used books");
         expect(calls.filter(({ role }) => role.startsWith("custom-flow:")).map(({ modelKey }) => modelKey)).toEqual(["Sonnet", "Opus"]);
@@ -267,10 +272,10 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
             draft: ["Sonnet"], polish: ["Sonnet"],
         });
         expect(calls.every(({ textOnly }) => textOnly)).toBe(true);
-        await restarted.act({ type: "customFlow.finish" });
+        await restarted.act({ type: "flow.finish" });
         const feature = db.select().from(t.features).get();
-        expect(feature).toMatchObject({ status: "ready", branch: null });
-        expect(loadFeatureSummary(db, feature?.id)).toMatchObject({ customMarkdown: "Polished website copy" });
+        expect(feature).toMatchObject({ projectId: "shop", status: "ready", branch: null });
+        expect(loadFeatureSummary(db, feature?.id)).toMatchObject({ resultMarkdown: "Polished website copy" });
 
         await restarted.act({ type: "selectFlow", flowId: approved.flowId });
         expect(restarted.view().flowGraph).toMatchObject({
