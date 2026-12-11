@@ -176,6 +176,12 @@ it("runs a saved idea as a read-only Plan, restores its review, and retains the 
     }
 });
 
+/** Waits for the app to get somewhere: a run that asks you keeps going in the background, as UI Build's stages do. */
+async function until(check: () => boolean): Promise<void> {
+    for (let i = 0; i < 500 && !check(); i++) await new Promise((resolve) => setImmediate(resolve));
+    if (!check()) throw new Error("Timed out waiting.");
+}
+
 it("revises and approves a custom flow, then runs a saved idea through feedback without a repository", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "arbiter-custom-flow-"));
     const db = openDb(":memory:", path.resolve("drizzle"));
@@ -213,12 +219,12 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
         });
         const orch = create();
         await orch.init();
-        const draft = await orch.proposeCustomFlow({ kind: "create", description: "Create a website body copy flow" });
-        const revised = await orch.proposeCustomFlow({ kind: "revise", draft, feedback: "Use a warmer tone" });
+        const draft = await orch.proposeFlow({ kind: "create", description: "Create a website body copy flow" });
+        const revised = await orch.proposeFlow({ kind: "revise", draft, feedback: "Use a warmer tone" });
         expect(revised.description).toBe("Write warm website copy.");
-        const approved = orch.approveCustomFlow(revised);
-        await orch.act({ type: "setCustomStageModels", flowId: approved.flowId, stageId: "draft", models: ["Sonnet"] });
-        await orch.act({ type: "setCustomStageModels", flowId: approved.flowId, stageId: "polish", models: ["Opus"] });
+        const approved = orch.approveFlow(revised);
+        await orch.act({ type: "setStageModels", flowId: approved.flowId, stageId: "draft", models: ["Sonnet"] });
+        await orch.act({ type: "setStageModels", flowId: approved.flowId, stageId: "polish", models: ["Opus"] });
         await orch.act({ type: "savedIdeas.save", prompt: "Write copy for a bookstore" });
         await orch.act({ type: "savedIdeas.open", draft: "" });
         const list = orch.view().modal;
@@ -226,7 +232,8 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
         expect(list.flows).toContainEqual(expect.objectContaining({ id: approved.flowId, label: revised.name, description: revised.description }));
         const id = list.ideas[0]!.id;
         await orch.act({ type: "savedIdeas.edit", id, title: "Bookstore", prompt: "Write copy for a bookstore", notes: "", projectId: null, flowId: approved.flowId });
-        await orch.act({ type: "savedIdeas.start", id });
+        void orch.act({ type: "savedIdeas.start", id });
+        await until(() => orch.view().specGap?.source === "Feedback");
         expect(orch.view()).toMatchObject({
             modal: null, specGap: { source: "Feedback", context: [{ label: "First draft", text: "First pass" }], card: feedbackCard },
         });
@@ -238,17 +245,19 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
         expect(orch.view()).toMatchObject({
             selectedFlowId: "plan-flesh-out", flowId: approved.flowId, flowGraph: { currentState: "waiting" },
         });
-        await orch.act({ type: "setCustomStageModels", flowId: approved.flowId, stageId: "polish", models: ["Sonnet"] });
+        await orch.act({ type: "setStageModels", flowId: approved.flowId, stageId: "polish", models: ["Sonnet"] });
         orch.dispose();
 
         const restarted = create();
         await restarted.init();
         expect(restarted.view().selectedFlowId).toBe("plan-flesh-out");
+        await until(() => restarted.view().specGap?.source === "Feedback");
         const prompt = restarted.view().specGap;
         if (!prompt) throw new Error("The feedback checkpoint didn't resume.");
         expect(prompt.card).toEqual(feedbackCard);
         await restarted.act({ type: "specGap", id: "stale", answer: "Ignore" });
         await restarted.act({ type: "specGap", id: prompt.id, answer: "Mention used books" });
+        await until(() => restarted.view().modal?.kind === "customFlowReview");
         expect(events).toContainEqual({ kind: "light", pairs: [{ from: "custom-flow:feedback", to: "custom-flow:polish" }] });
         expect(restarted.view().modal).toMatchObject({ kind: "customFlowReview", markdown: "Polished website copy" });
         expect(calls.map(({ role }) => role)).toEqual(["flow-architect", "flow-architect", "custom-flow:draft", "custom-flow:polish"]);
@@ -279,7 +288,7 @@ it("revises and approves a custom flow, then runs a saved idea through feedback 
             specGap: { id: clarificationId, question: clarification, card: clarificationCard },
         });
         await restarted.act({ type: "specGap", id: clarificationId, answer: "Commuting" });
-        await running;
+        await until(() => restarted.view().specGap?.source === "Feedback");
         expect(restarted.view()).toMatchObject({
             flowId: approved.flowId, modal: null, specGap: { source: "Feedback" },
         });

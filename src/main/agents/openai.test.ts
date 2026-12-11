@@ -104,6 +104,18 @@ it("runs a stage through the Codex CLI on the host login and validates its struc
     expect(call.apiKey).toBeNull();
 });
 
+it("runs a text-only flow stage through Codex in a read-only sandbox, like any provider", async () => {
+    const log = fakeCodex(JSON.stringify({ markdown: "# Pitch" }));
+    const runtime = new AgentRuntime(new RunHub(() => {}), new PermissionBroker(() => {}, () => {}), () => {});
+    const result = await runtime.run({
+        featureId: "t", role: "custom-flow:pitch", label: "GPT-6.2 Sol · Pitch", modelKey: "GPT-6.2 Sol", cwd: tempDir("arbiter-flow-text-"),
+        system: "Perform one text stage.", prompt: "Pitch it.", textOnly: true, writeScope: { patterns: [], outside: "deny" },
+    });
+    expect(result.text).toContain("# Pitch");
+    const { argv } = JSON.parse(readFileSync(log, "utf8")) as { argv: string[] };
+    expect(argv.join(" ")).toContain("--sandbox read-only");
+});
+
 it("resumes a Codex thread for a later round", async () => {
     const log = fakeCodex("done");
     const runtime = new AgentRuntime(new RunHub(() => {}), new PermissionBroker(() => {}, () => {}), () => {});

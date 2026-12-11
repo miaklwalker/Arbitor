@@ -144,9 +144,9 @@ it("takes only the weighted design slots and hands off from the selected model",
         return undefined;
     }, router);
     await orch.init();
-    await orch.act({ type: "setStageModels", stage: "design", models: ["Opus", "Hydrogen", "Sonnet", "GPT-6.2 Sol"] });
+    await orch.act({ type: "setStageModels", flowId: "feature-ui", stageId: "design", models: ["Opus", "Hydrogen", "Sonnet", "GPT-6.2 Sol"] });
     await orch.act({ type: "setProviderEnabled", provider: "openai", enabled: false });
-    await orch.act({ type: "setDesignModelLimit", limit: 2 });
+    await orch.act({ type: "setArenaSize", flowId: "feature-ui", stageId: "design", size: 2 });
     await orch.act({ type: "start", prompt: "Add API and UI" });
     expect(started).toEqual(["Sonnet", "Hydrogen"]);
     const arena = orch.view().modal;
@@ -156,7 +156,7 @@ it("takes only the weighted design slots and hands off from the selected model",
     await orch.act({ type: "pickPrototype", id: winner.id });
     expect(orch.view().designWinnerNodeId).toBe("d_hydrogen");
     expect(flows).toContainEqual({ kind: "light", pairs: [{ from: "d_hydrogen", to: "s_hydrogen" }] });
-    await orch.act({ type: "setDesignModelLimit", limit: null });
+    await orch.act({ type: "setArenaSize", flowId: "feature-ui", stageId: "design", size: null });
     expect(orch.view().designModelLimit).toBeNull();
 });
 

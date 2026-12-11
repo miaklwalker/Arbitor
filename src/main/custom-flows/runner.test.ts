@@ -1,13 +1,14 @@
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import type { CustomFlowDraft, CustomFlowRun, CustomFlowStage } from "#shared/custom-flows.ts";
+import type { FlowDraft, CustomFlowRun, FlowStage } from "#shared/custom-flows.ts";
 import { openDb } from "../db/client.ts";
-import { type CustomFlowAgentCall, type CustomFlowAgentExecutor, createCustomFlowRunner, createCustomFlowStore } from "./index.ts";
+import { type CustomFlowAgentCall, type CustomFlowAgentExecutor, createCustomFlowRunner, createFlowStore } from "./index.ts";
+import { asker } from "./test-asker.ts";
 
-const step = (id: string, inputs: CustomFlowStage["inputs"] = [{ kind: "request" }]): CustomFlowStage =>
+const step = (id: string, inputs: FlowStage["inputs"] = [{ kind: "request" }]): FlowStage =>
     ({ kind: "agent", id, title: id, role: "Writer", instructions: "Do it.", output: "Text", inputs });
-const ask: CustomFlowStage = { kind: "user", id: "ask", title: "Ask", question: "Ready?", inputs: [] };
-const draft = (...stages: CustomFlowStage[]): CustomFlowDraft => ({ name: "Test", description: "Test flow", stages });
+const ask: FlowStage = { kind: "user", id: "ask", title: "Ask", question: "Ready?", inputs: [] };
+const draft = (...stages: FlowStage[]): FlowDraft => ({ name: "Test", description: "Test flow", stages });
 
 /** An executor whose calls settle only when the test says so. */
 function held() {
@@ -18,13 +19,14 @@ function held() {
     return { calls, execute };
 }
 
-function setup(flow: CustomFlowDraft) {
-    const store = createCustomFlowStore(openDb(":memory:", path.resolve("drizzle")));
+function setup(flow: FlowDraft) {
+    const store = createFlowStore(openDb(":memory:", path.resolve("drizzle")));
     const { flowId } = store.approve(flow);
     const agent = held();
     const changes: CustomFlowRun[] = [];
-    const runner = createCustomFlowRunner({ store, execute: agent.execute, onChange: (run) => changes.push(run) });
-    return { store, runner, agent, changes, input: { flowId, request: "Request" } };
+    const questions = asker();
+    const runner = createCustomFlowRunner({ store, execute: agent.execute, ask: questions.ask, onChange: (run) => changes.push(run) });
+    return { store, runner, agent, changes, questions, input: { flowId, request: "Request" } };
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -47,17 +49,20 @@ describe("custom flow runner", () => {
         expect(results.map((r) => r.state.kind)).toEqual(["completed", "completed", "completed"]);
     });
 
-    it("does not duplicate work when resume and answer arrive together", async () => {
-        const { runner, agent, input } = setup(draft(ask, step("a")));
-        const run = await runner.start(input);
-        if (run.state.kind !== "waiting") throw new Error(run.state.kind);
-        const idle = runner.resume(run.id);
-        const answered = runner.answer(run.id, run.state.promptId, "Yes");
+    it("asks through the host, and a resume while it waits joins the run instead of asking twice", async () => {
+        const { runner, agent, questions, input } = setup(draft(ask, step("a")));
+        const run = runner.create(input);
+        const done = runner.resume(run.id);
+        const question = await questions.until(1);
+        const joined = runner.resume(run.id);
+        await tick();
+        expect(questions.asked).toHaveLength(1);
+        question.answer("Yes");
         await tick();
         expect(agent.calls).toHaveLength(1);
         agent.calls[0]!.finish();
-        await idle;
-        expect((await answered).run.state.kind).toBe("completed");
+        expect((await done).state.kind).toBe("completed");
+        expect((await joined).outputs.ask).toEqual({ kind: "user", answer: "Yes" });
         expect(agent.calls).toHaveLength(1);
     });
 
@@ -95,7 +100,8 @@ describe("custom flow runner", () => {
         expect(store.getRun(run.id)!.outputs).toEqual({});
         agent.calls[1]!.finish("# fresh");
         expect((await again).outputs.a).toMatchObject({ markdown: "# fresh" });
-        expect(changes.map((r) => r.state.kind)).toEqual(["running", "paused", "running", "completed"]);
+        // Created, stopped, resumed, its output saved, then finished.
+        expect(changes.map((r) => r.state.kind)).toEqual(["running", "paused", "running", "running", "completed"]);
     });
 
     it("reruns an uncommitted stage after the process goes away", async () => {
@@ -108,7 +114,7 @@ describe("custom flow runner", () => {
         expect(store.listRuns({ state: "running" }).map((r) => r.id)).toEqual([run.id]);
 
         const next = held();
-        const done = createCustomFlowRunner({ store, execute: next.execute }).resume(run.id);
+        const done = createCustomFlowRunner({ store, execute: next.execute, ask: asker().ask }).resume(run.id);
         await tick();
         expect(next.calls.map((c) => c.call.stageId)).toEqual(["a"]);
         next.calls[0]!.finish();

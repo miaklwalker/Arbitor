@@ -1,10 +1,10 @@
-import type { CustomFlowDraft } from "#shared/custom-flows.ts";
+import type { FlowDraft } from "#shared/custom-flows.ts";
 
 // Built-in flows, written as custom-flow drafts so the flow editor can open them.
 // Saving one creates the developer's own copy; the built-in flow is never changed.
 
 /** The Plan flow: clarifying questions, your answers, then the implementation plan. */
-export const PLAN_EDIT_DRAFT: CustomFlowDraft = {
+export const PLAN_EDIT_DRAFT: FlowDraft = {
     name: "Plan (edited)",
     description: "Turn an idea into a reviewable implementation plan.",
     stages: [
@@ -31,7 +31,7 @@ export const PLAN_EDIT_DRAFT: CustomFlowDraft = {
 };
 
 /** A text-only starting point taken from UI Build's stages. */
-export const UI_BUILD_SEED_DRAFT: CustomFlowDraft = {
+export const UI_BUILD_SEED_DRAFT: FlowDraft = {
     name: "UI Build (text)",
     description: "Design and specify a feature in writing, ready to hand to a builder.",
     stages: [

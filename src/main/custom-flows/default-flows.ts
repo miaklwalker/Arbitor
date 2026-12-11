@@ -1,4 +1,4 @@
-import type { CustomFlowDraft } from "#shared/custom-flows.ts";
+import type { FlowDraft } from "#shared/custom-flows.ts";
 
 /**
  * Flows Arbiter ships with. They are ordinary flow definitions: you can edit,
@@ -8,7 +8,7 @@ import type { CustomFlowDraft } from "#shared/custom-flows.ts";
 
 const MONK = "You are an Electric Monk: a device built to believe things on someone's behalf, so they can see a belief argued at full strength. Your belief is total and sincere; you are not playing devil's advocate.";
 
-export const BRAINSTORM_FLOW: CustomFlowDraft = {
+export const BRAINSTORM_FLOW: FlowDraft = {
     name: "Brainstorm",
     description: "Several models invent solutions to your problem and you pick one. Two Electric Monks then argue for and against it, a judge scores them, and you make the final call.",
     stages: [
@@ -56,7 +56,7 @@ export const BRAINSTORM_FLOW: CustomFlowDraft = {
     ],
 };
 
-export const BODY_COPY_FLOW: CustomFlowDraft = {
+export const BODY_COPY_FLOW: FlowDraft = {
     name: "Body copy",
     description: "A creative brief you confirm, three drafts with different angles to choose from, a reader, a line editor and a strategist critiquing in parallel, a rewrite gated by a copy chief, your notes, then the final polish.",
     stages: [
@@ -124,7 +124,7 @@ export const BODY_COPY_FLOW: CustomFlowDraft = {
 };
 
 /** The default flows by their fixed ids. */
-export const DEFAULT_FLOWS: ReadonlyArray<{ flowId: string; draft: CustomFlowDraft }> = [
+export const DEFAULT_FLOWS: ReadonlyArray<{ flowId: string; draft: FlowDraft }> = [
     { flowId: "custom:brainstorm", draft: BRAINSTORM_FLOW },
     { flowId: "custom:body-copy", draft: BODY_COPY_FLOW },
 ];

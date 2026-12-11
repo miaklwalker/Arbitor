@@ -1,8 +1,8 @@
 import type {
     CustomFlowAuthoring,
-    CustomFlowDraft,
-    CustomFlowStage,
-    CustomFlowVersion,
+    FlowDraft,
+    FlowStage,
+    FlowVersion,
 } from "#shared/custom-flows.ts";
 
 export type PendingOperation = "create" | "revise" | "approve" | null;
@@ -11,8 +11,8 @@ export type FailedAction = "create" | "revise" | "approve" | null;
 export interface AuthoringState {
     description: string;
     feedback: string;
-    draft: CustomFlowDraft | null;
-    approved: CustomFlowVersion | null;
+    draft: FlowDraft | null;
+    approved: FlowVersion | null;
     pending: PendingOperation;
     error: string | null;
     lastFailedAction: FailedAction;
@@ -31,8 +31,8 @@ export function initialAuthoringState(description = ""): AuthoringState {
 }
 
 export function resolveStageInputTitles(
-    stage: CustomFlowStage,
-    stages: readonly CustomFlowStage[],
+    stage: FlowStage,
+    stages: readonly FlowStage[],
 ): string[] {
     const titleById = new Map(stages.map((item) => [item.id, item.title]));
     return stage.inputs.map((input) =>
@@ -63,9 +63,9 @@ export interface FlowAuthoringController {
     setFeedback(feedback: string): void;
     resetDraft(): void;
     canClose(): boolean;
-    submitCreate(): Promise<CustomFlowDraft | null>;
-    submitRevision(): Promise<CustomFlowDraft | null>;
-    approve(): Promise<CustomFlowVersion | null>;
+    submitCreate(): Promise<FlowDraft | null>;
+    submitRevision(): Promise<FlowDraft | null>;
+    approve(): Promise<FlowVersion | null>;
     retry(): Promise<void>;
 }
 
@@ -73,7 +73,7 @@ export function createFlowAuthoringController(
     authoring: CustomFlowAuthoring,
     options: {
         initialDescription?: string;
-        onApproved?: (version: CustomFlowVersion) => void;
+        onApproved?: (version: FlowVersion) => void;
     } = {},
 ): FlowAuthoringController {
     let state = initialAuthoringState(options.initialDescription ?? "");
@@ -84,7 +84,7 @@ export function createFlowAuthoringController(
         for (const listener of listeners) listener();
     }
 
-    async function submitCreate(): Promise<CustomFlowDraft | null> {
+    async function submitCreate(): Promise<FlowDraft | null> {
         if (state.pending !== null) return null;
         const description = state.description.trim();
         if (!description) return null;
@@ -110,7 +110,7 @@ export function createFlowAuthoringController(
         }
     }
 
-    async function submitRevision(): Promise<CustomFlowDraft | null> {
+    async function submitRevision(): Promise<FlowDraft | null> {
         if (state.pending !== null || !state.draft) return null;
         const feedback = state.feedback.trim();
         if (!feedback) return null;
@@ -142,7 +142,7 @@ export function createFlowAuthoringController(
         }
     }
 
-    async function approve(): Promise<CustomFlowVersion | null> {
+    async function approve(): Promise<FlowVersion | null> {
         if (state.pending !== null || !state.draft || state.approved !== null) return null;
 
         const draftToApprove = state.draft;

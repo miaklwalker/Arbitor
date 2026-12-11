@@ -3,14 +3,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import type { CustomFlowDraft } from "#shared/custom-flows.ts";
+import type { FlowDraft } from "#shared/custom-flows.ts";
 import { PermissionBroker } from "../agents/broker.ts";
 import { RunHub } from "../agents/run-hub.ts";
 import { openDb } from "../db/client.ts";
 import * as t from "../db/schema.ts";
 import { Orchestrator, type OrchestratorDeps } from "./orchestrator.ts";
 
-const original: CustomFlowDraft = {
+const original: FlowDraft = {
     name: "Website copy",
     description: "Draft and polish website copy.",
     stages: [
@@ -39,8 +39,8 @@ it("edits a flow with the Architect, saves it as the next version, and redraws t
             scratchRoot: path.join(root, "scratch"), log: () => {},
         });
         await orch.init();
-        const flow = orch.approveCustomFlow(original);
-        await orch.act({ type: "setCustomStageModels", flowId: flow.flowId, stageId: "draft", models: ["Sonnet", "Opus"] });
+        const flow = orch.approveFlow(original);
+        await orch.act({ type: "setStageModels", flowId: flow.flowId, stageId: "draft", models: ["Sonnet", "Opus"] });
         await orch.act({ type: "selectFlow", flowId: flow.flowId });
 
         // The selected flow is drawn as columns of each stage's candidate models.
@@ -49,10 +49,10 @@ it("edits a flow with the Architect, saves it as the next version, and redraws t
             expect.objectContaining({ id: "custom-flow:polish", title: "Polish", kind: "agent", models: expect.any(Array) }),
         ]);
 
-        const source = orch.customFlowEditSource(flow.flowId);
+        const source = orch.flowEditSource(flow.flowId);
         expect(source).toEqual({ flowId: flow.flowId, draft: original });
 
-        const reply = await orch.converseCustomFlow({
+        const reply = await orch.converseFlow({
             draft: source.draft, message: "Add a fact check after the draft", focus: ["draft"],
             conversation: [{ role: "you", text: "Hi" }, { role: "architect", text: "Hello" }],
         });
@@ -62,7 +62,7 @@ it("edits a flow with the Architect, saves it as the next version, and redraws t
         expect(sent).toMatchObject({ message: "Add a fact check after the draft", focus: ["draft"], conversation: [{ role: "you", text: "Hi" }, { role: "architect", text: "Hello" }] });
         expect(calls.at(-1)).toMatchObject({ role: "flow-architect", system: expect.stringContaining("Change only what the message asks for") });
 
-        const version = orch.saveCustomFlow(reply.draft, flow.flowId);
+        const version = orch.saveFlowVersion(reply.draft, flow.flowId);
         expect(version).toMatchObject({ flowId: flow.flowId, draft: reply.draft });
         expect(version.versionId).not.toBe(flow.versionId);
         expect(orch.view().flowGraph?.stages.map(({ title }) => title)).toEqual(["First draft", "Fact check", "Polish"]);
@@ -89,31 +89,31 @@ it("opens Plan as a copy and UI Build as itself, its code stages built in and st
         });
         await orch.init();
 
-        const plan = orch.customFlowEditSource("plan-flesh-out");
+        const plan = orch.flowEditSource("plan-flesh-out");
         expect(plan.flowId).toBeNull();
         expect(plan.draft?.stages.map(({ kind }) => kind)).toEqual(["agent", "user", "agent"]);
-        const ui = orch.customFlowEditSource("feature-ui");
+        const ui = orch.flowEditSource("feature-ui");
         expect(ui.flowId).toBe("feature-ui");
         expect(ui.draft?.stages.map(({ id, kind }) => `${kind}:${id}`)).toEqual(["builtin:design", "builtin:spec", "builtin:build", "builtin:verify", "builtin:review"]);
 
         // An added stage is saved as UI Build's next version and drawn among its columns; UI Build stays UI Build.
         const stages = ui.draft!.stages;
         const risks = { kind: "agent" as const, id: "risks", title: "Risk review", role: "Reviewer", instructions: "List the risks in the spec.", output: "Risks", inputs: [{ kind: "stage" as const, stageId: "spec" }] };
-        orch.saveCustomFlow({ ...ui.draft, stages: [...stages.slice(0, 2), risks, ...stages.slice(2)] }, "feature-ui");
-        expect(orch.customFlowEditSource("feature-ui").draft?.stages.map(({ id }) => id)).toEqual(["design", "spec", "risks", "build", "verify", "review"]);
+        orch.saveFlowVersion({ ...ui.draft, stages: [...stages.slice(0, 2), risks, ...stages.slice(2)] }, "feature-ui");
+        expect(orch.flowEditSource("feature-ui").draft?.stages.map(({ id }) => id)).toEqual(["design", "spec", "risks", "build", "verify", "review"]);
         expect(orch.view().mainFlowGraph?.stages.map(({ title }) => title)).toEqual(["Design", "Behavior", "Risk review", "Build & Test", "Verify", "Review"]);
         expect(orch.view().flows.filter(({ id }) => id === "feature-ui")).toHaveLength(1);
         // Its code stages cannot be dropped, and nothing goes between Build & Test and Verify.
-        expect(() => orch.saveCustomFlow({ ...ui.draft, stages: stages.slice(1) }, "feature-ui")).toThrow(/built-in stages/);
-        expect(() => orch.saveCustomFlow({ ...ui.draft, stages: [...stages.slice(0, 3), risks, ...stages.slice(3)] }, "feature-ui")).toThrow(/one loop/);
+        expect(() => orch.saveFlowVersion({ ...ui.draft, stages: stages.slice(1) }, "feature-ui")).toThrow(/built-in stages/);
+        expect(() => orch.saveFlowVersion({ ...ui.draft, stages: [...stages.slice(0, 3), risks, ...stages.slice(3)] }, "feature-ui")).toThrow(/one loop/);
 
         // Saving a built-in creates a new flow, selects it, and leaves the built-in alone.
-        const copy = orch.saveCustomFlow(plan.draft, null);
+        const copy = orch.saveFlowVersion(plan.draft, null);
         expect(copy.flowId).toMatch(/^custom:/);
         expect(orch.view()).toMatchObject({ selectedFlowId: copy.flowId, flowGraph: { title: "Plan (edited)" } });
         expect(orch.view().flows.find(({ id }) => id === "plan-flesh-out")).toMatchObject({ label: "Plan" });
-        expect(() => orch.saveCustomFlow(plan.draft, "plan-flesh-out")).toThrow("Only custom flows");
-        expect(() => orch.saveCustomFlow({ ...plan.draft!, stages: [] }, null)).toThrow("at least one stage");
+        expect(() => orch.saveFlowVersion(plan.draft, "plan-flesh-out")).toThrow("Only custom flows");
+        expect(() => orch.saveFlowVersion({ ...plan.draft!, stages: [] }, null)).toThrow("at least one stage");
     } finally {
         db.$client.close();
         await rm(root, { recursive: true, force: true });
@@ -133,24 +133,24 @@ it("offers the Architect's suggestion from a finished run, until it is saved or 
             scratchRoot: path.join(root, "scratch"), log: () => {},
         });
         await orch.init();
-        const flow = orch.saveCustomFlow(original, null);
+        const flow = orch.saveFlowVersion(original, null);
         const revised = { ...original, stages: [...original.stages, factCheck] };
         // As suggestFlowRevision stores it.
         db.insert(t.settings).values({ key: `flowSuggestion:${flow.flowId}`, value: { versionId: flow.versionId, reason: "You fixed facts by hand twice.", draft: revised } }).run();
         (orch as unknown as { refreshFlows(): void }).refreshFlows();
 
         expect(orch.view().flows.find(({ id }) => id === flow.flowId)?.suggested).toBe(true);
-        expect(orch.customFlowEditSource(flow.flowId).suggestion).toMatchObject({ reason: "You fixed facts by hand twice.", draft: { stages: [{ id: "draft" }, { id: "polish" }, { id: "check" }] } });
+        expect(orch.flowEditSource(flow.flowId).suggestion).toMatchObject({ reason: "You fixed facts by hand twice.", draft: { stages: [{ id: "draft" }, { id: "polish" }, { id: "check" }] } });
 
         await orch.act({ type: "customFlow.dismissSuggestion", flowId: flow.flowId });
-        expect(orch.customFlowEditSource(flow.flowId).suggestion).toBeUndefined();
+        expect(orch.flowEditSource(flow.flowId).suggestion).toBeUndefined();
         expect(orch.view().flows.find(({ id }) => id === flow.flowId)?.suggested).toBeUndefined();
 
         // A suggestion made for an older version no longer applies.
         db.insert(t.settings).values({ key: `flowSuggestion:${flow.flowId}`, value: { versionId: flow.versionId, reason: "Old.", draft: revised } })
             .onConflictDoUpdate({ target: t.settings.key, set: { value: { versionId: flow.versionId, reason: "Old.", draft: revised } } }).run();
-        orch.saveCustomFlow(revised, flow.flowId);
-        expect(orch.customFlowEditSource(flow.flowId).suggestion).toBeUndefined();
+        orch.saveFlowVersion(revised, flow.flowId);
+        expect(orch.flowEditSource(flow.flowId).suggestion).toBeUndefined();
     } finally {
         db.$client.close();
         await rm(root, { recursive: true, force: true });

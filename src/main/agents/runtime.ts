@@ -61,7 +61,12 @@ export interface AgentCall<S extends z.ZodType | undefined = undefined> {
     resumeSessionId?: string;
     /** Clean-room tracks may only write their task's files (see WriteScope). */
     writeScope?: WriteScope;
-    /** Text-only calls require a provider with a disabled-tool mode. */
+    /**
+     * Takes and returns text only: no tools, no repository, no writes. Every
+     * provider has a mode for it (Claude Code with tools disabled, Codex in a
+     * read-only sandbox, Antigravity with every tool request refused), and the
+     * call runs in an empty scratch folder.
+     */
     textOnly?: boolean;
     signal?: AbortSignal;
 }
@@ -174,7 +179,8 @@ export class AgentRuntime {
                 throw new Error(`${call.label} failed: ${error}`);
             }
             if (pending.length === 0) {
-                if (model.provider === "openai" && call.writeScope) await this.enforceScopeAfter(call, model);
+                // A text-only call ran in a read-only sandbox, in a scratch folder that is no repository: nothing to check.
+                if (model.provider === "openai" && call.writeScope && !call.textOnly) await this.enforceScopeAfter(call, model);
                 if (call.schema && data === undefined) data = parseTrailingJson(text);
                 const parsed = call.schema && output ? call.schema.parse(output.restore(data)) : undefined;
                 return { data: parsed as never, text, sessionId, threadId, usage };
@@ -221,7 +227,6 @@ export class AgentRuntime {
     }
 
     private adapterFor(model: ModelInfo, call: AgentCall<z.ZodType | undefined>) {
-        if (call.textOnly && model.provider !== "claude-code") throw new Error("This flow needs an enabled Claude Code model.");
         if (model.provider === "openai") {
             // The Codex CLI on your `codex login` (ChatGPT plan), never an API key.
             // `codex exec` can't stop to ask, so Codex's own sandbox does the
@@ -232,7 +237,7 @@ export class AgentRuntime {
             // resolves its cwd inside that root.
             return codexText(model.modelId, {
                 authMode: "host",
-                sandboxMode: (call.role === "behavior" || call.role.startsWith("plan:")) ? "read-only" : "workspace-write",
+                sandboxMode: (call.textOnly || call.role === "behavior" || call.role.startsWith("plan:")) ? "read-only" : "workspace-write",
                 approvalPolicy: "never",
                 skipGitRepoCheck: true,
             });
@@ -326,7 +331,7 @@ export class AgentRuntime {
             }
             return { outcome: "cancelled" };
         };
-        if (call.role === "behavior") return pick(["reject_once", "reject_always"]);
+        if (call.textOnly || call.role === "behavior") return pick(["reject_once", "reject_always"]);
         const toolCall = request.toolCall as Parameters<typeof classifyAcpRequest>[0];
         const decision = classifyAcpRequest(toolCall, call.cwd, ARBITER_POLICY, call.writeScope);
         if (decision === "allow") return pick(["allow_once", "allow_always"]);

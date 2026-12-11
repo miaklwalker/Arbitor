@@ -1,4 +1,5 @@
-export type LearningStage = "design" | "spec" | "build" | "test";
+/** UI Build's own stages, or `flow:<flowId>:<stageId>` for any other stage of any flow. */
+export type LearningStage = "design" | "spec" | "build" | "test" | `flow:${string}`;
 
 export interface RoutingContext {
     projectId: string;

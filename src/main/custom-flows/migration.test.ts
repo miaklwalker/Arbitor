@@ -4,7 +4,7 @@ import path from "node:path";
 import { expect, it } from "vitest";
 import { openDb } from "../db/client.ts";
 import * as t from "../db/schema.ts";
-import { createCustomFlowStore } from "./index.ts";
+import { createFlowStore } from "./index.ts";
 
 it("upgrades an existing database without losing its data", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "arbiter-custom-flows-mig-"));
@@ -20,7 +20,7 @@ it("upgrades an existing database without losing its data", async () => {
         openDb(file, old).insert(t.projects).values({ id: "p", name: "p", path: "/tmp/p", baseBranch: "main" }).run();
         const db = openDb(file, path.resolve("drizzle"));
         expect(db.select().from(t.projects).all()).toHaveLength(1);
-        expect(createCustomFlowStore(db).listFlows()).toEqual([]);
+        expect(createFlowStore(db).listFlows()).toEqual([]);
     } finally {
         await rm(dir, { recursive: true, force: true });
     }

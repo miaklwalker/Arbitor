@@ -1,11 +1,11 @@
 import type {
     CustomFlowAuthoring,
     CustomFlowAuthoringRequest,
-    CustomFlowDraft,
-    CustomFlowVersion,
+    FlowDraft,
+    FlowVersion,
 } from "#shared/custom-flows.ts";
 
-export const WEBSITE_COPY_INITIAL_DRAFT: CustomFlowDraft = {
+export const WEBSITE_COPY_INITIAL_DRAFT: FlowDraft = {
     name: "Website Body Copy",
     description: "Organize a rough content brief, draft body copy, collect user feedback, and polish final Markdown.",
     stages: [
@@ -53,7 +53,7 @@ export interface FakeAuthoringOptions {
     proposeDelayMs?: number;
     approveDelayMs?: number;
     onPropose?: (request: CustomFlowAuthoringRequest) => void | Promise<void>;
-    onApprove?: (draft: CustomFlowDraft) => void | Promise<void>;
+    onApprove?: (draft: FlowDraft) => void | Promise<void>;
 }
 
 /**
@@ -64,7 +64,7 @@ export function createFakeCustomFlowAuthoring(options: FakeAuthoringOptions = {}
     let versionCounter = 0;
 
     return {
-        async propose(request: CustomFlowAuthoringRequest): Promise<CustomFlowDraft> {
+        async propose(request: CustomFlowAuthoringRequest): Promise<FlowDraft> {
             if (options.proposeDelayMs) {
                 await new Promise((resolve) => setTimeout(resolve, options.proposeDelayMs));
             }
@@ -85,7 +85,7 @@ export function createFakeCustomFlowAuthoring(options: FakeAuthoringOptions = {}
             };
         },
 
-        async approve(draft: CustomFlowDraft): Promise<CustomFlowVersion> {
+        async approve(draft: FlowDraft): Promise<FlowVersion> {
             if (options.approveDelayMs) {
                 await new Promise((resolve) => setTimeout(resolve, options.approveDelayMs));
             }
@@ -100,7 +100,7 @@ export function createFakeCustomFlowAuthoring(options: FakeAuthoringOptions = {}
     };
 }
 
-function reviseWithAudienceQuestion(draft: CustomFlowDraft): CustomFlowDraft {
+function reviseWithAudienceQuestion(draft: FlowDraft): FlowDraft {
     const existingAudience = draft.stages.find((stage) => stage.id === "audience-question");
     if (existingAudience) return structuredClone(draft);
 

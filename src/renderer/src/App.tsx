@@ -45,8 +45,8 @@ import { stageCard, type StageCardModel } from "./stage-card.ts";
 
 // The dev renderer can reload while the existing Electron window keeps its old preload.
 const flowAuthoring: CustomFlowAuthoring = {
-    propose: (request) => withFlowBridge(() => window.arbiter.customFlowPropose(request)),
-    approve: (draft) => withFlowBridge(() => window.arbiter.customFlowApprove(draft)),
+    propose: (request) => withFlowBridge(() => window.arbiter.flowPropose(request)),
+    approve: (draft) => withFlowBridge(() => window.arbiter.flowApprove(draft)),
 };
 
 /** The error main threw, without Electron's "Error invoking remote method …" wrapper. */
@@ -57,7 +57,7 @@ function ipcMessage(error: unknown): string {
 
 async function withFlowBridge<T>(call: () => Promise<T>): Promise<T> {
     const restart = "Finish or pause any active run, then quit and reopen Arbiter to enable custom flows.";
-    if (typeof window.arbiter?.customFlowPropose !== "function" || typeof window.arbiter?.customFlowApprove !== "function") {
+    if (typeof window.arbiter?.flowPropose !== "function" || typeof window.arbiter?.flowApprove !== "function") {
         throw new Error(restart);
     }
     try {
@@ -567,7 +567,7 @@ export function App() {
         const stale = flowDraft?.key === key && canvasFlowOption?.suggested && !flowDraft.state.suggested && changeCount(flowDraft.state) === 0;
         if (flowDraft?.key !== key || stale) {
             setFlowDraft(null);
-            void withFlowBridge(() => window.arbiter.customFlowEditSource(key)).then(
+            void withFlowBridge(() => window.arbiter.flowEditSource(key)).then(
                 (source) => setFlowDraft((draft) => (draft?.key === key ? draft : { key, state: openFlowEditor(source) })),
                 (error: unknown) => setFlowDraft({ key, state: { ...openFlowEditor({ flowId: null, draft: null }), error: ipcMessage(error) } }),
             );
@@ -588,7 +588,7 @@ export function App() {
         if (!sent) return;
         const { key } = flowDraft;
         setFlowDraft({ key, state: sent.state });
-        void withFlowBridge(() => window.arbiter.customFlowConverse(sent.turn)).then(
+        void withFlowBridge(() => window.arbiter.flowConverse(sent.turn)).then(
             (reply) => setFlowDraft((draft) => (draft?.key === key ? { key, state: receiveReply(draft.state, reply) } : draft)),
             (error: unknown) => setFlowDraft((draft) => (draft?.key === key ? { key, state: architectFailed(draft.state, ipcMessage(error)) } : draft)),
         );
@@ -598,7 +598,7 @@ export function App() {
         if (!flowDraft || !draft || !canSave(flowDraft.state)) return;
         const { key, state } = flowDraft;
         setFlowDraft({ key, state: saving(state) });
-        void withFlowBridge(() => window.arbiter.customFlowSave(draft, state.flowId)).then(
+        void withFlowBridge(() => window.arbiter.flowSave(draft, state.flowId)).then(
             (version) => {
                 // Saved: the canvas now shows the new version, so the editor steps aside.
                 setFlowDraft({ key: version.flowId, state: saved({ ...state, draft: version.draft }, version.flowId) });

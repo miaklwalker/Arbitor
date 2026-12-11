@@ -52,7 +52,7 @@ export function flowDefinition(id: string | null) {
     return FLOWS.find((flow) => flow.id === (id ?? "feature-ui"));
 }
 
-export function customFlowNodeId(stageId: string): string {
+export function flowStageNodeId(stageId: string): string {
     return `custom-flow:${stageId}`;
 }
 

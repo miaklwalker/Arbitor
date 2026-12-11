@@ -111,8 +111,8 @@ it("routes feedback across stages and runs another revision in the same feature"
             { key: "activeWorkflow:project", value: "original" },
         ]).run();
         const arbiter = new Orchestrator(deps);
-        await arbiter.act({ type: "setWorkerModels", track: "build", models: ["Sonnet", "Hydrogen"] });
-        await arbiter.act({ type: "setWorkerModels", track: "test", models: ["Sonnet"] });
+        await arbiter.act({ type: "setStageModels", flowId: "feature-ui", stageId: "build:build", models: ["Sonnet", "Hydrogen"] });
+        await arbiter.act({ type: "setStageModels", flowId: "feature-ui", stageId: "build:test", models: ["Sonnet"] });
 
         await arbiter.act({ type: "setProviderEnabled", provider: "claude-code", enabled: false });
         await arbiter.act({ type: "start", prompt: "Add a feature" });
@@ -141,7 +141,7 @@ it("routes feedback across stages and runs another revision in the same feature"
         expect(db.select().from(t.workflowVersions).all().find(({ id }) => id === pinnedVersion)?.parentId).toBe("original");
         db.insert(t.settings).values({ key: "activeWorkflow:project", value: "next" })
             .onConflictDoUpdate({ target: t.settings.key, set: { value: "next" } }).run();
-        await arbiter.act({ type: "setWorkerModels", track: "test", models: ["Hydrogen"] });
+        await arbiter.act({ type: "setStageModels", flowId: "feature-ui", stageId: "build:test", models: ["Hydrogen"] });
         const reopened = new Orchestrator(deps);
         await reopened.init();
         expect(reopened.view().workerModels).toEqual({ build: ["Sonnet", "Hydrogen"], test: ["Hydrogen"] });

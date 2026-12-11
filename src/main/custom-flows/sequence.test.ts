@@ -1,18 +1,18 @@
 import { describe, expect, it } from "vitest";
-import type { CustomFlowOutput, CustomFlowStage } from "#shared/custom-flows.ts";
+import type { StageOutput, FlowStage } from "#shared/custom-flows.ts";
 import { runStageSequence } from "./sequence.ts";
 
-const stages: CustomFlowStage[] = [
+const stages: FlowStage[] = [
     { kind: "arena", id: "angles", title: "Angles", role: "Writer", instructions: "Angle it.", output: "A note", contestants: 2, pick: "user", question: "Which angle?", inputs: [{ kind: "stage", stageId: "spec" }] },
     { kind: "agent", id: "risk", title: "Risk pass", role: "Reviewer", instructions: "Find risks.", output: "Risks", inputs: [{ kind: "stage", stageId: "angles" }] },
     { kind: "check", id: "gate", title: "Gate", role: "Lead", instructions: "Good enough?", sendBackTo: "risk", maxRounds: 1, inputs: [{ kind: "stage", stageId: "risk" }] },
 ];
-const all: CustomFlowStage[] = [{ kind: "builtin", id: "spec", title: "Behavior", inputs: [] }, ...stages];
+const all: FlowStage[] = [{ kind: "builtin", id: "spec", title: "Behavior", inputs: [] }, ...stages];
 
 describe("stages added to the UI Build pipeline", () => {
     it("run with built-in artifacts as inputs, ask you to pick, and loop a failing check within themselves", async () => {
         const asked: string[] = [];
-        const saved: Record<string, CustomFlowOutput | null> = {};
+        const saved: Record<string, StageOutput | null> = {};
         let checks = 0;
         const result = await runStageSequence({
             stages, all, request: "Add dark mode",

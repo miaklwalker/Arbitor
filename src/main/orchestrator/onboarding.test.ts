@@ -852,7 +852,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
             (m) => m.accounts.every((a) => a.state === "connected"),
         );
         const configs = structuredClone(orch.view().stageConfigs);
-        for (const action of [{ type: "reset" }, { type: "setStageModels", stage: "design", models: ["Hydrogen"] }, { type: "chooseProject" }, { type: "start", prompt: "x" }] as Action[]) {
+        for (const action of [{ type: "reset" }, { type: "setStageModels", flowId: "feature-ui", stageId: "design", models: ["Hydrogen"] }, { type: "chooseProject" }, { type: "start", prompt: "x" }] as Action[]) {
             await orch.act(action);
             expect(orch.view().modal).toEqual(opened);
             expect(orch.view().stageConfigs).toEqual(configs);

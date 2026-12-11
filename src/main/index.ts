@@ -215,11 +215,11 @@ app.whenReady().then(async () => {
 
     ipcMain.handle(IPC.getState, () => orchestrator?.view());
     ipcMain.handle(IPC.act, (_e, action: Action) => orchestrator?.act(action));
-    ipcMain.handle(IPC.customFlowPropose, (_e, request: unknown) => orchestrator?.proposeCustomFlow(request));
-    ipcMain.handle(IPC.customFlowApprove, (_e, draft: unknown) => orchestrator?.approveCustomFlow(draft));
-    ipcMain.handle(IPC.customFlowEditSource, (_e, flowId: unknown) => orchestrator?.customFlowEditSource(flowId));
-    ipcMain.handle(IPC.customFlowConverse, (_e, turn: unknown) => orchestrator?.converseCustomFlow(turn));
-    ipcMain.handle(IPC.customFlowSave, (_e, draft: unknown, flowId: unknown) => orchestrator?.saveCustomFlow(draft, flowId));
+    ipcMain.handle(IPC.flowPropose, (_e, request: unknown) => orchestrator?.proposeFlow(request));
+    ipcMain.handle(IPC.flowApprove, (_e, draft: unknown) => orchestrator?.approveFlow(draft));
+    ipcMain.handle(IPC.flowEditSource, (_e, flowId: unknown) => orchestrator?.flowEditSource(flowId));
+    ipcMain.handle(IPC.flowConverse, (_e, turn: unknown) => orchestrator?.converseFlow(turn));
+    ipcMain.handle(IPC.flowSave, (_e, draft: unknown, flowId: unknown) => orchestrator?.saveFlowVersion(draft, flowId));
     ipcMain.handle(IPC.historyOverview, (_e, days: unknown) => loadHistoryOverview(db, days));
     ipcMain.handle(IPC.featureSummary, (_e, featureId: unknown) => loadFeatureSummary(db, featureId));
     ipcMain.handle(IPC.runReplay, (_e, featureId: unknown) => loadRunReplay(db, featureId));

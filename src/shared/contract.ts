@@ -1,5 +1,5 @@
 import type { FlowCanvasView, FlowOption } from "./flows.ts";
-import type { CustomFlowAuthoring, CustomFlowDraft, CustomFlowVersion, FlowArchitectReply, FlowArchitectTurn, FlowEditSource, FlowQuestionCard } from "./custom-flows.ts";
+import type { CustomFlowAuthoring, FlowDraft, FlowVersion, FlowArchitectReply, FlowArchitectTurn, FlowEditSource, FlowQuestionCard } from "./custom-flows.ts";
 import type { FeatureRunSummary, HistoryOverview, HistoryWindow, RunReplay } from "./history.ts";
 import type { LovedOverview } from "./loved.ts";
 import type { Provider, StageConfigs, WorkerTrack } from "./models.ts";
@@ -309,7 +309,8 @@ export interface ViewState {
      * What routing has learned, per stage and model: the expected win rate, 0 to 1
      * (unseen models sit at the prior, 2/3). The canvas draws resting lines by it.
      */
-    routeWeights?: Partial<Record<"design" | "spec" | "build" | "test", Record<string, number>>>;
+    /** Learned weights by canvas route (a node's `route.stage`), for every flow's pooled stages. */
+    routeWeights?: Record<string, Record<string, number>>;
     workflowSteps: WorkflowStepView[];
     /** The verifier's loop per task: rounds so far, findings, and which tracks are fixing now. */
     verify: VerifyState;
@@ -393,10 +394,13 @@ export type Action =
     | { type: "stop" }
     | { type: "retry" }
     | { type: "setProviderEnabled"; provider: Provider; enabled: boolean }
-    | { type: "setDesignModelLimit"; limit: number | null }
-    | { type: "setCustomStageModels"; flowId: string; stageId: string; models: string[] }
-    | { type: "setWorkerModels"; track: WorkerTrack; models: string[] }
-    | { type: "setStageModels"; stage: keyof StageConfigs; models: string[] }
+    /**
+     * How many contestants an arena stage of any flow runs (UI Build's Design
+     * included). `null`: every model in its pool, for a stage that allows it.
+     */
+    | { type: "setArenaSize"; flowId: string; stageId: string; size: number | null }
+    /** The model pool of one stage of any flow: `stageId` is a pool key (a stage id, or `stageId:lane`). */
+    | { type: "setStageModels"; flowId: string; stageId: string; models: string[] }
     | { type: "onboarding.continue" }
     | { type: "onboarding.retryDetect" }
     | { type: "onboarding.chooseRepo" }
@@ -424,14 +428,14 @@ export interface ArbiterBridge {
      * feature; background jobs can outlive it (after Pass), so they pass their own.
      */
     listRuns(nodeId: string, featureId?: string): Promise<RunSummary[]>;
-    customFlowPropose: CustomFlowAuthoring["propose"];
-    customFlowApprove: CustomFlowAuthoring["approve"];
+    flowPropose: CustomFlowAuthoring["propose"];
+    flowApprove: CustomFlowAuthoring["approve"];
     /** The flow as the editor opens it. */
-    customFlowEditSource(flowId: string): Promise<FlowEditSource>;
+    flowEditSource(flowId: string): Promise<FlowEditSource>;
     /** One message to the Flow Architect about the draft being edited. */
-    customFlowConverse(turn: FlowArchitectTurn): Promise<FlowArchitectReply>;
+    flowConverse(turn: FlowArchitectTurn): Promise<FlowArchitectReply>;
     /** Saves an edited draft: the flow's next version, or a new custom flow when `flowId` is null. */
-    customFlowSave(draft: CustomFlowDraft, flowId: string | null): Promise<CustomFlowVersion>;
+    flowSave(draft: FlowDraft, flowId: string | null): Promise<FlowVersion>;
     historyOverview(days?: HistoryWindow): Promise<HistoryOverview>;
     featureSummary(featureId: string): Promise<FeatureRunSummary | null>;
     runReplay(featureId: string): Promise<RunReplay>;
@@ -459,11 +463,11 @@ export const IPC = {
     end: "arbiter:end",
     hydrate: "arbiter:hydrate",
     listRuns: "arbiter:list-runs",
-    customFlowPropose: "arbiter:custom-flow-propose",
-    customFlowApprove: "arbiter:custom-flow-approve",
-    customFlowEditSource: "arbiter:custom-flow-edit-source",
-    customFlowConverse: "arbiter:custom-flow-converse",
-    customFlowSave: "arbiter:custom-flow-save",
+    flowPropose: "arbiter:flow-propose",
+    flowApprove: "arbiter:flow-approve",
+    flowEditSource: "arbiter:flow-edit-source",
+    flowConverse: "arbiter:flow-converse",
+    flowSave: "arbiter:flow-save",
     historyOverview: "arbiter:history-overview",
     featureSummary: "arbiter:feature-summary",
     runReplay: "arbiter:run-replay",

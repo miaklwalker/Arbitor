@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { CustomFlowAuthoring, CustomFlowVersion } from "#shared/custom-flows.ts";
+import type { CustomFlowAuthoring, FlowVersion } from "#shared/custom-flows.ts";
 import {
     CreateFlowDialog,
     FlowDraftPreview,
@@ -45,7 +45,7 @@ describe("CreateFlowDialog and authoring controller", () => {
 
     it("exercises the four-stage website-copy example, revises with an audience question before drafting, and approves", async () => {
         const authoring = createFakeCustomFlowAuthoring();
-        const approved: CustomFlowVersion[] = [];
+        const approved: FlowVersion[] = [];
         const controller = createFlowAuthoringController(authoring, {
             initialDescription: "Build a website body copy workflow with feedback before final Markdown polish.",
             onApproved: (version) => approved.push(version),
@@ -88,7 +88,7 @@ describe("CreateFlowDialog and authoring controller", () => {
             "Target audience",
         ]);
 
-        // Approve notifies parent once with the approved CustomFlowVersion.
+        // Approve notifies parent once with the approved FlowVersion.
         expect(canApproveDraft(controller.getSnapshot())).toBe(true);
         const version = await controller.approve();
         expect(version?.flowId).toBe("custom:website-body-copy");
@@ -168,7 +168,7 @@ describe("CreateFlowDialog and authoring controller", () => {
     it("prevents overlapping requests, double approval, and Escape closing while submissions are in flight", async () => {
         const createGate = deferred<typeof WEBSITE_COPY_INITIAL_DRAFT>();
         const reviseGate = deferred<typeof WEBSITE_COPY_INITIAL_DRAFT>();
-        const approveGate = deferred<CustomFlowVersion>();
+        const approveGate = deferred<FlowVersion>();
 
         const proposeSpy = vi.fn((req: Parameters<CustomFlowAuthoring["propose"]>[0]) => {
             return req.kind === "create" ? createGate.promise : reviseGate.promise;

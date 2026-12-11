@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CustomFlowDraft } from "#shared/custom-flows.ts";
+import type { FlowDraft } from "#shared/custom-flows.ts";
 import {
     acceptProposal,
     addStage,
@@ -23,7 +23,7 @@ import {
     updateStage,
 } from "./flow-editor-state.ts";
 
-const draft: CustomFlowDraft = {
+const draft: FlowDraft = {
     name: "Blog post",
     description: "Write a post.",
     stages: [

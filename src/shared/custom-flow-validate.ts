@@ -1,9 +1,9 @@
 import { z } from "zod";
-import type { CustomFlowDraft } from "./custom-flows.ts";
+import type { FlowDraft } from "./custom-flows.ts";
 import { BUILTIN_STAGES } from "./main-flow.ts";
 
 /** Size caps, checked before anything is stored or sent to a model. Lengths are in characters. */
-export const CUSTOM_FLOW_LIMITS = {
+export const FLOW_LIMITS = {
     stages: 12,
     stageId: 64,
     name: 120,
@@ -25,10 +25,10 @@ export const CUSTOM_FLOW_LIMITS = {
     checkRounds: 5,
 } as const;
 
-export class CustomFlowValidationError extends Error {
+export class FlowValidationError extends Error {
     constructor(readonly issues: readonly string[]) {
         super(issues.join("\n"));
-        this.name = "CustomFlowValidationError";
+        this.name = "FlowValidationError";
     }
 }
 
@@ -38,7 +38,7 @@ const text = (max: number) =>
 // Starting with a letter or digit keeps ids such as "__proto__" out of the outputs record.
 const stageId = z
     .string()
-    .max(CUSTOM_FLOW_LIMITS.stageId)
+    .max(FLOW_LIMITS.stageId)
     .regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/, "must be letters, digits, - or _, starting with a letter or digit");
 
 const input = z.discriminatedUnion("kind", [
@@ -48,15 +48,15 @@ const input = z.discriminatedUnion("kind", [
 
 const lane = z.object({
     id: stageId,
-    title: text(CUSTOM_FLOW_LIMITS.title),
-    role: text(CUSTOM_FLOW_LIMITS.role),
-    instructions: text(CUSTOM_FLOW_LIMITS.instructions),
+    title: text(FLOW_LIMITS.title),
+    role: text(FLOW_LIMITS.role),
+    instructions: text(FLOW_LIMITS.instructions),
 });
 
 const base = {
     id: stageId,
-    title: text(CUSTOM_FLOW_LIMITS.title),
-    inputs: z.array(input).max(CUSTOM_FLOW_LIMITS.stages),
+    title: text(FLOW_LIMITS.title),
+    inputs: z.array(input).max(FLOW_LIMITS.stages),
 };
 
 export const flowQuestionCardSchema = z.object({
@@ -68,58 +68,58 @@ const stage = z.discriminatedUnion("kind", [
     z.object({
         ...base,
         kind: z.literal("agent"),
-        role: text(CUSTOM_FLOW_LIMITS.role),
-        instructions: text(CUSTOM_FLOW_LIMITS.instructions),
-        output: text(CUSTOM_FLOW_LIMITS.expectedOutput),
+        role: text(FLOW_LIMITS.role),
+        instructions: text(FLOW_LIMITS.instructions),
+        output: text(FLOW_LIMITS.expectedOutput),
     }),
-    z.object({ ...base, kind: z.literal("user"), question: text(CUSTOM_FLOW_LIMITS.question), card: flowQuestionCardSchema.optional() }),
+    z.object({ ...base, kind: z.literal("user"), question: text(FLOW_LIMITS.question), card: flowQuestionCardSchema.optional() }),
     z.object({
         ...base,
         kind: z.literal("arena"),
-        role: text(CUSTOM_FLOW_LIMITS.role),
-        instructions: text(CUSTOM_FLOW_LIMITS.instructions),
-        output: text(CUSTOM_FLOW_LIMITS.expectedOutput),
-        contestants: z.number().int().min(2, "an arena needs at least 2 contestants").max(CUSTOM_FLOW_LIMITS.contestants, `at most ${CUSTOM_FLOW_LIMITS.contestants} contestants`),
+        role: text(FLOW_LIMITS.role),
+        instructions: text(FLOW_LIMITS.instructions),
+        output: text(FLOW_LIMITS.expectedOutput),
+        contestants: z.number().int().min(2, "an arena needs at least 2 contestants").max(FLOW_LIMITS.contestants, `at most ${FLOW_LIMITS.contestants} contestants`),
         pick: z.enum(["user", "judge"]),
-        question: text(CUSTOM_FLOW_LIMITS.question),
-        criteria: text(CUSTOM_FLOW_LIMITS.instructions).optional(),
+        question: text(FLOW_LIMITS.question),
+        criteria: text(FLOW_LIMITS.instructions).optional(),
     }),
     z.object({
         ...base,
         kind: z.literal("split"),
-        lanes: z.array(lane).min(2, "a split needs at least 2 lanes").max(CUSTOM_FLOW_LIMITS.lanes, `at most ${CUSTOM_FLOW_LIMITS.lanes} lanes`),
-        output: text(CUSTOM_FLOW_LIMITS.expectedOutput),
+        lanes: z.array(lane).min(2, "a split needs at least 2 lanes").max(FLOW_LIMITS.lanes, `at most ${FLOW_LIMITS.lanes} lanes`),
+        output: text(FLOW_LIMITS.expectedOutput),
     }),
     z.object({
         ...base,
         kind: z.literal("check"),
-        role: text(CUSTOM_FLOW_LIMITS.role),
-        instructions: text(CUSTOM_FLOW_LIMITS.instructions),
+        role: text(FLOW_LIMITS.role),
+        instructions: text(FLOW_LIMITS.instructions),
         sendBackTo: stageId,
-        maxRounds: z.number().int().min(1).max(CUSTOM_FLOW_LIMITS.checkRounds, `at most ${CUSTOM_FLOW_LIMITS.checkRounds} rounds`),
+        maxRounds: z.number().int().min(1).max(FLOW_LIMITS.checkRounds, `at most ${FLOW_LIMITS.checkRounds} rounds`),
     }),
     z.object({ ...base, kind: z.literal("builtin") }),
 ]);
 
-export const customFlowDraftSchema = z.object({
-    name: text(CUSTOM_FLOW_LIMITS.name),
-    description: text(CUSTOM_FLOW_LIMITS.description),
+export const flowDraftSchema = z.object({
+    name: text(FLOW_LIMITS.name),
+    description: text(FLOW_LIMITS.description),
     stages: z
         .array(stage)
         .min(1, "a flow needs at least one stage")
-        .max(CUSTOM_FLOW_LIMITS.stages + BUILTIN_STAGES.length, `at most ${CUSTOM_FLOW_LIMITS.stages} stages`),
+        .max(FLOW_LIMITS.stages + BUILTIN_STAGES.length, `at most ${FLOW_LIMITS.stages} stages`),
 });
 
 /**
  * Checks an untrusted draft (Architect output or an approval request) and returns
  * a clean copy: strings trimmed, unknown properties dropped.
  */
-export function validateCustomFlowDraft(value: unknown, { main = false }: { main?: boolean } = {}): CustomFlowDraft {
-    const parsed = customFlowDraftSchema.safeParse(value);
+export function validateFlowDraft(value: unknown, { main = false }: { main?: boolean } = {}): FlowDraft {
+    const parsed = flowDraftSchema.safeParse(value);
     if (!parsed.success) {
-        throw new CustomFlowValidationError(parsed.error.issues.map((issue) => `${issue.path.join(".") || "draft"}: ${issue.message}`));
+        throw new FlowValidationError(parsed.error.issues.map((issue) => `${issue.path.join(".") || "draft"}: ${issue.message}`));
     }
-    const draft: CustomFlowDraft = parsed.data;
+    const draft: FlowDraft = parsed.data;
     const issues: string[] = [];
     const all = new Set(draft.stages.map((s) => s.id));
     const earlier = new Set<string>();
@@ -157,7 +157,7 @@ export function validateCustomFlowDraft(value: unknown, { main = false }: { main
         if (draft.stages.at(-1)?.kind !== "builtin") issues.push("stages: nothing can come after Review");
         const build = draft.stages.findIndex(({ id, kind }) => kind === "builtin" && id === "build");
         if (build >= 0 && draft.stages[build + 1]?.kind !== "builtin") issues.push("stages: Build & Test and Verify run as one loop; nothing can go between them");
-        if (draft.stages.length - builtins.length > CUSTOM_FLOW_LIMITS.stages) issues.push(`stages: at most ${CUSTOM_FLOW_LIMITS.stages} added stages`);
+        if (draft.stages.length - builtins.length > FLOW_LIMITS.stages) issues.push(`stages: at most ${FLOW_LIMITS.stages} added stages`);
         // A check sends work back only within its own run of added stages, never into the code pipeline.
         draft.stages.forEach((stage, index) => {
             if (stage.kind !== "check") return;
@@ -169,16 +169,16 @@ export function validateCustomFlowDraft(value: unknown, { main = false }: { main
     } else {
         if (builtins.length) issues.push("stages: built-in stages belong to the UI Build flow");
         if (draft.stages.at(-1)?.kind !== "agent") issues.push("stages: the last stage must be an agent stage");
-        if (draft.stages.length > CUSTOM_FLOW_LIMITS.stages) issues.push(`stages: at most ${CUSTOM_FLOW_LIMITS.stages} stages`);
+        if (draft.stages.length > FLOW_LIMITS.stages) issues.push(`stages: at most ${FLOW_LIMITS.stages} stages`);
     }
-    if (JSON.stringify(draft).length > CUSTOM_FLOW_LIMITS.draft) issues.push(`draft: larger than ${CUSTOM_FLOW_LIMITS.draft} characters`);
-    if (issues.length) throw new CustomFlowValidationError(issues);
+    if (JSON.stringify(draft).length > FLOW_LIMITS.draft) issues.push(`draft: larger than ${FLOW_LIMITS.draft} characters`);
+    if (issues.length) throw new FlowValidationError(issues);
     return draft;
 }
 
 /** A non-blank string within `max`, trimmed. For requests, answers and agent output. */
 export function requireText(value: unknown, field: string, max: number): string {
     const parsed = text(max).safeParse(value);
-    if (!parsed.success) throw new CustomFlowValidationError([`${field}: ${parsed.error.issues[0]?.message ?? "invalid"}`]);
+    if (!parsed.success) throw new FlowValidationError([`${field}: ${parsed.error.issues[0]?.message ?? "invalid"}`]);
     return parsed.data;
 }

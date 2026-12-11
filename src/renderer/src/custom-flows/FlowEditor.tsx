@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useEffectEvent, useRef } from "react";
-import type { CustomFlowDraft, CustomFlowStage } from "#shared/custom-flows.ts";
+import type { FlowDraft, FlowStage } from "#shared/custom-flows.ts";
 import { BUILTIN_STAGES } from "#shared/main-flow.ts";
 import {
     acceptProposal,
@@ -33,7 +33,7 @@ import {
 const KINDS = Object.keys(STAGE_KIND_LABELS) as EditableStageKind[];
 
 /** One line under a stage's title: who does it and how. */
-function stageSummary(stage: CustomFlowStage): string {
+function stageSummary(stage: FlowStage): string {
     switch (stage.kind) {
         case "user": return "You answer";
         case "arena": return `${stage.contestants} compete · ${stage.pick === "user" ? "you pick" : "a judge picks"}`;
@@ -87,7 +87,7 @@ export function FlowEditor({ state, update, ask, dismissSuggestion }: { state: F
     );
 }
 
-function DraftEditor({ state, draft, update }: { state: FlowEditorState; draft: CustomFlowDraft; update: Update }) {
+function DraftEditor({ state, draft, update }: { state: FlowEditorState; draft: FlowDraft; update: Update }) {
     // While the Architect's revision waits for an answer, the strip previews it.
     const previewing = state.proposal?.draft ?? null;
     const shown = previewing ?? draft;
@@ -170,7 +170,7 @@ function Insert({ index, disabled, update }: { index: number; disabled: boolean;
 }
 
 function StageCard({ stage, index, count, change, selected, focused, readOnly, update }: {
-    stage: CustomFlowStage; index: number; count: number; change: StageChange | undefined;
+    stage: FlowStage; index: number; count: number; change: StageChange | undefined;
     selected: boolean; focused: boolean; readOnly: boolean; update: Update;
 }) {
     const you = stage.kind === "user";
@@ -198,7 +198,7 @@ function StageCard({ stage, index, count, change, selected, focused, readOnly, u
     );
 }
 
-function StageDetails({ draft, stage, update }: { draft: CustomFlowDraft; stage: CustomFlowStage; update: Update }) {
+function StageDetails({ draft, stage, update }: { draft: FlowDraft; stage: FlowStage; update: Update }) {
     const earlier = draft.stages.slice(0, draft.stages.findIndex(({ id }) => id === stage.id));
     const has = new Set(stage.inputs.map(inputKey));
     const set = (patch: Parameters<typeof updateStage>[2]) => update((s) => updateStage(s, stage.id, patch));
@@ -280,7 +280,7 @@ function Choice<T extends string | number>({ name, value, options, onChange }: {
 }
 
 /** The fields of the stage's kind. */
-function KindFields({ draft, stage, update }: { draft: CustomFlowDraft; stage: CustomFlowStage; update: Update }) {
+function KindFields({ draft, stage, update }: { draft: FlowDraft; stage: FlowStage; update: Update }) {
     const set = (patch: Parameters<typeof updateStage>[2]) => update((s) => updateStage(s, stage.id, patch));
     switch (stage.kind) {
         case "user":

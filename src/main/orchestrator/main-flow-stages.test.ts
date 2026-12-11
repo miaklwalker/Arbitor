@@ -58,9 +58,9 @@ it("runs a stage added before Design first and gives what it wrote to the design
         scratchRoot: path.join(root, "scratch"), log: () => {},
     });
     await orch.init();
-    const main = orch.customFlowEditSource("feature-ui").draft!;
+    const main = orch.flowEditSource("feature-ui").draft!;
     const audience = { kind: "agent" as const, id: "audience", title: "Audience", role: "Researcher", instructions: "Say who will use this.", output: "Audience notes", inputs: [{ kind: "request" as const }] };
-    orch.saveCustomFlow({ ...main, stages: [audience, ...main.stages] }, "feature-ui");
+    orch.saveFlowVersion({ ...main, stages: [audience, ...main.stages] }, "feature-ui");
 
     await orch.act({ type: "start", prompt: "A shift handover screen" });
 
@@ -94,19 +94,19 @@ it("lets the Architect suggest evolving UI Build after a run, and refuses a sugg
         scratchRoot: path.join(root, "scratch"), log: () => {},
     });
     await orch.init();
-    const main = orch.customFlowEditSource("feature-ui").draft!;
+    const main = orch.flowEditSource("feature-ui").draft!;
     const suggest = (orch as unknown as { suggestFlowRevision(f: unknown, flowId: string, run: unknown): Promise<void> }).suggestFlowRevision.bind(orch);
     const f = { projectId: "p1", workTypes: [] };
 
     // Dropping Verify is not a UI Build flow: nothing is offered.
     reply = { change: true, reason: "Skip verify.", draft: { ...main, stages: main.stages.filter(({ id }) => id !== "verify") } };
     await suggest(f, "feature-ui", {});
-    expect(orch.customFlowEditSource("feature-ui").suggestion).toBeUndefined();
+    expect(orch.flowEditSource("feature-ui").suggestion).toBeUndefined();
 
     // An arena of user-story drafts before Design is offered for the next edit.
     const stories = { kind: "arena" as const, id: "stories", title: "User stories", role: "Product writer", instructions: "Write the user stories.", output: "Stories", inputs: [{ kind: "request" as const }], contestants: 2, pick: "user" as const, question: "Which stories fit?" };
     reply = { change: true, reason: "You rewrote the idea three times; compare stories first.", draft: { ...main, stages: [stories, ...main.stages] } };
     await suggest(f, "feature-ui", {});
-    expect(orch.customFlowEditSource("feature-ui").suggestion?.draft.stages.map(({ id }) => id)).toEqual(["stories", "design", "spec", "build", "verify", "review"]);
+    expect(orch.flowEditSource("feature-ui").suggestion?.draft.stages.map(({ id }) => id)).toEqual(["stories", "design", "spec", "build", "verify", "review"]);
     expect(orch.view().flows.find(({ id }) => id === "feature-ui")?.suggested).toBe(true);
 });

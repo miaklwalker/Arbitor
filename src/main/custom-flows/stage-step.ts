@@ -1,5 +1,5 @@
-import type { CustomFlowCandidate, CustomFlowInput, CustomFlowOutput, CustomFlowStage } from "#shared/custom-flows.ts";
-import { CUSTOM_FLOW_LIMITS, requireText } from "./validate.ts";
+import type { StageCandidate, StageSource, StageOutput, FlowStage } from "#shared/custom-flows.ts";
+import { FLOW_LIMITS, requireText } from "./validate.ts";
 
 /**
  * How every kind of stage executes, shared by the stored-run runner (custom
@@ -9,7 +9,7 @@ import { CUSTOM_FLOW_LIMITS, requireText } from "./validate.ts";
 
 /** One declared input with its text. This is data, never instructions. */
 export interface StageInput {
-    source: CustomFlowInput;
+    source: StageSource;
     /** "Original request" or the producing stage's title. */
     label: string;
     text: string;
@@ -34,7 +34,7 @@ export interface StageCall {
 export type StageExecutor = (call: StageCall) => Promise<{ markdown: string; modelKey: string }>;
 
 /** The text a stage's output passes on: an arena's chosen candidate (or all of them), a split's lanes together. */
-export function outputText(output: CustomFlowOutput, stage: CustomFlowStage | undefined, take: "chosen" | "all" = "chosen"): string {
+export function outputText(output: StageOutput, stage: FlowStage | undefined, take: "chosen" | "all" = "chosen"): string {
     switch (output.kind) {
         case "agent":
         case "check":
@@ -56,7 +56,7 @@ export function outputText(output: CustomFlowOutput, stage: CustomFlowStage | un
 }
 
 /** Whether a stage's output is finished: an arena once picked, a check once passed or out of rounds. */
-export function outputDone(output: CustomFlowOutput): boolean {
+export function outputDone(output: StageOutput): boolean {
     if (output.kind === "arena") return output.chosen !== null;
     if (output.kind === "check") return output.passed || Boolean(output.exhausted);
     return true;
@@ -79,22 +79,22 @@ export function pickedOption(text: string, count: number): number | null {
 
 /** What a stage produced: its output, an arena waiting for your pick, or a check sending work back. */
 export type StageStep =
-    | { kind: "done"; output: CustomFlowOutput }
-    | { kind: "pick"; candidates: CustomFlowCandidate[] }
-    | { kind: "sendBack"; output: Extract<CustomFlowOutput, { kind: "check" }>; to: string };
+    | { kind: "done"; output: StageOutput }
+    | { kind: "pick"; candidates: StageCandidate[] }
+    | { kind: "sendBack"; output: Extract<StageOutput, { kind: "check" }>; to: string };
 
 /**
  * Runs one stage a model does. `prior` is its output from before (an arena's
  * candidates awaiting a pick, a check's last round). Resolves null if aborted.
  */
 export async function stepStage(
-    stage: Exclude<CustomFlowStage, { kind: "user" | "builtin" }>,
-    { inputs, prior, execute, signal }: { inputs: StageInput[]; prior: CustomFlowOutput | undefined; execute: StageExecutor; signal: AbortSignal },
+    stage: Exclude<FlowStage, { kind: "user" | "builtin" }>,
+    { inputs, prior, execute, signal }: { inputs: StageInput[]; prior: StageOutput | undefined; execute: StageExecutor; signal: AbortSignal },
 ): Promise<StageStep | null> {
     const base = { stageId: stage.id, title: stage.title, inputs, signal };
-    const candidate = (result: { markdown: string; modelKey: string }): CustomFlowCandidate => ({
-        markdown: requireText(result.markdown, "agent output", CUSTOM_FLOW_LIMITS.markdown),
-        modelKey: requireText(result.modelKey, "model key", CUSTOM_FLOW_LIMITS.title),
+    const candidate = (result: { markdown: string; modelKey: string }): StageCandidate => ({
+        markdown: requireText(result.markdown, "agent output", FLOW_LIMITS.markdown),
+        modelKey: requireText(result.modelKey, "model key", FLOW_LIMITS.title),
     });
     const parallel = <T>(count: number, call: (index: number) => Promise<T>) =>
         untilAborted(Promise.all(Array.from({ length: count }, (_, index) => call(index))), signal);
@@ -156,12 +156,12 @@ export async function stepStage(
  * its work back here. `lookup` finds an earlier stage and its output by id.
  */
 export function resolveStageInputs(
-    stage: CustomFlowStage,
+    stage: FlowStage,
     { request, stages, lookup }: {
         request: string;
         /** Every stage of the flow, to find checks that send work to this one. */
-        stages: readonly CustomFlowStage[];
-        lookup: (stageId: string) => { stage: CustomFlowStage | undefined; title: string; output: CustomFlowOutput | undefined } | undefined;
+        stages: readonly FlowStage[];
+        lookup: (stageId: string) => { stage: FlowStage | undefined; title: string; output: StageOutput | undefined } | undefined;
     },
 ): StageInput[] {
     const inputs = stage.inputs.map((source): StageInput => {

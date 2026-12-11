@@ -2,11 +2,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { CustomFlowDraft } from "#shared/custom-flows.ts";
+import type { FlowDraft } from "#shared/custom-flows.ts";
 import { openDb } from "../db/client.ts";
-import { type CustomFlowAgentCall, type CustomFlowAgentExecutor, createCustomFlowRunner, createCustomFlowStore, finalMarkdown } from "./index.ts";
+import { type CustomFlowAgentCall, type CustomFlowAgentExecutor, createCustomFlowRunner, createFlowStore, finalMarkdown } from "./index.ts";
+import { asker } from "./test-asker.ts";
 
-const websiteCopy: CustomFlowDraft = {
+const websiteCopy: FlowDraft = {
     name: "Website body copy",
     description: "Brief, draft, your feedback, then a polished page.",
     stages: [
@@ -37,7 +38,7 @@ async function tempFile() {
     return path.join(dir, "arbiter.sqlite");
 }
 
-const open = (file: string) => createCustomFlowStore(openDb(file, path.resolve("drizzle")));
+const open = (file: string) => createFlowStore(openDb(file, path.resolve("drizzle")));
 
 describe("website copy flow", () => {
     it("runs end to end and resumes after feedback without repeating completed stages", async () => {
@@ -48,45 +49,43 @@ describe("website copy flow", () => {
         expect(version.flowId).toMatch(/^custom:/);
         expect(store.listRuns()).toEqual([]);
 
-        const runner = createCustomFlowRunner({ store, execute: first.execute });
-        const waiting = await runner.start({ flowId: version.flowId, request: "Copy for a bakery site" });
-        expect(waiting.state).toMatchObject({ kind: "waiting", stageId: "feedback" });
+        const questions = asker();
+        const runner = createCustomFlowRunner({ store, execute: first.execute, ask: questions.ask });
+        const started = runner.start({ flowId: version.flowId, request: "Copy for a bakery site" });
+        const question = await questions.until(1);
         expect(first.calls.map((c) => c.stageId)).toEqual(["brief", "draft"]);
         expect(first.calls[0]!.inputs).toEqual([{ source: { kind: "request" }, label: "Original request", text: "Copy for a bakery site" }]);
         expect(first.calls[1]!.inputs.map((i) => i.text)).toEqual(["Copy for a bakery site", "# brief"]);
-        const prompt = runner.prompt(waiting.id)!;
-        expect(prompt).toMatchObject({ question: "What should change?", inputs: [{ label: "First draft", text: "# draft" }] });
+        expect(question).toMatchObject({ question: "What should change?", inputs: [{ label: "First draft", text: "# draft" }] });
         // A newer version must not change what this run does.
         store.approve({ ...websiteCopy, stages: [{ ...websiteCopy.stages[0]!, instructions: "Something else" }] }, { flowId: version.flowId });
 
-        // Restart: a new database handle, store, runner and agent.
+        // Quit while it waits: the question is withdrawn and the run stays on the feedback stage.
+        runner.dispose();
+        const waiting = await started;
+        expect(waiting.state).toEqual({ kind: "running", stageId: "feedback" });
+
+        // Restart: a new database handle, store, runner and agent. It asks again; nothing finished runs twice.
         const second = agent();
         const reopened = open(file);
-        const restarted = createCustomFlowRunner({ store: reopened, execute: second.execute });
+        const again = asker();
+        const restarted = createCustomFlowRunner({ store: reopened, execute: second.execute, ask: again.ask });
         expect(reopened.getRun(waiting.id)).toEqual(waiting);
-        expect(restarted.prompt(waiting.id)).toEqual(prompt);
-        expect(await restarted.resume(waiting.id)).toEqual(waiting);
-
-        const stale = await restarted.answer(waiting.id, "not-the-prompt", "Ignore me");
-        expect(stale).toEqual({ accepted: false, run: waiting });
-        await expect(restarted.answer(waiting.id, prompt.promptId, "   ")).rejects.toThrow("blank");
-        expect(reopened.getRun(waiting.id)).toEqual(waiting);
+        const resumed = restarted.resume(waiting.id);
+        const asked = await again.until(1);
+        expect({ question: asked.question, inputs: asked.inputs }).toEqual({ question: question.question, inputs: question.inputs });
         expect(second.calls).toEqual([]);
 
-        const [one, two] = await Promise.all([
-            restarted.answer(waiting.id, prompt.promptId, "Warmer, please"),
-            restarted.answer(waiting.id, prompt.promptId, "Colder, please"),
-        ]);
-        expect([one.accepted, two.accepted]).toEqual([true, false]);
+        asked.answer("Warmer, please");
+        const done = await resumed;
         expect(second.calls.map((c) => c.stageId)).toEqual(["polish"]);
         expect(second.calls[0]!.instructions).toBe("Revise using the feedback.");
         expect(second.calls[0]!.inputs.map((i) => i.text)).toEqual(["# draft", "Warmer, please"]);
 
-        const done = open(file).getRun(waiting.id)!;
+        expect(open(file).getRun(waiting.id)).toEqual(done);
         expect(done.state).toEqual({ kind: "completed", finalStageId: "polish" });
         expect(done.outputs.feedback).toEqual({ kind: "user", answer: "Warmer, please" });
         expect(finalMarkdown(done)).toBe("# polish");
-        expect((await restarted.answer(done.id, prompt.promptId, "Again")).accepted).toBe(false);
         expect(await restarted.resume(done.id)).toEqual(done);
         expect(second.calls).toHaveLength(1);
     });

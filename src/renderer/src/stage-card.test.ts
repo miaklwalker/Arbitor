@@ -5,14 +5,18 @@ import { stageCard } from "./stage-card.ts";
 
 const models = MODELS.map(({ key, provider }) => ({ key, provider }));
 const base = {
-    models, stageConfigs: DEFAULT_STAGE_CONFIGS, workerModels: { build: ["Opus"], test: ["Opus"] }, workflowSteps: [],
+    models, stageConfigs: DEFAULT_STAGE_CONFIGS, workerModels: { build: ["Opus"], test: ["Opus"] }, workflowSteps: [], designModelLimit: null,
     selectedFlowId: "custom:notes", flows: [
-        { id: "feature-ui", label: "UI Build", description: "", stageModelPools: { audience: ["Opus"] } },
-        { id: "custom:notes", label: "Notes", description: "", stageModelPools: { ideas: ["Opus", "Hydrogen"], pick: [] } },
+        {
+            id: "feature-ui", label: "UI Build", description: "", stageModelPools: {
+                design: DEFAULT_STAGE_CONFIGS.design, spec: ["Hydrogen"], "build:build": ["Sonnet"], "build:test": ["Hydrogen", "GPT-6.2 Sol"], verify: ["Opus"], audience: ["Opus"],
+            },
+        },
+        { id: "custom:notes", label: "Notes", description: "", stageModelPools: { ideas: ["Opus", "Hydrogen"] } },
     ],
 } as unknown as ViewState;
 
-it("describes a UI Build stage and a flow stage the same way, so one card draws both", () => {
+it("describes a UI Build stage and a flow stage by the same rules, so one card draws both", () => {
     const design = stageCard(base, "design")!;
     const view = { ...base, flowGraph: { key: "r", title: "Notes", completedIds: [], stages: [
         { id: "custom-flow:ideas", title: "Ideas", kind: "arena", models: ["Opus", "Hydrogen"], contestants: 2, detail: "Two models compete." },
@@ -20,16 +24,31 @@ it("describes a UI Build stage and a flow stage the same way, so one card draws 
     ] } } as ViewState;
     const arena = stageCard(view, "custom-flow:ideas")!;
     expect(Object.keys(design).sort()).toEqual(Object.keys(arena).sort());
-    expect(design).toMatchObject({ title: "Design", pools: [{ models: DEFAULT_STAGE_CONFIGS.design }], settings: [{ label: "Max models per arena" }] });
-    expect(arena).toMatchObject({ title: "Ideas", badge: "2 models, one per contestant", description: "Two models compete.", pools: [{ models: ["Opus", "Hydrogen"] }] });
-    expect(arena.pools[0]!.set(["Opus"])).toEqual({ type: "setCustomStageModels", flowId: "custom:notes", stageId: "ideas", models: ["Opus"] });
+    // Both are arenas: a pool of any model, a contestants setting, the same routing note.
+    expect(design).toMatchObject({ title: "Design", badge: "3 models, one per contestant", pools: [{ models: DEFAULT_STAGE_CONFIGS.design }], settings: [{ label: "Contestants", value: "all" }] });
+    expect(arena).toMatchObject({ title: "Ideas", badge: "2 models, one per contestant", description: "Two models compete.", pools: [{ models: ["Opus", "Hydrogen"] }], settings: [{ label: "Contestants", value: "2" }] });
+    expect(design.notes).toEqual(arena.notes);
+    expect(arena.pools[0]!.choices).toEqual(models);
+    expect(design.pools[0]!.choices).toEqual(models);
+    expect(design.pools[0]!.set(["Opus"])).toEqual({ type: "setStageModels", flowId: "feature-ui", stageId: "design", models: ["Opus"] });
+    expect(arena.pools[0]!.set(["Opus"])).toEqual({ type: "setStageModels", flowId: "custom:notes", stageId: "ideas", models: ["Opus"] });
+    expect(design.settings[0]!.set("2")).toEqual({ type: "setArenaSize", flowId: "feature-ui", stageId: "design", size: 2 });
+    expect(arena.settings[0]!.set("3")).toEqual({ type: "setArenaSize", flowId: "custom:notes", stageId: "ideas", size: 3 });
     expect(stageCard(view, "custom-flow:pick")).toMatchObject({ badge: "You answer", pools: [] });
-    // Build & Test has two pools; every pool saves through its own action.
-    expect(stageCard(base, "parallel")!.pools.map(({ label, set }) => [label, set(["Opus"]).type])).toEqual([["Build models", "setWorkerModels"], ["Test models", "setWorkerModels"]]);
+    expect(stageCard(base, "review")).toMatchObject({ badge: "You answer", pools: [] });
+});
+
+it("gives Build & Test one pool per lane, saved through the same action as every pool", () => {
+    const card = stageCard(base, "parallel")!;
+    expect(card.pools.map(({ label, models, set }) => [label, models, set(["Opus"])])).toEqual([
+        ["Build models", ["Sonnet"], { type: "setStageModels", flowId: "feature-ui", stageId: "build:build", models: ["Opus"] }],
+        ["Test models", ["Hydrogen", "GPT-6.2 Sol"], { type: "setStageModels", flowId: "feature-ui", stageId: "build:test", models: ["Opus"] }],
+    ]);
 });
 
 it("gives a stage added to UI Build a card on UI Build's canvas, saving to UI Build", () => {
     const view = { ...base, mainFlowGraph: { key: "f", title: "UI Build", completedIds: [], stages: [{ id: "custom-flow:audience", title: "Audience", kind: "agent", models: ["Opus"] }] } } as ViewState;
+    expect(stageCard(view, "custom-flow:audience")).toMatchObject({ badge: "Pinned to Opus" });
     expect(stageCard(view, "custom-flow:audience")!.pools[0]!.set(["Opus"])).toMatchObject({ flowId: "feature-ui", stageId: "audience" });
     expect(stageCard(view, "custom-flow:missing")).toBeNull();
 });

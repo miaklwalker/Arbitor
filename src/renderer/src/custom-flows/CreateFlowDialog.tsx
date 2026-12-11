@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type {
     CustomFlowAuthoring,
-    CustomFlowDraft,
-    CustomFlowStage,
-    CustomFlowVersion,
+    FlowDraft,
+    FlowStage,
+    FlowVersion,
 } from "#shared/custom-flows.ts";
 import {
     type AuthoringState,
@@ -18,7 +18,7 @@ export interface CreateFlowDialogProps {
     authoring: CustomFlowAuthoring;
     close: () => void;
     suspended?: boolean;
-    onApproved: (version: CustomFlowVersion) => void;
+    onApproved: (version: FlowVersion) => void;
 }
 
 const quietBtn = "rounded-full quiet-box px-3.5 py-1.5 text-xs font-mono disabled:opacity-40 disabled:cursor-not-allowed";
@@ -223,7 +223,7 @@ export function FlowDraftPreview({
     controller,
 }: {
     state: AuthoringState;
-    draft: CustomFlowDraft;
+    draft: FlowDraft;
     busy: boolean;
     controller: ReturnType<typeof createFlowAuthoringController>;
 }) {
@@ -312,7 +312,7 @@ export function FlowStageCard({
     inputTitles,
 }: {
     index: number;
-    stage: CustomFlowStage;
+    stage: FlowStage;
     inputTitles: readonly string[];
 }) {
     const isUser = stage.kind === "user";
