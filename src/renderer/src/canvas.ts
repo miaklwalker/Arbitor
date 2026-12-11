@@ -287,7 +287,8 @@ export class StageCanvas {
         this.nodes.forEach((n) => { n.current = false; });
         // A flow light names stages; it travels between the models that did them.
         const pairs = stagePairs.flatMap(({ from, to }) => {
-            const sources = this.litColumnNodes(from);
+            const feeds = this.columns.find((column) => column.id === from)?.feeds;
+            const sources = this.litColumnNodes(from).filter((node) => !feeds || feeds.includes(node.id));
             const targets = this.litColumnNodes(to);
             if (!sources.length || !targets.length) return [{ from, to }];
             return sources.flatMap((a) => targets.map((b) => ({ from: a.id, to: b.id })));

@@ -1514,9 +1514,9 @@ export class Orchestrator {
                     const stage = stages.find((item) => item.id === id);
                     this.activeAddedStage = { featureId: f.id, stageId: id };
                     const column = flowStageNodeId(id);
+                    this.working(`${draft.name} · ${stage?.title ?? "stage"}`);
                     if (column !== lastColumn) this.d.emitFlow({ kind: "light", pairs: [{ from: lastColumn, to: column }] });
                     lastColumn = column;
-                    this.working(`${draft.name} · ${stage?.title ?? "stage"}`);
                 },
                 onOutput: (id, output) => {
                     if (output) this.learnFromStage(f, flowId, draft.stages.find((stage) => stage.id === id), output);

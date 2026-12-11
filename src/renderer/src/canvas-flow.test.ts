@@ -150,3 +150,25 @@ it("draws every model in an arena's pool while lighting only the competing conte
     expect(flow.reached).not.toContain("custom-flow:split#0@Hydrogen");
     expect(flow.reached).toContain("custom-flow:split#1@Opus");
 });
+
+it('animates the selected arena contestant into each active split lane', () => {
+    const flow = flowOnly({
+        key: 'copy', title: 'Copy', completedIds: ['custom-flow:arena'], currentId: 'custom-flow:split', currentState: 'running',
+        slotModels: { 'custom-flow:arena': ['Opus', 'Sonnet', 'Hydrogen'], 'custom-flow:split': ['Sonnet', 'Opus'] },
+        chosen: { 'custom-flow:arena': 1 },
+        stages: [
+            { id: 'custom-flow:arena', title: 'Arena', kind: 'arena', contestants: 3, models: ['Opus', 'Sonnet', 'Hydrogen'] },
+            { id: 'custom-flow:split', title: 'Critique', kind: 'split', lanes: [{ id: 'a', title: 'A', models: ['Sonnet'] }, { id: 'b', title: 'B', models: ['Opus'] }] },
+        ],
+    });
+    withCanvas((canvas) => {
+        canvas.setFlow(flow);
+        canvas.sendLight([{ from: 'custom-flow:arena', to: 'custom-flow:split' }]);
+        const active = (canvas as unknown as { activeLights: Array<{ edge: { from: string; to: string } }>; pendingLights: unknown[] });
+        expect(active.activeLights.map(({ edge }) => [edge.from, edge.to])).toEqual([
+            ['custom-flow:arena@Sonnet', 'custom-flow:split#0@Sonnet'],
+            ['custom-flow:arena@Sonnet', 'custom-flow:split#1@Opus'],
+        ]);
+        expect(active.pendingLights).toHaveLength(0);
+    });
+});
