@@ -5,6 +5,7 @@ let subCounter = 0;
 
 const bridge: ArbiterBridge = {
     getState: () => ipcRenderer.invoke(IPC.getState),
+    readQuota: (provider) => ipcRenderer.invoke(IPC.readQuota, provider),
     act: (action) => ipcRenderer.invoke(IPC.act, action),
     onState(listener) {
         const handler = (_e: unknown, state: Parameters<typeof listener>[0]) => listener(state);

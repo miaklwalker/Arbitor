@@ -1,3 +1,4 @@
+import { QuotaWorkspace } from "./quota-workspace.tsx";
 import { Fragment, type PointerEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { CustomFlowAuthoring } from "#shared/custom-flows.ts";
 import type { HistoryWindow } from "#shared/history.ts";
@@ -288,6 +289,7 @@ export function App() {
     // A pipeline stage key, or a custom flow stage's column id (custom-flow:<id>).
     const [editingStageKey, setEditingStageKey] = useState<string | null>(null);
     const [peeking, setPeeking] = useState(false);
+    const [quotaOpen, setQuotaOpen] = useState(false);
     const [historyOpen, setHistoryOpen] = useState(false);
     const [historyFocus, setHistoryFocus] = useState<{ view?: "usage" | "runs" | "fit"; days?: HistoryWindow | undefined; runId?: string } | null>(null);
     const [lovedOpen, setLovedOpen] = useState(false);
@@ -881,6 +883,7 @@ export function App() {
                         <div className={LIBRARY_ZONE_CLASS}>
                             <div className={ZONE_LABEL_CLASS}>Library</div>
                             <div className={CLUSTER_CLASS}>
+                                <button type="button" aria-pressed={quotaOpen} onClick={() => setQuotaOpen(open => !open)} className={`${TOOL_CLASS} ${quotaOpen ? TOOL_ACTIVE_CLASS : ""}`}>Usage &amp; quota</button>
                                 <button type="button" onClick={() => { setLovedOpen(false); setCapturing(true); }} className={TOOL_CLASS}>Save idea</button>
                                 <button
                                     type="button"
@@ -1018,6 +1021,7 @@ export function App() {
                         dismissSuggestion={() => { if (flowEdit.flowId) act({ type: "customFlow.dismissSuggestion", flowId: flowEdit.flowId }); }} />
                         : <main className="dot-field absolute inset-0 z-[25] grid place-items-center bg-[var(--background)] text-sm text-[var(--muted-foreground)]" role="status">Loading flow…</main>
                 ) : null}
+                {!onboarding && <QuotaWorkspace open={quotaOpen} providers={[...new Set(view.models.map(model => model.provider))]} close={() => setQuotaOpen(false)} />}
                 {lovedOpen && !interrupt && !onboarding ? (
                     <LovedView
                         query={searchQuery}
@@ -1032,7 +1036,7 @@ export function App() {
             {/* Gently Darkened Full-Screen Centered Modal Overlay */}
             {/* biome-ignore lint/a11y/useKeyWithClickEvents: v16 backdrop click peeks at the canvas */}
             <div
-                inert={flowEdit !== null || lovedOpen}
+                inert={flowEdit !== null || lovedOpen || quotaOpen}
                 className={`fixed inset-0 z-20 modal-scrim flex items-center justify-center p-4 sm:p-6 overflow-y-auto ${overlayHidden ? "scrim-hidden" : ""}`}
                 onClick={(e) => {
                     if (e.target === e.currentTarget) togglePeek();

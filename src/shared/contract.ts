@@ -1,3 +1,4 @@
+import type { ProviderQuota } from "./quota.ts";
 import type { FlowCanvasView, FlowOption } from "./flows.ts";
 import type { CustomFlowAuthoring, FlowDraft, FlowVersion, FlowArchitectReply, FlowArchitectTurn, FlowEditSource, FlowQuestionCard } from "./custom-flows.ts";
 import type { FeatureRunSummary, HistoryOverview, HistoryWindow, RunReplay } from "./history.ts";
@@ -417,6 +418,7 @@ export type Action =
 /** The bridge the preload script exposes as `window.arbiter`. */
 export interface ArbiterBridge {
     getState(): Promise<ViewState>;
+    readQuota(provider: "openai" | "claude-code"): Promise<ProviderQuota>;
     act(action: Action): Promise<void>;
     onState(listener: (state: ViewState) => void): () => void;
     onFlow(listener: (event: FlowEvent) => void): () => void;
@@ -454,6 +456,7 @@ export interface RunSummary {
 
 export const IPC = {
     getState: "arbiter:get-state",
+    readQuota: "arbiter:read-quota",
     act: "arbiter:act",
     state: "arbiter:state",
     flow: "arbiter:flow",
