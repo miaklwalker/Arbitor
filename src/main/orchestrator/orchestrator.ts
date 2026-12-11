@@ -1610,7 +1610,7 @@ export class Orchestrator {
                         prompt: `${prompt.prompt}\nAccepted additional work types (key: description):\n${custom.map(({ key, description }) => `${key}: ${description}`).join("\n")}`,
                     } : {}),
                     schema: custom.length ? z.object({ workTypes: z.array(z.string().refine((key) => accepted.has(key))) }) : classifier.schema,
-                    signal, writeScope: { patterns: [], outside: "deny" },
+                    signal, textOnly: true, writeScope: { patterns: [], outside: "deny" },
                 });
                 this.recordBackgroundUsage(f, "workType", model, result);
                 workTypes = [...new Set(result.data.workTypes)];
@@ -2690,7 +2690,7 @@ export class Orchestrator {
                     featureId: f.id, role: `workflow-advisory:${step.id}`, label: `${modelKey} · ${step.title}`, modelKey, cwd,
                     system: "Perform the configured advisory review using only the supplied material. Keep findings within the given focus. Do not use tools, explore the repo, modify files, run tests, or issue a correctness verdict.",
                     prompt: `Review focus: ${step.instructions}\n\nSpec:\n${f.spec ?? ""}\n\nPatch:\n${patch.slice(0, 30_000)}`,
-                    writeScope: { patterns: [], outside: "deny" }, signal,
+                    writeScope: { patterns: [], outside: "deny" }, textOnly: true, signal,
                 });
                 this.recordBackgroundUsage(f, "advisory", modelKey, result);
                 if (signal.aborted) return;
@@ -2925,7 +2925,7 @@ export class Orchestrator {
             const result = await this.d.runtime.run({
                 featureId: f.id, role, label: `${modelKey} · ${role}`, modelKey,
                 cwd: await this.scratch(f, role), ...prompt, schema, signal,
-                writeScope: { patterns: [], outside: "deny" },
+                textOnly: true, writeScope: { patterns: [], outside: "deny" },
             });
             this.recordBackgroundUsage(f, metaRole, modelKey, result);
             return signal.aborted ? undefined : result.data;

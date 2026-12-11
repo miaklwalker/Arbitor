@@ -54,6 +54,9 @@ function harness({ enableEvolution = false, failing = [] as string[] } = {}) {
     const runtime = {
         run: async (call: AgentCall<any>) => {
             const { role } = call;
+            if (role === "work-type" || role === "taste-review" || role === "review-choices" || role === "distill-taste" || role.startsWith("workflow-advisory:")) {
+                expect(call.textOnly).toBe(true);
+            }
             if (failing.includes(role)) throw new Error(`${role} is down`);
             const reply = (data: unknown, usage = { inputTokens: 1000, outputTokens: 100 }) =>
                 ({ data, text: "ok", sessionId: `${role}-s`, threadId: `thread-${role}`, usage });

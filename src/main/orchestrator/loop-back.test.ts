@@ -29,7 +29,7 @@ it("routes feedback across stages and runs another revision in the same feature"
     } };
 
     const runtime = {
-        async run({ role, prompt, system, cwd, modelKey }: { role: string; prompt: string; system: string; cwd: string; modelKey: string }) {
+        async run({ role, prompt, system, cwd, modelKey, textOnly }: { role: string; prompt: string; system: string; cwd: string; modelKey: string; textOnly?: boolean }) {
             calls.push({ role, prompt, system, modelKey });
             if (role.startsWith("workflow-advisory:")) return { text: "The implementation is consistent." };
             if (role === "taste-review") return { data: { summary: "The names fit the codebase.", findings: [] } };
@@ -41,6 +41,7 @@ it("routes feedback across stages and runs another revision in the same feature"
                 ] : [] } };
             }
             if (role === "workflow-suggestion") {
+                expect(textOnly).toBe(true);
                 const evidence = db.select().from(t.decisions).all().find(({ id, kind }) => kind === "send-back" && prompt.includes(id));
                 return { data: { candidate: evidence ? {
                     title: "Review keyboard access", summary: "Check keyboard navigation.", kind: "workflow",
