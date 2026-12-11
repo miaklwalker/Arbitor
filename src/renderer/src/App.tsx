@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, type PointerEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { CustomFlowAuthoring } from "#shared/custom-flows.ts";
 import type { HistoryWindow } from "#shared/history.ts";
 import type { Action, StageKey, ViewState } from "#shared/contract.ts";
@@ -40,8 +40,7 @@ import {
 } from "./header-layout.ts";
 import { buildHeaderRail, type RailAction, type RailMode, type RailStep, type RailStepState } from "./header-rail.ts";
 
-import { ModelGroups } from "./stage-details.tsx";
-import { stageCard, type StageCardModel } from "./stage-card.ts";
+import { addModel, cutCountFromPointer, effectiveContestants, pinModel, removeModel, stageCard, type StageCardModel, type StageCardPool, stepContestants } from "./stage-card.ts";
 
 // The dev renderer can reload while the existing Electron window keeps its old preload.
 const flowAuthoring: CustomFlowAuthoring = {
@@ -1010,7 +1009,7 @@ export function App() {
                 ) : null}
                 {(() => {
                     const card = editingStageKey ? stageCard(view, editingStageKey) : null;
-                    return card ? <StageDetailsCard card={card} act={act} close={() => setEditingStageKey(null)} /> : null;
+                    return card ? <StageDetailsCard key={editingStageKey} card={card} act={(action) => window.arbiter.act(action)} close={() => setEditingStageKey(null)} /> : null;
                 })()}
                 {flowEditOpen && !interrupt && !onboarding ? (
                     flowEdit ? <FlowEditor state={flowEdit} update={updateFlowEdit} ask={askFlowArchitect}
@@ -1085,67 +1084,173 @@ export function App() {
 }
 
 /** The card a canvas stage header opens, for any stage of any flow: drawn from its `StageCardModel`. */
-function StageDetailsCard({ card, act, close }: { card: StageCardModel; act: (a: Action) => void; close: () => void }) {
+function StageDetailsCard({ card, act, close }: { card: StageCardModel; act: (a: Action) => Promise<unknown>; close: () => void }) {
+    const { arena } = card;
+    // The count under a dragged cut line, before it is saved.
+    const [draft, setDraft] = useState<number | null>(null);
+    const stopDrag = useRef<(() => void) | null>(null);
+    useEffect(() => () => stopDrag.current?.(), []);
+
+    const poolSize = card.pools[0]?.models.length ?? 0;
+    const most = Math.min(poolSize, arena?.cap ?? poolSize);
+    const count = draft ?? arena?.count ?? 0;
+    const whole = draft === null && (arena?.whole ?? false);
+
+    const step = (delta: number) => {
+        if (arena) void act(arena.set(stepContestants(count, delta, most, arena.min)));
+    };
+    const changePool = (pool: StageCardPool, next: string[]) => {
+        void act(pool.set(next));
+        // A fixed count stays where the cut line is, and never exceeds the pool.
+        if (arena && !arena.whole) void act(arena.set(effectiveContestants(count, false, next.length, arena.min)));
+    };
+    const pin = (pool: StageCardPool, model: string) => {
+        void act(pool.set(pinModel(model)));
+        if (arena) void act(arena.set(arena.min));
+    };
+    const drag = (event: PointerEvent<HTMLElement>) => {
+        if (!arena || event.button !== 0) return;
+        event.preventDefault();
+        const lane = event.currentTarget.closest("[data-lane]");
+        if (!lane) return;
+        stopDrag.current?.();
+        const start = count;
+        let latest = start;
+        const move = (moved: globalThis.PointerEvent) => {
+            const middles = Array.from(lane.querySelectorAll("[data-row]"), (row) => {
+                const box = row.getBoundingClientRect();
+                return box.top + box.height / 2;
+            });
+            const next = Math.min(most, cutCountFromPointer(middles, moved.clientY, arena.min));
+            if (next === latest) return;
+            latest = next;
+            setDraft(next);
+        };
+        const stop = () => {
+            window.removeEventListener("pointermove", move);
+            window.removeEventListener("pointerup", release);
+            window.removeEventListener("pointercancel", cancel);
+            stopDrag.current = null;
+        };
+        const release = () => {
+            stop();
+            // A press that never crossed a row changes nothing.
+            if (latest === start) setDraft(null);
+            else void act(arena.set(latest)).finally(() => setDraft(null));
+        };
+        const cancel = () => {
+            stop();
+            setDraft(null);
+        };
+        stopDrag.current = stop;
+        window.addEventListener("pointermove", move);
+        window.addEventListener("pointerup", release);
+        window.addEventListener("pointercancel", cancel);
+    };
+
+    const stepper = "quiet-box size-7 rounded-lg disabled:opacity-40";
+    const rowAction = "quiet-box rounded-md w-7 py-0.5 text-[var(--muted-foreground)] hover:text-[var(--foreground)] disabled:opacity-35";
     return (
-        <section className="absolute top-11 left-1/2 -translate-x-1/2 w-full max-w-lg max-h-[60vh] overflow-y-auto rounded-2xl modal-card px-4 py-3 text-xs space-y-3 z-20" aria-label="Stage details">
-            <div className="flex items-center justify-between font-mono">
-                <div className="flex flex-wrap items-center gap-x-2">
-                    <h2 className="font-semibold">{card.title}</h2>
-                    {card.badge && <span className="text-[var(--muted-foreground)]">{card.badge}</span>}
+        <section className="absolute top-11 left-1/2 -translate-x-1/2 w-full max-w-lg max-h-[60vh] overflow-y-auto rounded-2xl modal-card text-xs divide-y divide-current/15 z-20" aria-label="Stage details">
+            <header className="px-4 py-3 space-y-2">
+                <div className="flex items-start justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-base font-semibold">{card.title}</h2>
+                        <span className="quiet-box rounded-full px-2 font-mono text-[11px] text-[var(--muted-foreground)]">{card.kind}</span>
+                    </div>
+                    <button type="button" onClick={close} aria-label="Close stage details" className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">✕</button>
                 </div>
-                <button type="button" onClick={close} aria-label="Close stage details" className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">✕</button>
-            </div>
-            <p className="text-[var(--muted-foreground)] whitespace-pre-wrap">{card.description}</p>
-            {card.settings.map((setting) => (
-                <label key={setting.label} className="flex items-center justify-between gap-3">
-                    <span>{setting.label}</span>
-                    <select className="quiet-box rounded-md px-2 py-1" value={setting.value} onChange={(event) => act(setting.set(event.currentTarget.value))}>
-                        {setting.options.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
-                    </select>
-                </label>
-            ))}
-            {card.notes.map((note) => <p key={note} className="rounded-lg quiet-box px-3 py-2 text-[var(--muted-foreground)]">{note}</p>)}
-            {card.pools.map((pool, index) => (
-                <section key={pool.label ?? index} className={pool.label ? "space-y-2 border-t border-current/15 pt-3" : "space-y-2"}>
-                    {pool.label && <h3 className="font-semibold">{pool.label}</h3>}
-                    <StageModelPicker choices={pool.choices} models={pool.models} set={(models) => act(pool.set(models))} />
+                <p className="whitespace-pre-wrap">{card.description}</p>
+                <div className="flex flex-wrap items-center gap-1.5 text-[var(--muted-foreground)]">
+                    <span>Takes</span>
+                    <b className="quiet-box rounded-md px-2 py-0.5 font-medium text-[var(--foreground)]">{card.takes}</b>
+                    <span>→</span>
+                    <span>hands on</span>
+                    <b className="quiet-box rounded-md px-2 py-0.5 font-medium text-[var(--foreground)]">{card.handsOn}</b>
+                </div>
+            </header>
+
+            {arena && (
+                <div className="flex items-center gap-2.5 px-4 py-3">
+                    <button type="button" aria-label="Fewer contestants" className={stepper} disabled={!whole && stepContestants(count, -1, most, arena.min) === count} onClick={() => step(-1)}>−</button>
+                    <output className="min-w-8 text-center font-mono text-3xl font-semibold tabular-nums">{count}</output>
+                    <button type="button" aria-label="More contestants" className={stepper} disabled={!whole && stepContestants(count, 1, most, arena.min) === count} onClick={() => step(1)}>+</button>
+                    <div>
+                        <div className="font-semibold">contestants</div>
+                        <div className="text-[var(--muted-foreground)]">top {count} of {poolSize} in the pool</div>
+                    </div>
+                    <button
+                        type="button"
+                        aria-pressed={whole}
+                        disabled={arena.cap !== undefined}
+                        title={arena.cap === undefined ? undefined : `This arena runs a fixed ${arena.min}–${arena.cap} contestants`}
+                        className={`ml-auto quiet-box rounded-full px-3 py-1 disabled:opacity-40 ${whole ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}
+                        onClick={() => void act(arena.set(whole ? count : null))}
+                    >
+                        Whole pool
+                    </button>
+                </div>
+            )}
+
+            {card.pools.map((pool) => (
+                <section key={pool.label} data-lane className="px-4 py-3">
+                    <div className="mb-1 flex justify-between gap-3">
+                        <h3 className="font-semibold">{pool.label}</h3>
+                        <span className="text-[var(--muted-foreground)]">routing rank · win rate</span>
+                    </div>
+                    {pool.rows.map(({ model, provider, winRate }, index) => {
+                        const without = removeModel(pool.models, model);
+                        return (
+                            <Fragment key={model}>
+                                <div data-row className={`grid grid-cols-[1.25rem_minmax(0,1fr)_5.5rem_2.25rem_auto] items-center gap-2 rounded-lg px-1.5 py-1.5 hover:bg-current/5 ${arena && index >= count ? "opacity-55" : ""}`}>
+                                    <span className="font-mono text-[11px] text-[var(--muted-foreground)]">{index + 1}</span>
+                                    <span className="truncate">
+                                        <b>{model}</b>
+                                        <small className="ml-1.5 text-[var(--muted-foreground)]">{provider}</small>
+                                    </span>
+                                    <span className="h-1 rounded-full bg-current/15" aria-hidden="true">
+                                        <span className="block h-1 rounded-full bg-[var(--foreground)]" style={{ width: `${winRate}%` }} />
+                                    </span>
+                                    <span className="text-right font-mono text-[11px] text-[var(--muted-foreground)]">{winRate}%</span>
+                                    <span className="flex gap-1">
+                                        <button type="button" title="Use only this model" aria-label={`Use only ${model}`} className={rowAction} disabled={pool.allows?.(pinModel(model)) === false} onClick={() => pin(pool, model)}>◎</button>
+                                        <button type="button" title="Remove from pool" aria-label={`Remove ${model}`} className={rowAction} disabled={without === pool.models || pool.allows?.(without) === false} onClick={() => changePool(pool, without)}>✕</button>
+                                    </span>
+                                </div>
+                                {arena && index === count - 1 && (
+                                    <button
+                                        type="button"
+                                        aria-label={`Cut line: top ${count} compete. Drag, or use the up and down arrows.`}
+                                        className="flex w-full touch-none select-none cursor-ns-resize items-center gap-2 py-1 font-mono text-[11px] text-sky-500 before:h-px before:flex-1 before:bg-current after:h-px after:flex-1 after:bg-current"
+                                        onPointerDown={drag}
+                                        onKeyDown={(event) => {
+                                            if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+                                            event.preventDefault();
+                                            step(event.key === "ArrowUp" ? -1 : 1);
+                                        }}
+                                    >
+                                        <span className="rounded-full border border-current/40 px-2.5">⇅ compete above · bench below</span>
+                                    </button>
+                                )}
+                            </Fragment>
+                        );
+                    })}
+                    {pool.add.length > 0 && (
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-dashed border-current/20 pt-2 text-[var(--muted-foreground)]">
+                            <span>Add</span>
+                            {pool.add.map(({ model, winRate }) => (
+                                <button key={model} type="button" className="rounded-full border border-dashed border-current/40 px-2.5 py-0.5 hover:text-[var(--foreground)]" onClick={() => changePool(pool, addModel(pool.models, model))}>
+                                    + {model} · {winRate}%
+                                </button>
+                            ))}
+                        </div>
+                    )}
                 </section>
             ))}
-        </section>
-    );
-}
 
-function StageModelPicker({ choices, models, set }: {
-    choices: ViewState["models"];
-    models: string[];
-    set: (models: string[]) => void;
-}) {
-    const toggle = (model: string) => {
-        if (!models.includes(model)) set([...models, model]);
-        else if (models.length > 1) set(models.filter((key) => key !== model));
-    };
-    return (
-        <ModelGroups models={choices}>
-            {(keys) => (
-                <>
-                    <div className="flex flex-wrap gap-1.5">
-                        {keys.map((key) => (
-                            <button key={key} type="button" aria-pressed={models.includes(key)} onClick={() => toggle(key)} className={`px-3 py-1 rounded-full quiet-box ${models.includes(key) ? "selected-fill font-medium" : "text-[var(--muted-foreground)]"}`}>
-                                {key}
-                            </button>
-                        ))}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[var(--muted-foreground)]">
-                        <span>Pin one</span>
-                        {keys.map((key) => (
-                            <button key={key} type="button" aria-label={`Pin ${key}`} onClick={() => set([key])} className="underline hover:text-[var(--foreground)]">
-                                {key}
-                            </button>
-                        ))}
-                    </div>
-                </>
-            )}
-        </ModelGroups>
+            {card.pools.length === 0 && <p className="px-4 py-6 text-center text-[var(--muted-foreground)]">No models here. This stage is yours.</p>}
+            {card.footer && <p className="px-4 py-2.5 text-[var(--muted-foreground)]">{card.footer}</p>}
+        </section>
     );
 }
 
