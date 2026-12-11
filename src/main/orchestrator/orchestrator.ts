@@ -3154,7 +3154,8 @@ export class Orchestrator {
         this.d.emitFlow({ kind: "reset" });
         this.showIdea(undefined, f);
         await this.distillTaste(f, "pass");
-        await this.reviewMainFlowRun(f);
+        // In the background: the Architect looking back at the run must not hold up the rest.
+        void this.reviewMainFlowRun(f);
         await this.proposeEvolution(f);
         await this.tendPrompts(f);
     }

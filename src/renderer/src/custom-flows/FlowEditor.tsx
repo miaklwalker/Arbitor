@@ -176,20 +176,22 @@ function StageCard({ stage, index, count, change, selected, focused, readOnly, u
     const you = stage.kind === "user";
     const builtin = stage.kind === "builtin";
     return (
-        <article className={`flex w-48 flex-col gap-2 rounded-xl border p-3 ${you ? "border-amber-300/45 bg-amber-300/5" : builtin ? "border-dashed border-[var(--border)] bg-[var(--background)]" : "border-[var(--border)] bg-[var(--card)]/95"} ${selected ? "outline-2 outline-offset-2 outline-[var(--foreground)] outline-solid" : ""}`}>
+        <article className={`flex w-48 flex-col gap-2 rounded-xl border p-3 ${you ? "border-amber-300/45 bg-amber-300/5" : "border-[var(--border)] bg-[var(--card)]/95"} ${selected ? "outline-2 outline-offset-2 outline-[var(--foreground)] outline-solid" : ""}`}>
             <button type="button" className="min-w-0 text-left disabled:cursor-default" disabled={readOnly} aria-pressed={selected} onClick={() => update((s) => selectStage(s, stage.id))}>
                 <span className={`block font-mono text-[10px] ${muted}`}>{index + 1}</span>
                 <span className="block text-[13px] font-semibold [overflow-wrap:anywhere]">{stage.title || "Untitled"}</span>
                 <span className={`block text-[11px] ${you ? "text-amber-300" : muted} [overflow-wrap:anywhere]`}>{stageSummary(stage)}</span>
             </button>
             {change ? <span className={`self-start rounded-full border px-2 py-px font-mono text-[10px] ${marker[change].className}`}>{marker[change].text}</span> : null}
-            {readOnly || builtin ? null : (
+            {readOnly ? null : (
                 <div className="mt-auto flex flex-wrap gap-1">
                     <button type="button" className={`${tiny} ${focused ? "!border-sky-300 !text-sky-300" : ""}`} aria-pressed={focused} title="Point your next Architect message at this stage"
                         onClick={() => update((s) => toggleFocus(s, stage.id))}>@</button>
+                    {builtin ? <span className={`self-center font-mono text-[10px] ${muted}`}>keeps its place</span> : <>
                     <button type="button" className={tiny} disabled={index === 0} aria-label={`Move ${stage.title} earlier`} onClick={() => update((s) => moveStage(s, stage.id, -1))}>←</button>
                     <button type="button" className={tiny} disabled={index === count - 1} aria-label={`Move ${stage.title} later`} onClick={() => update((s) => moveStage(s, stage.id, 1))}>→</button>
                     <button type="button" className={`${tiny} hover:!border-red-300 hover:!text-red-300`} disabled={count <= 1} aria-label={`Remove ${stage.title}`} onClick={() => update((s) => removeStage(s, stage.id))}>×</button>
+                    </>}
                 </div>
             )}
         </article>
@@ -200,24 +202,19 @@ function StageDetails({ draft, stage, update }: { draft: CustomFlowDraft; stage:
     const earlier = draft.stages.slice(0, draft.stages.findIndex(({ id }) => id === stage.id));
     const has = new Set(stage.inputs.map(inputKey));
     const set = (patch: Parameters<typeof updateStage>[2]) => update((s) => updateStage(s, stage.id, patch));
-    if (stage.kind === "builtin") {
-        return (
-            <section className="modal-card shrink-0 space-y-1.5 rounded-2xl px-4 py-3.5" aria-label={`${stage.title} details`}>
-                <h3 className="text-[13px] font-semibold">{stage.title} <span className={`font-mono text-[10.5px] ${muted}`}>built in</span></h3>
-                <p className={`text-[12.5px] ${muted}`}>{BUILTIN_STAGES.find(({ id }) => id === stage.id)?.about} It keeps its place; add stages before or after it with the + buttons. Its models are set on its stage card on the canvas.</p>
-            </section>
-        );
-    }
-
+    // A built-in stage is shown in the same panel, locked: its code decides what it reads and does.
+    const builtin = stage.kind === "builtin";
     return (
         <section className="modal-card shrink-0 space-y-3 rounded-2xl px-4 py-3.5" aria-label={`${stage.title} details`}>
             <div className="flex flex-wrap items-end gap-3">
                 <label className="min-w-48 flex-1 space-y-1">
                     <span className={label}>Stage title</span>
-                    <input type="text" className={field} value={stage.title} onChange={(event) => set({ title: event.currentTarget.value })} />
+                    <input type="text" className={field} value={stage.title} disabled={builtin} onChange={(event) => set({ title: event.currentTarget.value })} />
                 </label>
                 <div className="flex flex-wrap gap-1" role="radiogroup" aria-label="What kind of stage">
-                    {KINDS.map((kind) => (
+                    {builtin ? (
+                        <span role="radio" aria-checked className="rounded-full border border-emerald-300 bg-emerald-300/9 px-3 py-1.5 font-mono text-[11px] text-emerald-300">built in</span>
+                    ) : KINDS.map((kind) => (
                         <button key={kind} type="button" role="radio" aria-checked={stage.kind === kind} onClick={() => update((s) => setStageKind(s, stage.id, kind))}
                             className={`rounded-full border px-3 py-1.5 font-mono text-[11px] ${stage.kind === kind ? "border-emerald-300 bg-emerald-300/9 text-emerald-300" : `border-[var(--border)] ${muted}`}`}>
                             {STAGE_KIND_LABELS[kind]}
@@ -225,8 +222,10 @@ function StageDetails({ draft, stage, update }: { draft: CustomFlowDraft; stage:
                     ))}
                 </div>
             </div>
-            <KindFields draft={draft} stage={stage} update={update} />
-            <fieldset className="space-y-1.5">
+            {builtin ? (
+                <p className={`text-[12.5px] ${muted}`}>{BUILTIN_STAGES.find(({ id }) => id === stage.id)?.about} Add stages before or after it with the + buttons; what they produce is given to it. Its models are on its stage card on the canvas.</p>
+            ) : <KindFields draft={draft} stage={stage} update={update} />}
+            {builtin ? null : <fieldset className="space-y-1.5">
                 <legend className={label}>It reads</legend>
                 <div className="flex flex-wrap gap-1.5">
                     {[{ input: { kind: "request" as const }, title: "Your request", arena: false }, ...earlier.map((other) => ({ input: { kind: "stage" as const, stageId: other.id }, title: other.title, arena: other.kind === "arena" }))]
@@ -249,7 +248,7 @@ function StageDetails({ draft, stage, update }: { draft: CustomFlowDraft; stage:
                             );
                         })}
                 </div>
-            </fieldset>
+            </fieldset>}
         </section>
     );
 }

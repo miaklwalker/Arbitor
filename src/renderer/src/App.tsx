@@ -2,11 +2,10 @@ import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } fr
 import type { CustomFlowAuthoring } from "#shared/custom-flows.ts";
 import type { HistoryWindow } from "#shared/history.ts";
 import type { Action, StageKey, ViewState } from "#shared/contract.ts";
-import { customFlowModels, PROVIDER_LABELS, type Provider } from "#shared/models.ts";
+import { PROVIDER_LABELS, type Provider } from "#shared/models.ts";
 import { AgentStreams } from "./agent-streams.tsx";
 import { type CanvasNodeTarget, StageCanvas } from "./canvas.ts";
 import { type CanvasFlow, definitionCanvasFlow } from "./canvas-flow.ts";
-import { MAIN_FLOW_ID } from "#shared/main-flow.ts";
 import { MAIN_FLOW_STAGES as STAGES, mainCanvasFlow, returnColumns } from "./main-flow-canvas.ts";
 import { HistoryPanel } from "./history-panel.tsx";
 import { LovedView } from "./loved-view.tsx";
@@ -41,7 +40,8 @@ import {
 } from "./header-layout.ts";
 import { buildHeaderRail, type RailAction, type RailMode, type RailStep, type RailStepState } from "./header-rail.ts";
 
-import { STAGE_DESCRIPTIONS, ModelGroups } from "./stage-details.tsx";
+import { ModelGroups } from "./stage-details.tsx";
+import { stageCard, type StageCardModel } from "./stage-card.ts";
 
 // The dev renderer can reload while the existing Electron window keeps its old preload.
 const flowAuthoring: CustomFlowAuthoring = {
@@ -399,13 +399,10 @@ export function App() {
             },
             (key) => {
                 const v = latest.current.view;
-                // A custom flow's columns open the same stage card as the pipeline's.
-                if (key.startsWith("custom-flow:") && (v?.flowGraph ?? v?.mainFlowGraph)?.stages.some(({ id }) => id === key)) {
-                    setInspecting(null);
-                    setEditingStageKey((current) => current === key ? null : key);
-                    return;
-                }
-                if (isStageKey(key)) setEditingStageKey((current) => current === key ? null : key);
+                // Every flow's stage headers open the same card.
+                if (!v || !stageCard(v, key)) return;
+                setInspecting(null);
+                setEditingStageKey((current) => current === key ? null : key);
             },
             toggleInspect,
             () => setNodeTargets(stageCanvas.current?.interactiveTargets() ?? []),
@@ -1011,8 +1008,10 @@ export function App() {
                         close={() => setInspecting(null)}
                     />
                 ) : null}
-                {editingStageKey && !view.flowGraph && isStageKey(editingStageKey) ? <StageEditor stage={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
-                {editingStageKey && (view.flowGraph || (view.mainFlowGraph && !isStageKey(editingStageKey))) ? <FlowStageEditor stageId={editingStageKey} view={view} act={act} close={() => setEditingStageKey(null)} /> : null}
+                {(() => {
+                    const card = editingStageKey ? stageCard(view, editingStageKey) : null;
+                    return card ? <StageDetailsCard card={card} act={act} close={() => setEditingStageKey(null)} /> : null;
+                })()}
                 {flowEditOpen && !interrupt && !onboarding ? (
                     flowEdit ? <FlowEditor state={flowEdit} update={updateFlowEdit} ask={askFlowArchitect}
                         dismissSuggestion={() => { if (flowEdit.flowId) act({ type: "customFlow.dismissSuggestion", flowId: flowEdit.flowId }); }} />
@@ -1085,90 +1084,34 @@ export function App() {
     );
 }
 
-function StageEditor({ stage, view, act, close }: { stage: StageKey; view: ViewState; act: (a: Action) => void; close: () => void }) {
-    const configurable = stage === "design" || stage === "spec" || stage === "verify";
-    const models = configurable ? view.stageConfigs[stage] : [];
-    const set = (next: string[]) => {
-        if (configurable) act({ type: "setStageModels", stage, models: next });
-    };
-    return (
-        <StageCard title={STAGES.find((item) => item.key === stage)?.title ?? stage} close={close}
-            badge={configurable ? (models.length === 1 ? `Pinned to ${models[0]}` : `${models.length} candidate models`) : undefined}
-            description={STAGE_DESCRIPTIONS[stage]}>
-            {view.workflowSteps.filter((step) => step.stage === stage).map((step) => (
-                <p key={step.id} className="rounded-lg quiet-box px-3 py-2">
-                    {step.label} · {step.placement === "before" ? "before" : "after"} this stage{step.oneTime ? " · next run only" : ""}
-                </p>
-            ))}
-            {stage === "design" && <label className="flex items-center justify-between gap-3">
-                <span>Max models per arena</span>
-                <select className="quiet-box rounded-md px-2 py-1"
-                    value={view.designModelLimit ?? "all"}
-                    onChange={(event) => act({ type: "setDesignModelLimit", limit: event.currentTarget.value === "all" ? null : Number(event.currentTarget.value) })}
-                >
-                    <option value="all">All candidates</option>
-                    {view.models.map(({ key }, index) => <option key={key} value={index + 1}>{index + 1}</option>)}
-                </select>
-            </label>}
-            {stage === "design" && <p className="text-[var(--muted-foreground)]">Arbiter uses routing weights to pick from the enabled candidates for the next run.</p>}
-            {configurable && <StageModelPicker choices={view.models} models={models} set={set} />}
-            {stage === "parallel" && (["build", "test"] as const).map((track) => (
-                <section key={track} className="space-y-2 border-t border-current/15 pt-3">
-                    <h3 className="font-semibold">{track === "build" ? "Build models" : "Test models"}</h3>
-                    <StageModelPicker
-                        choices={view.models}
-                        models={view.workerModels[track]}
-                        set={(models) => act({ type: "setWorkerModels", track, models })}
-                    />
-                </section>
-            ))}
-        </StageCard>
-    );
-}
-
-/** The custom flow stage behind a canvas column, in the same card as a pipeline stage's. */
-/** The card a canvas stage header opens: a pipeline stage or a custom flow stage. */
-function StageCard({ title, badge, description, close, children }: {
-    title: string; badge?: string | undefined; description: string; close: () => void; children?: ReactNode;
-}) {
+/** The card a canvas stage header opens, for any stage of any flow: drawn from its `StageCardModel`. */
+function StageDetailsCard({ card, act, close }: { card: StageCardModel; act: (a: Action) => void; close: () => void }) {
     return (
         <section className="absolute top-11 left-1/2 -translate-x-1/2 w-full max-w-lg max-h-[60vh] overflow-y-auto rounded-2xl modal-card px-4 py-3 text-xs space-y-3 z-20" aria-label="Stage details">
             <div className="flex items-center justify-between font-mono">
                 <div className="flex flex-wrap items-center gap-x-2">
-                    <h2 className="font-semibold">{title}</h2>
-                    {badge && <span className="text-[var(--muted-foreground)]">{badge}</span>}
+                    <h2 className="font-semibold">{card.title}</h2>
+                    {card.badge && <span className="text-[var(--muted-foreground)]">{card.badge}</span>}
                 </div>
                 <button type="button" onClick={close} aria-label="Close stage details" className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">✕</button>
             </div>
-            <p className="text-[var(--muted-foreground)] whitespace-pre-wrap">{description}</p>
-            {children}
+            <p className="text-[var(--muted-foreground)] whitespace-pre-wrap">{card.description}</p>
+            {card.settings.map((setting) => (
+                <label key={setting.label} className="flex items-center justify-between gap-3">
+                    <span>{setting.label}</span>
+                    <select className="quiet-box rounded-md px-2 py-1" value={setting.value} onChange={(event) => act(setting.set(event.currentTarget.value))}>
+                        {setting.options.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+                    </select>
+                </label>
+            ))}
+            {card.notes.map((note) => <p key={note} className="rounded-lg quiet-box px-3 py-2 text-[var(--muted-foreground)]">{note}</p>)}
+            {card.pools.map((pool, index) => (
+                <section key={pool.label ?? index} className={pool.label ? "space-y-2 border-t border-current/15 pt-3" : "space-y-2"}>
+                    {pool.label && <h3 className="font-semibold">{pool.label}</h3>}
+                    <StageModelPicker choices={pool.choices} models={pool.models} set={(models) => act(pool.set(models))} />
+                </section>
+            ))}
         </section>
-    );
-}
-
-function FlowStageEditor({ stageId, view, act, close }: { stageId: string; view: ViewState; act: (a: Action) => void; close: () => void }) {
-    const graph = view.flowGraph ?? view.mainFlowGraph;
-    const stage = graph?.stages.find(({ id }) => id === stageId);
-    // Stages added to UI Build belong to it, whichever flow is selected for the next idea.
-    const flowId = view.flowGraph ? view.flowId ?? view.selectedFlowId : MAIN_FLOW_ID;
-    const flow = view.flows.find(({ id }) => id === flowId);
-    if (!stage || !flow || !flowId) return null;
-    const rawId = stageId.slice("custom-flow:".length);
-    const models = flow.stageModelPools?.[rawId] ?? [];
-    const eligible = new Set(customFlowModels().map(({ key }) => key));
-    const choices = view.models.filter(({ key }) => eligible.has(key));
-    // Every stage a model does has a model pool; arenas and splits spread their slots over it.
-    const agent = stage.kind !== "user";
-    const spread = stage.kind === "arena" || stage.kind === "split";
-    return (
-        <StageCard title={stage.title} close={close}
-            badge={agent ? (models.length === 1 ? `Pinned to ${models[0]}` : spread ? `${models.length} models, one per ${stage.kind === "arena" ? "contestant" : "lane"}` : `${models.length} candidate models`) : "You answer"}
-            description={stage.detail ?? (agent ? "An agent stage of this flow." : "This stage stops to ask you a question.")}>
-            {agent ? <>
-                <p className="text-[var(--muted-foreground)]">Tool-free stages use Claude Code. Changes apply to the next run.</p>
-                <StageModelPicker choices={choices} models={models} set={(next) => act({ type: "setCustomStageModels", flowId, stageId: rawId, models: next })} />
-            </> : null}
-        </StageCard>
     );
 }
 
@@ -1206,6 +1149,4 @@ function StageModelPicker({ choices, models, set }: {
     );
 }
 
-function isStageKey(key: string): key is StageKey {
-    return STAGES.some((stage) => stage.key === key);
-}
+
