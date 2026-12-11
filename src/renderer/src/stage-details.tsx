@@ -11,6 +11,16 @@ export const STAGE_DESCRIPTIONS: Record<StageKey, string> = {
     review: "Inspect the final diff and verification summary, then merge the feature or send it back for revision.",
 };
 
+/** What each built-in stage takes in and hands on. */
+export const STAGE_HANDOFFS: Record<StageKey, { takes: string; handsOn: string }> = {
+    idea: { takes: "Your goal", handsOn: "Your idea" },
+    design: { takes: "Your idea", handsOn: "1 chosen prototype" },
+    spec: { takes: "Chosen prototype", handsOn: "Behavior spec" },
+    parallel: { takes: "Behavior spec", handsOn: "Feature branch" },
+    verify: { takes: "Branch and spec", handsOn: "Pass or fix list" },
+    review: { takes: "Verified branch", handsOn: "Merged feature" },
+};
+
 export function ModelGroups({ models, children }: {
     models: readonly { key: string; provider: Provider }[];
     children: (keys: string[]) => ReactNode;
