@@ -663,6 +663,8 @@ export class Orchestrator {
                 return this.showIdea();
             case "pickPrototype":
                 return this.pickPrototype(action.id, action.rejected ?? []);
+            case "iterateDesign":
+                return this.iterateDesign(action);
             case "lovePrototype":
                 return this.lovePrototype(action.id, action.loved, action.note);
             case "loved.set":
@@ -692,6 +694,7 @@ export class Orchestrator {
             case "stop":
                 return this.stop();
             case "retry":
+                if (this.modal?.kind === "design" && this.modal.busy) return;
                 this.clearQuotaPause();
                 return this.feature ? this.resume() : this.showIdea();
             case "setProviderEnabled":
@@ -1713,13 +1716,87 @@ export class Orchestrator {
         });
     }
 
-    private showDesign(loveError?: string): void {
+    private async iterateDesign(action: Extract<Action, { type: "iterateDesign" }>): Promise<void> {
+        const f = this.feature;
+        if (!f || f.stage !== "design" || this.modal?.kind !== "design" || this.moving) return;
+        const prototype = action.mode === "more" ? f.prototypes.find((p) => p.id === action.protoId) : undefined;
+        if (action.mode === "more" && !prototype) return;
+        const note = action.note?.trim() ?? "";
+        const targets = [...f.designModels];
+        const signal = this.abort.signal;
+        const status = this.status;
+        const directionDetails = ({ name, pitch, modelKey }: Prototype) => ({ name, pitch, modelKey });
+        const rejected = new Set(action.rejected);
+        const input = {
+            idea: this.requestFor(f), repo: f.repo, feedback: f.revisionFeedback, note,
+            loved: f.prototypes.filter((p) => p.loved).map((p) => ({ ...directionDetails(p), loveNote: p.loveNote })),
+            rejected: f.prototypes.filter((p) => rejected.has(p.id)).map(directionDetails),
+        };
+        const { system, prompt } = P.designIteratePrompt(prototype
+            ? { ...input, mode: "more", prototype: { ...directionDetails(prototype), html: prototype.html } }
+            : { ...input, mode: "none", previous: f.prototypes.map(directionDetails) });
+        this.moving = true;
+        this.status = "design arena · generating another round";
+        this.showDesign(undefined, { busy: { mode: action.mode, note, ...(prototype ? { protoName: prototype.name } : {}) } });
+
+        const generated: Prototype[] = [];
+        const failedModels: string[] = [];
+        try {
+            const cwd = await this.scratch(f, "design-iterate");
+            const guidedSystem = withTasteGuidance(system, this.tasteNotes(f));
+            const results = await Promise.allSettled(targets.map(async (modelKey) => {
+                signal.throwIfAborted();
+                const result = await this.runHandoff(f, "design", {
+                    featureId: f.id, role: `design:${modelKey}`, label: `${modelKey} · design`, modelKey,
+                    cwd, system: guidedSystem, prompt, schema: P.singlePrototypesSchema, signal,
+                });
+                const { prototypes: [output] } = P.singlePrototypesSchema.parse(result.data);
+                return { ...output!, modelKey };
+            }));
+            for (const [index, result] of results.entries()) {
+                if (result.status === "fulfilled") {
+                    generated.push({
+                        ...result.value, id: randomUUID().slice(0, 8),
+                        tag: String(generated.length + 1).padStart(2, "0"), loved: false,
+                    });
+                } else {
+                    const modelKey = targets[index]!;
+                    failedModels.push(modelKey);
+                    this.d.log(`[orchestrator] Design Arena: ${modelKey} iteration failed: ${String(result.reason)}`);
+                }
+            }
+        } catch (error) {
+            this.d.log(`[orchestrator] Could not generate another design round: ${String(error)}`);
+        }
+
+        if (signal.aborted || this.feature !== f || this.modal?.kind !== "design") return;
+        if (!generated.length) {
+            this.moving = false;
+            this.status = status;
+            this.showDesign(undefined, { steerError: "Could not generate another design round. Try again." });
+            return;
+        }
+        f.iteration += 1;
+        f.prototypes = generated;
+        f.pickedProtoId = undefined;
+        f.designFailed = failedModels.length ? failedModels : undefined;
+        this.artifact(f, "prototype", f.prototypes);
+        this.waiting("design arena · revised prototypes");
+        this.showDesign();
+    }
+
+    private showDesign(
+        loveError?: string,
+        steering?: Pick<Extract<ModalView, { kind: "design" }>, "busy" | "steerError">,
+    ): void {
         const f = this.need();
         this.modal = {
             kind: "design", prototypes: f.prototypes, modelCount: new Set(f.prototypes.map((prototype) => prototype.modelKey)).size,
             revisionFeedback: f.revisionFeedback, pickedProtoId: f.pickedProtoId,
+            round: f.iteration, designModels: [...f.designModels],
             ...(f.designFailed?.length ? { failedModels: f.designFailed } : {}),
             ...(loveError ? { loveError } : {}),
+            ...steering,
         };
         this.push();
     }
@@ -1733,6 +1810,9 @@ export class Orchestrator {
     private lovePrototype(protoId: string, loved: boolean, note?: string, featureId = this.feature?.id): void {
         if (!featureId) return;
         const isCurrent = this.feature?.id === featureId;
+        const designModal = isCurrent && this.modal?.kind === "design" ? this.modal : undefined;
+        if (designModal?.busy) return;
+        const steering = designModal?.steerError ? { steerError: designModal.steerError } : undefined;
         const f = isCurrent ? this.feature : this.loadStoredCheckpoint(featureId);
         const prototype = f && Array.isArray(f.prototypes)
             ? f.prototypes.find((p) => p && typeof p === "object" && p.id === protoId)
@@ -1766,12 +1846,12 @@ export class Orchestrator {
             });
         } catch (error) {
             this.d.log(`[orchestrator] Could not save prototype love: ${String(error)}`);
-            if (isCurrent && this.modal?.kind === "design") this.showDesign("Could not save prototype feedback.");
+            if (designModal) this.showDesign("Could not save prototype feedback.", steering);
             return;
         }
         if (isCurrent && this.feature) {
             this.feature.prototypes = prototypes;
-            if (this.modal?.kind === "design") this.showDesign();
+            if (designModal) this.showDesign(undefined, steering);
         }
     }
 
