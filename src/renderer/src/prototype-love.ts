@@ -1,3 +1,13 @@
+type DesignSteer = { mode: "more"; protoName: string } | { mode: "none" };
+
+export const designIdleStatus = "Love as many as you like. It doesn't select anything.";
+
+export function designSteerStatus(steer: DesignSteer, round: number, modelCount: number): string {
+    return steer.mode === "more"
+        ? `Ready to send "${steer.protoName}" to all ${modelCount} models.`
+        : `Ready to discard Round ${round} and request ${modelCount} fresh prototypes.`;
+}
+
 export function designStatusLine({ prototypes, hiddenIds, pickedId }: {
     prototypes: { id: string; name: string; loved?: boolean }[];
     hiddenIds: string[];
@@ -16,7 +26,7 @@ export function designStatusLine({ prototypes, hiddenIds, pickedId }: {
     }
     return loved.length
         ? `${loved.length} loved. Nothing selected yet.`
-        : "Love as many as you like. It doesn't select anything.";
+        : designIdleStatus;
 }
 
 export function shouldToggleLove(event: {
