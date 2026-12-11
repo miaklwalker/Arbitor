@@ -220,9 +220,6 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
     const staged = steer?.mode === "more" ? visible.find((p) => p.id === steer.protoId) : undefined;
     const busy = modal.busy;
     const mode = busy ? "busy" : staged ? "more" : steer?.mode === "none" ? "none" : "idle";
-    const thumbnail = busy ? undefined : staged;
-    const thumbnailHtml = thumbnail?.html;
-    const thumbnailDoc = useMemo(() => thumbnailHtml === undefined ? undefined : questionPreviewDocument(thumbnailHtml), [thumbnailHtml]);
     const steerPlaceholder = staged ? "Keep or change? (optional)" : "What missed? (optional)";
     const picked = modal.prototypes.find((p) => p.id === modal.pickedProtoId);
     const footerStatus = picked
@@ -350,7 +347,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                                 className="design-love-note w-full py-1.5 text-xs"
                             />}
                             <div className="mt-auto flex flex-wrap gap-1.5">
-                                <button type="button" disabled={!!busy || p.id === modal.pickedProtoId}
+                                <button type="button" aria-label={`No, hide ${p.name}`} disabled={!!busy || p.id === modal.pickedProtoId}
                                     onClick={() => {
                                         hoveredId.current = null;
                                         if (staged?.id === p.id) stage();
@@ -385,9 +382,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                 {modal.loveError && !errorId && <p role="alert" className="text-xs">{modal.loveError}</p>}
                 <div className="design-steer-dock quiet-box" data-mode={mode}>
                     <div className="design-steer-summary">
-                        {thumbnail && <div className="design-steer-thumb" aria-hidden="true">
-                            <iframe title={`${thumbnail.name} thumbnail`} sandbox="" srcDoc={thumbnailDoc} tabIndex={-1} />
-                        </div>}
+                        {mode === "more" && <div className="design-steer-thumb" aria-hidden="true" />}
                         <div className="min-w-0">
                             <p className="text-xs font-semibold">{dockTitle}</p>
                             <p className="text-[11px] font-mono text-[var(--muted-foreground)]">{dockSubtitle}</p>
