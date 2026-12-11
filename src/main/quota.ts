@@ -66,3 +66,42 @@ export async function readClaudeQuota(): Promise<ProviderQuota> {
         return { provider: 'claude-code', short: convert(body.five_hour, 300), weekly: convert(body.seven_day, 10080), plan: auth.subscriptionType ?? null, updatedAt: Date.now(), error: null, sublimits };
     } catch { return unavailable('Claude Code quota is unavailable. Check sign-in and try again.'); }
 }
+
+/** Parse only agy's structured usage-command response, never a model reply. */
+export function parseAgyQuota(output: string, now = Date.now()): ProviderQuota | null {
+    for (const line of output.split('\n')) {
+        let value: any;
+        try { value = JSON.parse(line); } catch { continue; }
+        if (value?.status !== 'SUCCESS' || value?.command?.name !== 'usage' || !Array.isArray(value.command.data?.groups)) continue;
+        const buckets: Array<{ id: string; name: string; window: QuotaWindow }> = [];
+        for (const group of value.command.data.groups) {
+            if (typeof group?.name !== 'string' || !Array.isArray(group.buckets)) continue;
+            for (const bucket of group.buckets) {
+                if (bucket?.disabled || typeof bucket?.id !== 'string' || typeof bucket.remaining_fraction !== 'number' || !Number.isFinite(bucket.remaining_fraction)) continue;
+                const reset = typeof bucket.reset_time === 'string' ? Date.parse(bucket.reset_time) : NaN;
+                buckets.push({ id: bucket.id, name: [group.name.replace(/\s*limit remaining$/i, ''), bucket.name].filter(Boolean).join(' · '), window: { used: Math.max(0, Math.min(100, (1 - bucket.remaining_fraction) * 100)), durationMinutes: bucket.window === '5h' ? 300 : bucket.window === 'weekly' ? 10080 : null, resetsAt: Number.isFinite(reset) ? reset : null } });
+            }
+        }
+        if (!buckets.length) return null;
+        const gemini = buckets.filter(b => /^gemini(?:-|$)/i.test(b.id));
+        const relevant = gemini.length ? gemini : buckets;
+        const worst = (minutes: number) => relevant.filter(b => b.window.durationMinutes === minutes).sort((a, b) => b.window.used - a.window.used)[0]?.window ?? null;
+        return { provider: 'antigravity', short: worst(300), weekly: worst(10080), plan: null, updatedAt: now, error: null, sublimits: buckets.map(({ name, window }) => ({ name, window })) };
+    }
+    return null;
+}
+
+export async function readAgyQuota(): Promise<ProviderQuota> {
+    const unavailable = (error: string): ProviderQuota => ({ provider: 'antigravity', short: null, weekly: null, plan: null, updatedAt: null, error });
+    try {
+        const { execFile } = await import('node:child_process');
+        const { promisify } = await import('node:util');
+        const run = promisify(execFile);
+        const env = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
+        const version = await run('agy', ['--version'], { timeout: 5000, env });
+        const match = version.stdout.match(/\b(\d+)\.(\d+)\.(\d+)\b/);
+        if (!match || Number(match[1]) < 1 || (Number(match[1]) === 1 && Number(match[2]) === 0) || (Number(match[1]) === 1 && Number(match[2]) === 1 && Number(match[3]) < 11)) return unavailable('Update the agy CLI to version 1.1.11 or newer to read quota safely.');
+        const result = await run('agy', ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s'], { timeout: 30000, maxBuffer: 512 * 1024, env });
+        return parseAgyQuota(result.stdout) ?? unavailable('Antigravity did not return structured quota data. Check your sign-in and retry.');
+    } catch { return unavailable('Antigravity quota could not be read. Check that agy is installed and signed in.'); }
+}

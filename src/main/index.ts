@@ -1,4 +1,4 @@
-import { readClaudeQuota, readCodexQuota } from "./quota.ts";
+import { readAgyQuota, readClaudeQuota, readCodexQuota } from "./quota.ts";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { app, BrowserWindow, dialog, ipcMain, Menu, powerSaveBlocker, shell } from "electron";
@@ -214,7 +214,7 @@ app.whenReady().then(async () => {
         log: (m) => console.log(m),
     });
 
-    ipcMain.handle(IPC.readQuota, (_event, provider: unknown) => provider === "claude-code" ? readClaudeQuota() : readCodexQuota());
+    ipcMain.handle(IPC.readQuota, (_event, provider: unknown) => provider === "claude-code" ? readClaudeQuota() : provider === "antigravity" ? readAgyQuota() : readCodexQuota());
     ipcMain.handle(IPC.getState, () => orchestrator?.view());
     ipcMain.handle(IPC.act, (_e, action: Action) => orchestrator?.act(action));
     ipcMain.handle(IPC.flowPropose, (_e, request: unknown) => orchestrator?.proposeFlow(request));

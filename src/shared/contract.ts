@@ -418,7 +418,7 @@ export type Action =
 /** The bridge the preload script exposes as `window.arbiter`. */
 export interface ArbiterBridge {
     getState(): Promise<ViewState>;
-    readQuota(provider: "openai" | "claude-code"): Promise<ProviderQuota>;
+    readQuota(provider: "openai" | "claude-code" | "antigravity"): Promise<ProviderQuota>;
     act(action: Action): Promise<void>;
     onState(listener: (state: ViewState) => void): () => void;
     onFlow(listener: (event: FlowEvent) => void): () => void;
