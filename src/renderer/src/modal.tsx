@@ -7,7 +7,7 @@ import { escapeTarget } from "./final-review-state.ts";
 import { SavedIdeasCard } from "./saved-ideas.tsx";
 import { OnboardingCard } from "./onboarding.tsx";
 import { BehaviorAnswersCard } from "./behavior-answers-card.tsx";
-import { designStatusLine, shouldToggleLove } from "./prototype-love.ts";
+import { designIdleStatus, designSteerStatus, shouldToggleLove } from "./prototype-love.ts";
 
 /**
  * v16's centered modal contents, as JSX. Markup and classes follow
@@ -78,7 +78,7 @@ export function ModalBody(props: {
         case "savedIdeas":
             return <SavedIdeasCard modal={modal} act={act} />;
         case "design":
-            return <DesignCard modal={modal} act={act} />;
+            return <DesignCard key={modal.round ?? 1} modal={modal} act={act} />;
         case "spec":
             return <SpecCard modal={modal} act={act} />;
         case "behaviorAnswers":
@@ -206,11 +206,57 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
     const [dismissed, setDismissed] = useState<string[]>([]);
     const [drafts, setDrafts] = useState<Record<string, string>>({});
     const [lastEditedId, setLastEditedId] = useState<string>();
+    const [steer, setSteer] = useState<{ mode: "more"; protoId: string } | { mode: "none" }>();
+    const [steerNote, setSteerNote] = useState("");
     const hoveredId = useRef<string | null>(null);
     // A loved card stays visible until the server confirms the unlove.
     const hiddenIds = dismissed.filter((id) => modal.prototypes.some((p) => p.id === id && !p.loved));
     const visible = modal.prototypes.filter((p) => !hiddenIds.includes(p.id));
     const errorId = visible.find(({ id }) => id === lastEditedId)?.id ?? visible[0]?.id;
+    const round = modal.round ?? 1;
+    const models = [...new Set(modal.designModels?.length ? modal.designModels : modal.prototypes.map((p) => p.modelKey))];
+    const modelCount = modal.designModels?.length ? models.length : modal.modelCount || models.length;
+    const targetModels = models.join(" · ") || "the arena models";
+    const staged = steer?.mode === "more" ? visible.find((p) => p.id === steer.protoId) : undefined;
+    const busy = modal.busy;
+    const mode = busy ? "busy" : staged ? "more" : steer?.mode === "none" ? "none" : "idle";
+    const steerPlaceholder = staged ? "Keep or change? (optional)" : "What missed? (optional)";
+    const picked = modal.prototypes.find((p) => p.id === modal.pickedProtoId);
+    const footerStatus = picked
+        ? `Building from ${picked.name}.`
+        : mode === "more" && staged
+            ? designSteerStatus({ mode: "more", protoName: staged.name }, round, modelCount)
+            : mode === "none"
+                ? designSteerStatus({ mode: "none" }, round, modelCount)
+                : designIdleStatus;
+    const dockTitle = busy
+        ? `Asking ${targetModels} for ${modelCount} ${busy.mode === "more" ? `prototypes like "${busy.protoName ?? staged?.name ?? "the staged prototype"}"` : "fresh prototypes"}…`
+        : staged
+            ? `Remix "${staged.name}" across all ${modelCount} models`
+            : mode === "none"
+                ? "None of these — discard batch and try again"
+                : `Want another round across all ${modelCount} models?`;
+    const dockSubtitle = busy
+        ? busy.note.trim() ? `Steer: "${busy.note}"` : "Sending without optional note…"
+        : mode === "idle"
+            ? `Click "More like this" on any card above, or reject all ${modal.prototypes.length} below.`
+            : `Target: ${targetModels} → ${modelCount} new prototypes (note is optional)`;
+
+    function stage(next?: typeof steer) {
+        setSteer(next);
+        setSteerNote("");
+    }
+
+    function submitSteer() {
+        if (mode !== "more" && mode !== "none") return;
+        const note = steerNote.trim();
+        void act({
+            type: "iterateDesign", mode,
+            ...(staged ? { protoId: staged.id } : {}),
+            ...(note ? { note } : {}),
+            ...(hiddenIds.length ? { rejected: hiddenIds } : {}),
+        });
+    }
 
     function saveLove(prototype: Prototype, loved: boolean) {
         const { id, loveNote } = prototype;
@@ -232,7 +278,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
 
         function onKeyDown(event: KeyboardEvent) {
             const targetIsTextField = isTextField(event.target) || isTextField(document.activeElement);
-            if (event.defaultPrevented || event.repeat || event.isComposing ||
+            if (busy || event.defaultPrevented || event.repeat || event.isComposing ||
                 !shouldToggleLove({
                     key: event.key, metaKey: event.metaKey, ctrlKey: event.ctrlKey, altKey: event.altKey, targetIsTextField,
                 }, hoveredId.current, hiddenIds)) return;
@@ -246,87 +292,130 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
     });
 
     return (
-        <div className="space-y-4">
-            <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs font-mono text-[var(--muted-foreground)]">
-                <p>{visible.length} of {modal.prototypes.length} prototypes</p>
-                <p>L loves the card under your pointer</p>
-            </div>
-            {(modal.revisionFeedback || !!modal.failedModels?.length) && <div className="flex flex-wrap items-baseline gap-2">
-                {modal.revisionFeedback ? (
-                    <span className="text-xs font-mono px-2.5 py-1 rounded-full quiet-box text-[var(--foreground)]">revision: "{modal.revisionFeedback}"</span>
-                ) : null}
-                {modal.failedModels?.length ? (
-                    <span role="status" className="text-xs font-mono text-[var(--muted-foreground)]">
-                        {modal.failedModels.join(", ")} failed; showing the other models' prototypes
-                    </span>
-                ) : null}
-            </div>}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                {visible.map((p) => (
-                    <div key={p.id} data-loved={!!p.loved}
-                        onMouseEnter={() => { hoveredId.current = p.id; }}
-                        onMouseLeave={() => { if (hoveredId.current === p.id) hoveredId.current = null; }}
-                        className="design-prototype min-w-0 rounded-xl p-4 quiet-box flex flex-col gap-3.5">
-                        <div className="space-y-2.5">
-                            <div className="flex items-center justify-between text-xs">
-                                <span className="font-medium">{p.name}</span>
-                                <span className="font-mono text-[var(--muted-foreground)]">{p.tag}</span>
+        <section className="design-arena" aria-label="Design Arena">
+            <header className="design-arena-bar hairline-b">
+                <h2 className="font-semibold text-[var(--foreground)]">DESIGN ARENA · ROUND {round}</h2>
+                <div className="flex flex-wrap gap-x-2">
+                    <span>{visible.length} of {modal.prototypes.length} prototypes</span>
+                    <span aria-hidden="true">·</span>
+                    <span>L loves hovered</span>
+                </div>
+            </header>
+            <div className="design-arena-body">
+                {(modal.revisionFeedback || !!modal.failedModels?.length) && <div className="flex flex-wrap items-baseline gap-2">
+                    {modal.revisionFeedback ? (
+                        <span className="text-xs font-mono px-2.5 py-1 rounded-full quiet-box text-[var(--foreground)]">revision: "{modal.revisionFeedback}"</span>
+                    ) : null}
+                    {modal.failedModels?.length ? (
+                        <span role="status" className="text-xs font-mono text-[var(--muted-foreground)]">
+                            {modal.failedModels.join(", ")} failed; showing the other models' prototypes
+                        </span>
+                    ) : null}
+                </div>}
+                <div className="design-arena-grid">
+                    {visible.map((p) => (
+                        <article key={p.id} data-loved={!!p.loved} data-staged={staged?.id === p.id} data-picked={picked?.id === p.id}
+                            onMouseEnter={() => { hoveredId.current = p.id; }}
+                            onMouseLeave={() => { if (hoveredId.current === p.id) hoveredId.current = null; }}
+                            className="design-prototype min-w-0 rounded-xl p-4 quiet-box flex flex-col gap-3.5">
+                            <div className="space-y-2.5">
+                                <div className="flex items-center justify-between gap-2 text-xs">
+                                    <span className="truncate font-medium" title={p.name}>{p.name}</span>
+                                    <span className="shrink-0 font-mono text-[var(--muted-foreground)]">{p.modelKey}</span>
+                                </div>
+                                <p className="truncate text-xs text-[var(--muted-foreground)]" title={p.pitch}>{p.pitch}</p>
+                                <div className="rounded-lg subtle-fill p-3 min-h-[116px] flex flex-col justify-center">
+                                    <Mockup html={p.html} title={p.name} className="h-[clamp(12rem,28vh,18rem)]" />
+                                </div>
                             </div>
-                            <p className="truncate text-xs text-[var(--muted-foreground)]" title={p.pitch}>{p.pitch}</p>
-                            <div className="rounded-lg subtle-fill p-3 min-h-[116px] flex flex-col justify-center">
-                                <Mockup html={p.html} title={p.name} className="h-[clamp(12rem,28vh,18rem)]" />
-                            </div>
-                        </div>
-                        {p.loved && <input
-                            type="text"
-                            aria-label={`What do you love about ${p.name}?`}
-                            placeholder="What do you love? (optional)"
-                            value={drafts[p.id] ?? p.loveNote ?? ""}
-                            onChange={(event) => {
-                                const note = event.currentTarget.value;
-                                setDrafts((current) => ({ ...current, [p.id]: note }));
-                            }}
-                            onBlur={(event) => {
-                                if (event.currentTarget.value !== (p.loveNote ?? "")) saveLove(p, true);
-                            }}
-                            onKeyDown={(event) => {
-                                if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur();
-                            }}
-                            className="design-love-note w-full py-1.5 text-xs"
-                        />}
-                        <div className="mt-auto flex gap-2">
-                            <button type="button" aria-label={`No, hide ${p.name}`} disabled={p.id === modal.pickedProtoId}
-                                onClick={() => {
-                                    hoveredId.current = null;
-                                    setDismissed((ids) => ids.includes(p.id) ? ids : [...ids, p.id]);
-                                    if (p.loved) saveLove(p, false);
+                            {p.loved && <input
+                                type="text"
+                                disabled={!!busy}
+                                aria-label={`What do you love about ${p.name}?`}
+                                placeholder="What do you love? (optional)"
+                                value={drafts[p.id] ?? p.loveNote ?? ""}
+                                onChange={(event) => {
+                                    const note = event.currentTarget.value;
+                                    setDrafts((current) => ({ ...current, [p.id]: note }));
                                 }}
-                                className="rounded-lg quiet-box px-3 py-1.5 text-xs font-mono disabled:opacity-50">
-                                No
-                            </button>
-                            <button type="button" aria-pressed={!!p.loved} onClick={() => toggleLove(p)}
-                                className="design-love-button rounded-lg quiet-box px-3 py-1.5 text-xs font-mono">
-                                {p.loved ? "♥ Loved" : "♡ Love"}
-                            </button>
-                            <button
-                                type="button"
-                                disabled={!!modal.pickedProtoId}
-                                onClick={() => act({ type: "pickPrototype", id: p.id, ...(hiddenIds.length ? { rejected: hiddenIds } : {}) })}
-                                className="flex-1 whitespace-nowrap px-2 py-1.5 rounded-lg quiet-box text-xs font-mono enabled:hover:bg-[var(--foreground)] enabled:hover:text-[var(--background)] disabled:opacity-50 transition"
-                            >
-                                Select {p.tag} →
-                            </button>
+                                onBlur={(event) => {
+                                    if (event.currentTarget.value !== (p.loveNote ?? "")) saveLove(p, true);
+                                }}
+                                onKeyDown={(event) => {
+                                    if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur();
+                                }}
+                                className="design-love-note w-full py-1.5 text-xs"
+                            />}
+                            <div className="mt-auto flex flex-wrap gap-1.5">
+                                <button type="button" aria-label={`No, hide ${p.name}`} disabled={!!busy || p.id === modal.pickedProtoId}
+                                    onClick={() => {
+                                        hoveredId.current = null;
+                                        if (staged?.id === p.id) stage();
+                                        setDismissed((ids) => ids.includes(p.id) ? ids : [...ids, p.id]);
+                                        if (p.loved) saveLove(p, false);
+                                    }}
+                                    className="design-arena-button quiet-box">
+                                    No
+                                </button>
+                                <button type="button" disabled={!!busy} aria-pressed={!!p.loved} onClick={() => toggleLove(p)}
+                                    className="design-arena-button design-love-button quiet-box">
+                                    {p.loved ? "♥ Loved" : "♡ Love"}
+                                </button>
+                                <button type="button" disabled={!!busy} aria-pressed={staged?.id === p.id}
+                                    onClick={() => stage(staged?.id === p.id ? undefined : { mode: "more", protoId: p.id })}
+                                    className="design-arena-button design-more-button quiet-box">
+                                    More like this
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={!!busy || !!modal.pickedProtoId}
+                                    onClick={() => act({ type: "pickPrototype", id: p.id, ...(hiddenIds.length ? { rejected: hiddenIds } : {}) })}
+                                    className={`design-arena-button quiet-box flex-1 ${picked?.id === p.id ? "selected-fill" : "enabled:hover:bg-[var(--foreground)] enabled:hover:text-[var(--background)]"}`}
+                                >
+                                    {picked?.id === p.id ? `Selected ${p.tag}` : `Select ${p.tag} →`}
+                                </button>
+                            </div>
+                            {modal.loveError && p.id === errorId && <p role="alert" className="text-xs">{modal.loveError}</p>}
+                        </article>
+                    ))}
+                </div>
+                {modal.loveError && !errorId && <p role="alert" className="text-xs">{modal.loveError}</p>}
+                <div className="design-steer-dock quiet-box" data-mode={mode}>
+                    <div className="design-steer-summary">
+                        {mode === "more" && <div className="design-steer-thumb" aria-hidden="true" />}
+                        <div className="min-w-0">
+                            <p className="text-xs font-semibold">{dockTitle}</p>
+                            <p className="text-[11px] font-mono text-[var(--muted-foreground)]">{dockSubtitle}</p>
                         </div>
-                        {modal.loveError && p.id === errorId && <p role="alert" className="text-xs">{modal.loveError}</p>}
                     </div>
-                ))}
+                    {busy ? <span role="status" className="design-steer-generating">Generating…</span> : mode === "idle" ? (
+                        <button type="button" className="design-arena-button quiet-box" onClick={() => stage({ mode: "none" })}>
+                            None of these, try again
+                        </button>
+                    ) : (
+                        <form className="design-steer-controls" onSubmit={(event) => { event.preventDefault(); submitSteer(); }}>
+                            <input key={staged?.id ?? mode} autoFocus type="text" className="design-steer-input"
+                                aria-label={steerPlaceholder} placeholder={steerPlaceholder}
+                                value={steerNote} onChange={(event) => setSteerNote(event.currentTarget.value)}
+                                onKeyDown={(event) => {
+                                    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+                                    event.preventDefault();
+                                    submitSteer();
+                                }} />
+                            <button type="button" className="design-arena-button quiet-box" onClick={() => stage()}>Cancel</button>
+                            <button type="submit" className="design-arena-button quiet-box selected-fill">
+                                {staged ? `Send to ${modelCount} models →` : `Try again (${modelCount} models) →`}
+                            </button>
+                        </form>
+                    )}
+                    {modal.steerError && <p role="alert" className="basis-full text-xs">{modal.steerError}</p>}
+                </div>
             </div>
-            {modal.loveError && !errorId && <p role="alert" className="text-xs">{modal.loveError}</p>}
-            <div className="hairline-t flex flex-wrap items-center gap-3 pt-3 text-xs font-mono text-[var(--muted-foreground)]">
-                <p role="status">{designStatusLine({ prototypes: modal.prototypes, hiddenIds, pickedId: modal.pickedProtoId })}</p>
-                {hiddenIds.length > 0 && <button type="button" className="rounded-full quiet-box px-3 py-1" onClick={() => setDismissed([])}>Restore</button>}
-            </div>
-        </div>
+            <footer className="design-arena-bar hairline-t">
+                <p role="status">{footerStatus}</p>
+                {hiddenIds.length > 0 && <button type="button" disabled={!!busy} className="design-arena-button quiet-box" onClick={() => setDismissed([])}>Restore</button>}
+            </footer>
+        </section>
     );
 }
 
