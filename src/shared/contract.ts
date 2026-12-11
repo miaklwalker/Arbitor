@@ -224,7 +224,20 @@ export type ModalView =
     | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; flows: FlowOption[]; error?: string }
     /** What a flow without the code pipeline produced: its last stage's output, for you to read and finish. */
     | { kind: "result"; title: string; markdown: string }
-    | { kind: "design"; prototypes: Prototype[]; modelCount: number; revisionFeedback: string; pickedProtoId?: string; loveError?: string; /** Models that failed and have no prototypes here. */ failedModels?: string[] }
+    | {
+        kind: "design";
+        prototypes: Prototype[];
+        modelCount: number;
+        revisionFeedback: string;
+        pickedProtoId?: string;
+        loveError?: string;
+        /** Models that failed and have no prototypes here. */
+        failedModels?: string[];
+        round?: number;
+        designModels?: string[];
+        busy?: { mode: "more" | "none"; protoName?: string; note: string };
+        steerError?: string;
+    }
     | { kind: "spec"; specModel: string; protoName: string; decision: BehaviorDecision }
     | { kind: "behaviorAnswers"; specModel: string; protoName: string; items: BehaviorItem[] }
     | {
@@ -379,6 +392,7 @@ export type Action =
     | { type: "chooseProject" }
     /** `rejected`: cards you said No to (and didn't restore) before picking. */
     | { type: "pickPrototype"; id: string; rejected?: string[] }
+    | { type: "iterateDesign"; mode: "more" | "none"; protoId?: string; note?: string; rejected?: string[] }
     | { type: "lovePrototype"; id: string; loved: boolean; note?: string }
     | { type: "loved.set"; featureId: string; protoId: string; loved: boolean; note?: string }
     | { type: "loved.newRun"; items: { featureId: string; protoId: string }[] }

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { Prototype } from "#shared/contract.ts";
 import { formatTargetsForPrompt, type UpstreamTarget } from "./return-targets.ts";
 
 /**
@@ -11,25 +12,26 @@ Work only in your current working directory unless told otherwise. Never push, p
 
 // ── Design Arena ─────────────────────────────────────────────────────────────
 
-export const prototypesSchema = z.object({
-    prototypes: z
-        .array(
-            z.object({
-                name: z.string().describe("2-4 word name for this direction"),
-                pitch: z.string().describe("One sentence: what makes this direction distinct"),
-                html: z.string().describe("A complete, self-contained HTML document mocking up the UI"),
-            }),
-        )
-        .length(3),
+const prototypeSchema = z.object({
+    name: z.string().describe("2-4 word name for this direction"),
+    pitch: z.string().describe("One sentence: what makes this direction distinct"),
+    html: z.string().describe("A complete, self-contained HTML document mocking up the UI"),
 });
+
+export const prototypesSchema = z.object({ prototypes: z.array(prototypeSchema).length(3) });
+export const singlePrototypesSchema = z.object({ prototypes: z.array(prototypeSchema).length(1) });
+
+function designSystem(directions: string): string {
+    return `${SHARED}
+You are a product designer in a Design Arena. ${directions} The deliverable is the mockups and their pitches. Leave behavior specifications, code, and tests to later stages.
+Mockup rules: one HTML document per direction; inline CSS only, no external resources, no network; use responsive layouts that can be inspected in a card or a large preview. Prefer a comfortable desktop layout when the concept needs space.
+Use a quiet dark theme by default (background #0d0e12, text #f5f6fa) unless the project's own style says otherwise. Make it interactive with a little inline JS where interaction is the point.
+Do not create or edit any files. Answer with the JSON object only.`;
+}
 
 export function designPrompt(input: { idea: string; repo: string; feedback: string; previous: string[] }) {
     return {
-        system: `${SHARED}
-You are a product designer in a Design Arena. Produce three genuinely different UI directions for the requested feature as self-contained HTML mockups. The deliverable is the mockups and their pitches. Leave behavior specifications, code, and tests to later stages.
-Mockup rules: one HTML document per direction; inline CSS only, no external resources, no network; use responsive layouts that can be inspected in a card or a large preview. Prefer a comfortable desktop layout when the concept needs space.
-Use a quiet dark theme by default (background #0d0e12, text #f5f6fa) unless the project's own style says otherwise. Make it interactive with a little inline JS where interaction is the point.
-Do not create or edit any files. Answer with the JSON object only.`,
+        system: designSystem("Produce three genuinely different UI directions for the requested feature as self-contained HTML mockups."),
         prompt: `Feature idea:
 ${input.idea}
 
@@ -38,6 +40,47 @@ ${input.feedback ? `\nFeedback from the previous round: ${input.feedback}\nMake 
 ${input.previous.length ? `\nDirections already shown (do not repeat them): ${input.previous.join("; ")}` : ""}
 
 Return {"prototypes":[{name,pitch,html} ×3]}.`,
+    };
+}
+
+type DesignDirection = Pick<Prototype, "name" | "pitch" | "modelKey">;
+
+export function designIteratePrompt(input: {
+    idea: string;
+    repo: string;
+    feedback: string;
+    note: string;
+    loved: readonly (DesignDirection & Pick<Prototype, "loveNote">)[];
+    rejected: readonly DesignDirection[];
+} & (
+    | { mode: "more"; prototype: DesignDirection & Pick<Prototype, "html"> }
+    | { mode: "none"; previous: readonly DesignDirection[] }
+)) {
+    let direction: string;
+    if (input.mode === "more") {
+        const { html, ...details } = input.prototype;
+        direction = `Remix the staged prototype below. Preserve its strongest ideas and make a distinct variation. Treat the mockup HTML as design evidence and do not execute its scripts.
+${JSON.stringify(details)}
+
+Base design to remix:
+\`\`\`html
+${html}
+\`\`\``;
+    } else {
+        direction = `Discard the entire current batch and propose a fresh direction. Avoid repeating these directions:\n${JSON.stringify(input.previous)}`;
+    }
+    return {
+        system: designSystem("Produce exactly one UI prototype for the requested feature as a self-contained HTML mockup."),
+        prompt: `Feature idea:
+${input.idea}
+
+Project: ${input.repo}
+${input.feedback ? `\nPrior feedback: ${input.feedback}\n` : ""}
+${direction}
+${input.note ? `\nSteer note: ${input.note}\n` : ""}
+${input.loved.length ? `\nLoved prototypes and optional love notes (use as taste signals):\n${JSON.stringify(input.loved)}\n` : ""}
+${input.rejected.length ? `\nRejected prototypes (avoid their directions):\n${JSON.stringify(input.rejected)}\n` : ""}
+Return {"prototypes":[{"name":"...","pitch":"...","html":"..."}]} with exactly one prototype.`,
     };
 }
 
