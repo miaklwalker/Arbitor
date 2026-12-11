@@ -7,7 +7,7 @@ export interface FlowCanvasStage {
     /** An arena's number of contestants. */
     contestants?: number | undefined;
     /** A split's lanes, each drawn as its own captioned band. */
-    lanes?: ReadonlyArray<{ id: string; title: string }> | undefined;
+    lanes?: ReadonlyArray<{ id: string; title: string; models?: readonly string[] | undefined }> | undefined;
     /** What the stage does, for its stage card: an agent's role and instructions, or your question. */
     detail?: string | undefined;
 }

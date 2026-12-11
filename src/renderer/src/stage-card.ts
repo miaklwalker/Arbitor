@@ -70,10 +70,14 @@ function cardStage(view: ViewState, columnId: string): CardStage | null {
         const flowId = view.flowGraph ? view.flowId ?? view.selectedFlowId : MAIN_FLOW_ID;
         if (!stage || !flowId) return null;
         const id = columnId.slice("custom-flow:".length);
+        const pools = stage.kind === "user" ? []
+            : stage.kind === "split" && stage.lanes?.length
+                ? stage.lanes.map((lane) => ({ key: `${id}:${lane.id}`, label: `${lane.title} models` }))
+                : [{ key: id }];
         return {
             flowId, id, title: stage.title, kind: stage.kind,
             description: stage.detail ?? (stage.kind === "user" ? "This stage stops to ask you a question." : "A model does this stage."),
-            pools: stage.kind === "user" ? [] : [{ key: id }],
+            pools,
             ...(stage.kind === "arena" ? { contestants: stage.contestants ?? 2, arena: { min: 2, whole: false } } : {}),
         };
     }

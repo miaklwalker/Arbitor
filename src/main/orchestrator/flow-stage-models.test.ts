@@ -92,6 +92,38 @@ it("runs every flow's stages on any provider, by the routing rules UI Build's st
         expect(main()).toMatchObject({ design: ["GPT-6.2 Sol", "Hydrogen"], "build:test": ["Sonnet"], verify: ["Opus"] });
         expect(orch.view().stageConfigs.design).toEqual(["GPT-6.2 Sol", "Hydrogen"]);
         expect(orch.view().workerModels.test).toEqual(["Sonnet"]);
+
+        // A custom split stage has one pool per lane, saved independently and used when that lane runs.
+        const splitFlow = orch.approveFlow({
+            name: "Split",
+            description: "Two lanes, each with its own model pool.",
+            stages: [
+                {
+                    id: "work", kind: "split", title: "Work", inputs: [{ kind: "request" }], output: "Markdown",
+                    lanes: [
+                        { id: "a", title: "Lane A", role: "A", instructions: "Do A.", output: "A" },
+                        { id: "b", title: "Lane B", role: "B", instructions: "Do B.", output: "B" },
+                    ],
+                },
+                { id: "summary", kind: "agent", title: "Summary", inputs: [{ kind: "stage", stageId: "work" }], role: "Editor", instructions: "Combine.", output: "Markdown" },
+            ],
+        });
+        await orch.act({ type: "setStageModels", flowId: splitFlow.flowId, stageId: "work:a", models: ["Sonnet"] });
+        await orch.act({ type: "setStageModels", flowId: splitFlow.flowId, stageId: "work:b", models: ["GPT-6.2 Sol"] });
+        expect(orch.view().flows.find(({ id }) => id === splitFlow.flowId)?.stageModelPools).toEqual({
+            "work:a": ["Sonnet"],
+            "work:b": ["GPT-6.2 Sol"],
+            summary: ["Opus", "Hydrogen", "Sonnet", "GPT-6.2 Sol"],
+        });
+        await orch.act({ type: "customFlow.finish" });
+        calls.length = 0;
+        await orch.act({ type: "selectFlow", flowId: splitFlow.flowId });
+        void orch.act({ type: "start", prompt: "Run both lanes" });
+        await until(() => orch.view().modal?.kind === "customFlowReview");
+        expect(calls.filter(({ role }) => role.startsWith("custom-flow:work")).map(({ role, modelKey }) => [role, modelKey])).toEqual([
+            ["custom-flow:work#0", "Sonnet"],
+            ["custom-flow:work#1", "GPT-6.2 Sol"],
+        ]);
         orch.dispose();
     } finally {
         db.$client.close();

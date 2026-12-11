@@ -102,13 +102,46 @@ it("lays out stages added to UI Build among its own columns, wired through, and 
     };
     const flow = mainCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] }, ["idea"], added);
     expect(flow.columns.map(({ title }) => title)).toEqual(["Idea", "Audience", "User stories", "Design", "Behavior", "Build & Test", "Verify", "Review"]);
-    expect(flow.reached).toEqual(expect.arrayContaining(["custom-flow:audience@Opus", "custom-flow:stories#0", "custom-flow:stories#1"]));
+    expect(flow.reached).toEqual(expect.arrayContaining(["custom-flow:audience@Opus", "custom-flow:stories@Opus", "custom-flow:stories@Hydrogen"]));
     expect(flow.current).toBe("custom-flow:stories");
     withCanvas((canvas, edges) => {
         canvas.setFlow(flow);
         expect(edges()).toContain("idea>custom-flow:audience@Opus");
-        expect(edges()).toContain("custom-flow:stories#1>d_" + DEFAULT_STAGE_CONFIGS.design[0]!.toLowerCase());
+        expect(edges()).toContain("custom-flow:stories@Hydrogen>d_" + DEFAULT_STAGE_CONFIGS.design[0]!.toLowerCase());
     });
     // With nothing added, UI Build is laid out exactly as before.
     expect(mainCanvasFlow({ stage: "idea", stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [], lit: ["idea"] }, ["idea"], undefined)).toEqual(idleMain());
+});
+
+it("draws every model in an arena's pool while lighting only the competing contestants, and draws split lanes with their own pools", () => {
+    const flow = definitionCanvasFlow({
+        key: "run", title: "Mix", completedIds: ["custom-flow:arena"], currentId: "custom-flow:split", currentState: "running",
+        slotModels: { "custom-flow:arena": ["Hydrogen", "GPT-6.2 Sol"], "custom-flow:split": ["Sonnet", "Opus"] },
+        chosen: { "custom-flow:arena": 1 },
+        stages: [
+            { id: "custom-flow:arena", title: "Arena", kind: "arena", contestants: 2, models: ["Opus", "Hydrogen", "Sonnet", "GPT-6.2 Sol"] },
+            {
+                id: "custom-flow:split", title: "Split", kind: "split",
+                lanes: [
+                    { id: "a", title: "Lane A", models: ["Sonnet", "Hydrogen"] },
+                    { id: "b", title: "Lane B", models: ["Opus"] },
+                ],
+            },
+        ],
+    });
+    const arenaCol = flow.columns[1]!;
+    expect(arenaCol.nodes?.map(({ label }) => label)).toEqual(["Opus", "Hydrogen", "Sonnet", "GPT-6.2 Sol"]);
+    expect(arenaCol.focus).toEqual(["custom-flow:arena@Hydrogen", "custom-flow:arena@GPT-6.2 Sol"]);
+    expect(arenaCol.feeds).toEqual(["custom-flow:arena@GPT-6.2 Sol"]);
+    expect(flow.reached).toEqual(expect.arrayContaining(["custom-flow:arena@Hydrogen", "custom-flow:arena@GPT-6.2 Sol"]));
+    expect(flow.reached).not.toContain("custom-flow:arena@Opus");
+
+    const splitCol = flow.columns[2]!;
+    expect(splitCol.groups?.map(({ label, nodes }) => [label, nodes.map((n) => n.label)])).toEqual([
+        ["LANE A", ["Sonnet", "Hydrogen"]],
+        ["LANE B", ["Opus"]],
+    ]);
+    expect(flow.reached).toContain("custom-flow:split#0@Sonnet");
+    expect(flow.reached).not.toContain("custom-flow:split#0@Hydrogen");
+    expect(flow.reached).toContain("custom-flow:split#1@Opus");
 });

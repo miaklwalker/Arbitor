@@ -52,3 +52,26 @@ it("gives a stage added to UI Build a card on UI Build's canvas, saving to UI Bu
     expect(stageCard(view, "custom-flow:audience")!.pools[0]!.set(["Opus"])).toMatchObject({ flowId: "feature-ui", stageId: "audience" });
     expect(stageCard(view, "custom-flow:missing")).toBeNull();
 });
+
+it("gives a custom split stage one pool per lane, like Build & Test", () => {
+    const view = {
+        ...base,
+        flows: [{
+            id: "custom:notes", label: "Notes", description: "",
+            stageModelPools: { "work:first": ["Sonnet"], "work:second": ["Hydrogen", "GPT-6.2 Sol"] },
+        }],
+        flowId: "custom:notes",
+        flowGraph: {
+            key: "r", title: "Notes", completedIds: [],
+            stages: [{
+                id: "custom-flow:work", title: "Work", kind: "split",
+                lanes: [{ id: "first", title: "First" }, { id: "second", title: "Second" }],
+            }],
+        },
+    } as ViewState;
+    const card = stageCard(view, "custom-flow:work")!;
+    expect(card.pools.map(({ label, models, set }) => [label, models, set(["Opus"])])).toEqual([
+        ["First models", ["Sonnet"], { type: "setStageModels", flowId: "custom:notes", stageId: "work:first", models: ["Opus"] }],
+        ["Second models", ["Hydrogen", "GPT-6.2 Sol"], { type: "setStageModels", flowId: "custom:notes", stageId: "work:second", models: ["Opus"] }],
+    ]);
+});

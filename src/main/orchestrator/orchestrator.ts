@@ -604,7 +604,12 @@ export class Orchestrator {
                 id: flowStageNodeId(id), title, kind, detail: detail.length > 600 ? `${detail.slice(0, 599)}…` : detail,
                 ...(models?.length ? { models: [...models] } : {}),
                 ...(stage.kind === "arena" ? { contestants: stage.contestants } : {}),
-                ...(stage.kind === "split" ? { lanes: stage.lanes.map((lane) => ({ id: lane.id, title: lane.title })) } : {}),
+                ...(stage.kind === "split" ? {
+                    lanes: stage.lanes.map((lane) => {
+                        const laneModels = pools[`${id}:${lane.id}`];
+                        return { id: lane.id, title: lane.title, ...(laneModels?.length ? { models: [...laneModels] } : {}) };
+                    }),
+                } : {}),
             };
         });
     }
@@ -627,7 +632,9 @@ export class Orchestrator {
             test: ["test", [...candidates("test"), ...(f?.tasks.map((task) => task.testModel) ?? [])]],
         };
         for (const [stageId, pool] of Object.entries(flow?.pools ?? {})) {
-            if (!stageId.includes(":") && !(flow!.flowId === MAIN_FLOW_ID && isBuiltinStageId(stageId))) routes[flowStageNodeId(stageId)] = [flowRoute(flow!.flowId, stageId), [...pool]];
+            const builtinPool = flow!.flowId === MAIN_FLOW_ID
+                && (isBuiltinStageId(stageId) || BUILTIN_STAGES.some(({ pools: keys }) => keys.some(({ key }) => key === stageId)));
+            if (!builtinPool) routes[flowStageNodeId(stageId)] = [flowRoute(flow!.flowId, stageId), [...pool]];
         }
         const key = JSON.stringify([project, workTypes, routes]);
         const cached = this.weightCache.get(key);
@@ -1276,17 +1283,26 @@ export class Orchestrator {
         const known = MODELS.map(({ key }) => key);
         const saved = (this.getSetting(`stageModels:${flowId}`) ?? this.getSetting(`customStageModels:${flowId}`)) as Record<string, unknown> | undefined;
         const pools: Record<string, string[]> = {};
+        const readPool = (key: string, fallbackKey?: string): string[] => {
+            const configured = saved && Object.hasOwn(saved, key) ? saved[key]
+                : fallbackKey && saved && Object.hasOwn(saved, fallbackKey) ? saved[fallbackKey]
+                : undefined;
+            const pool = Array.isArray(configured)
+                ? [...new Set(configured.filter((k): k is string => typeof k === "string").map(resolveModelKey).filter((k) => known.includes(k)))]
+                : [];
+            return pool.length ? pool : [...known];
+        };
         for (const stage of draft?.stages ?? []) {
             if (stage.kind === "builtin") {
                 for (const { key } of BUILTIN_STAGES.find(({ id }) => id === stage.id)?.pools ?? []) pools[key] = this.builtinPool(key, projectId);
                 continue;
             }
             if (stage.kind === "user") continue;
-            const configured = saved && Object.hasOwn(saved, stage.id) ? saved[stage.id] : undefined;
-            const pool = Array.isArray(configured)
-                ? [...new Set(configured.filter((key): key is string => typeof key === "string").map(resolveModelKey).filter((key) => known.includes(key)))]
-                : [];
-            pools[stage.id] = pool.length ? pool : [...known];
+            if (stage.kind === "split") {
+                for (const lane of stage.lanes) pools[`${stage.id}:${lane.id}`] = readPool(`${stage.id}:${lane.id}`, stage.id);
+                continue;
+            }
+            pools[stage.id] = readPool(stage.id);
         }
         return pools;
     }
@@ -1307,7 +1323,8 @@ export class Orchestrator {
         if (!Object.hasOwn(pools, poolKey) || !pool.length || !pool.every((key) => MODELS.some((model) => model.key === key))) return;
         const builtin = flowId === MAIN_FLOW_ID && BUILTIN_STAGES.some(({ pools: keys }) => keys.some(({ key }) => key === poolKey));
         if (!builtin) {
-            const own = Object.fromEntries(Object.entries(pools).filter(([key]) => !key.includes(":") && !isBuiltinStageId(key)));
+            const builtinKeys = new Set<string>(BUILTIN_STAGES.flatMap(({ pools: keys }) => keys.map(({ key }) => key)));
+            const own = Object.fromEntries(Object.entries(pools).filter(([key]) => !(flowId === MAIN_FLOW_ID && (isBuiltinStageId(key) || builtinKeys.has(key)))));
             this.setSetting(`stageModels:${flowId}`, { ...own, [poolKey]: pool });
         } else if (poolKey === "build:build" || poolKey === "build:test") {
             this.workerModels[poolKey === "build:build" ? "build" : "test"] = pool;
@@ -1394,10 +1411,12 @@ export class Orchestrator {
         const startedAt = new Date(this.now());
         const { role, instructions, output, inputs, slot } = call;
         // The pool the run started with, ranked by what routing has learned, as Design's and Behavior's are.
+        const poolKey = slot?.lane ? `${call.stageId}:${slot.lane}` : call.stageId;
         const pinned = f.stagePools ?? f.customStageModels;
-        const pool = this.rankModels(f, flowRoute(flowId, call.stageId), pinned?.[call.stageId] ?? this.stagePools(flowId, f.projectId)[call.stageId] ?? MODELS.map(({ key }) => key));
-        // Parallel calls of one stage each lead with a different model of the pool; the rest are fallbacks.
-        const lead = slot ? slot.index % Math.max(1, pool.length) : 0;
+        const fallbackPools = this.stagePools(flowId, f.projectId);
+        const pool = this.rankModels(f, flowRoute(flowId, poolKey), pinned?.[poolKey] ?? pinned?.[call.stageId] ?? fallbackPools[poolKey] ?? fallbackPools[call.stageId] ?? MODELS.map(({ key }) => key));
+        // Arena contestants each lead with a different model of the pool; split lanes lead with their own pool's top model.
+        const lead = slot && !slot.lane ? slot.index % Math.max(1, pool.length) : 0;
         const candidates = [...pool.slice(lead), ...pool.slice(0, lead)];
         const parallel = slot !== undefined || call.kind === "judge";
         const result = await this.runFlowText({

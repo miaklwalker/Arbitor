@@ -97,24 +97,40 @@ export function stageColumn(stage: FlowCanvasStage, flow: FlowCanvasView, reache
     const modelNode = (id: string, model: string, pinned: boolean): CanvasFlowNode => ({
         id, label: model, pinned, route: { stage: stage.id, model }, clampLabel: true, target: stage.id, exact: true,
     });
-    // Arena contestants and split lanes: one node per slot, its model the one that ran it (or will).
-    const slotModel = (i: number) => flow.slotModels?.[stage.id]?.[i] || pool[i % Math.max(1, pool.length)] || "";
     if (stage.kind === "arena") {
-        const ids = Array.from({ length: stage.contestants ?? 2 }, (_, i) => `${stage.id}#${i}`);
-        if (stageReached) reached.push(...ids);
+        const contestants = stage.contestants ?? 2;
+        const active = (flow.slotModels?.[stage.id] ?? []).filter(Boolean);
+        const competing = active.length ? active : pool.slice(0, contestants);
+        const models = [...new Set([...pool, ...competing])];
+        if (stageReached) reached.push(...competing.map((model) => flowModelNodeId(stage.id, model)));
         const chosen = flow.chosen?.[stage.id];
+        const winner = chosen === undefined ? undefined : flow.slotModels?.[stage.id]?.[chosen];
+        const focus = competing.map((model) => flowModelNodeId(stage.id, model));
         return {
             id: stage.id, title: stage.title, editable,
-            nodes: ids.map((id, i) => modelNode(id, slotModel(i), false)),
-            ...(chosen === undefined ? {} : { feeds: [`${stage.id}#${chosen}`] }),
+            nodes: models.map((model) => modelNode(flowModelNodeId(stage.id, model), model, false)),
+            ...(focus.length ? { focus } : {}),
+            ...(winner ? { feeds: [flowModelNodeId(stage.id, winner)] } : {}),
         };
     }
     if (stage.kind === "split" && stage.lanes?.length) {
-        const ids = stage.lanes.map((_, i) => `${stage.id}#${i}`);
-        if (stageReached) reached.push(...ids);
         return {
             id: stage.id, title: stage.title, editable,
-            groups: stage.lanes.map((lane, i) => ({ label: lane.title.toUpperCase(), nodes: [modelNode(ids[i]!, slotModel(i), false)] })),
+            groups: stage.lanes.map((lane, i) => {
+                const lanePool = lane.models?.length ? lane.models : pool;
+                const chosen = flow.slotModels?.[stage.id]?.[i];
+                const lead = chosen && lanePool.includes(chosen) ? chosen : lanePool[0];
+                const models = chosen && !lanePool.includes(chosen) ? [...lanePool, chosen] : lanePool;
+                const laneRoute = `${stage.id}:${lane.id}`;
+                if (stageReached && lead) reached.push(flowModelNodeId(`${stage.id}#${i}`, lead));
+                return {
+                    label: lane.title.toUpperCase(),
+                    nodes: models.map((model) => ({
+                        ...modelNode(flowModelNodeId(`${stage.id}#${i}`, model), model, models.length === 1),
+                        route: { stage: laneRoute, model },
+                    })),
+                };
+            }),
         };
     }
     if (stage.kind !== "user" && pool.length) {
