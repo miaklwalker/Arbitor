@@ -1,5 +1,5 @@
 import type { FlowOption } from "#shared/flows.ts";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type DesignRound, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type Prototype, type SpecGapPrompt, type WorkflowStepView } from "#shared/contract.ts";
 import { questionPreviewDocument } from "./question-preview.ts";
 import { type ExpandedPreview, ReviewHeader, SendBackComposer, Triptych, VerificationDrawer } from "./final-review.tsx";
@@ -7,6 +7,8 @@ import { escapeTarget } from "./final-review-state.ts";
 import { SavedIdeasCard } from "./saved-ideas.tsx";
 import { OnboardingCard } from "./onboarding.tsx";
 import { BehaviorAnswersCard } from "./behavior-answers-card.tsx";
+import { appendParagraph, composerMetrics, filterShelf, isStartShortcut, type ShelfItem, type ShelfTab } from "./intent-composer.ts";
+import { highlightMatches } from "./saved-ideas-filter.ts";
 import { arenaDock, roundBatchLabel, roundHeading, shouldToggleLove, tileState } from "./prototype-love.ts";
 
 /**
@@ -62,6 +64,8 @@ export function ModalBody(props: {
     specGap: SpecGapPrompt | null;
     workflowSteps?: WorkflowStepView[];
     selectedFlow?: FlowOption | undefined;
+    /** Names the flow of each saved idea on the intent shelf. */
+    flows?: FlowOption[];
     act: Act;
 }) {
     const { modal, permission, specGap, act } = props;
@@ -72,7 +76,7 @@ export function ModalBody(props: {
         case "onboarding":
             return <OnboardingCard modal={modal satisfies OnboardingView} act={act} />;
         case "idea":
-            return <IdeaCard modal={modal} act={act} selectedFlow={props.selectedFlow} workflowSteps={props.workflowSteps ?? []} />;
+            return <IdeaCard modal={modal} act={act} selectedFlow={props.selectedFlow} flows={props.flows ?? []} workflowSteps={props.workflowSteps ?? []} />;
         case "result":
             return <MarkdownReview title={modal.title} markdown={modal.markdown} done={() => act({ type: "flow.finish" })} />;
         case "savedIdeas":
@@ -126,76 +130,198 @@ function MarkdownReview({ title, markdown, done }: { title: string; markdown: st
 
 // ── 01 · INTENT ──────────────────────────────────────────────────────────────
 
-function IdeaCard({ modal, act, workflowSteps, selectedFlow }: { selectedFlow?: FlowOption | undefined; modal: Extract<ModalView, { kind: "idea" }>; act: Act; workflowSteps: WorkflowStepView[] }) {
+const PILL = "rounded-full quiet-box px-3 py-1.5 disabled:opacity-40";
+const LINK = "underline underline-offset-2 text-[var(--muted-foreground)] hover:text-[var(--foreground)]";
+
+function IdeaCard({ modal, act, workflowSteps, selectedFlow, flows }: { selectedFlow?: FlowOption | undefined; flows: FlowOption[]; modal: Extract<ModalView, { kind: "idea" }>; act: Act; workflowSteps: WorkflowStepView[] }) {
     const [prompt, setPrompt] = useState(modal.prompt);
-    const [dismissedFollowUp, setDismissedFollowUp] = useState(false);
-    const input = useRef<HTMLInputElement>(null);
-    useEffect(() => input.current?.focus(), []);
+    /** The text before the last clear, replace, append or save; Undo swaps it back. */
+    const [snapshot, setSnapshot] = useState<string | null>(null);
+    const [tab, setTab] = useState<ShelfTab>("suggestions");
+    const [query, setQuery] = useState("");
+    const [dismissed, setDismissed] = useState<string[]>([]);
+    const [banner, setBanner] = useState("");
+    const [justSavedId, setJustSavedId] = useState<string>();
+    const composer = useRef<HTMLTextAreaElement>(null);
+    const search = useRef<HTMLInputElement>(null);
+
+    const resize = () => {
+        const box = composer.current;
+        if (!box) return;
+        box.style.height = "auto";
+        box.style.height = `${Math.min(Math.max(box.scrollHeight, 112), 360)}px`;
+    };
+    // biome-ignore lint/correctness/useExhaustiveDependencies: measure again whenever the text changes
+    useLayoutEffect(resize, [prompt]);
+    // biome-ignore lint/correctness/useExhaustiveDependencies: rewrapping on a window resize changes the height
     useEffect(() => {
-        if (modal.saved) setPrompt("");
+        window.addEventListener("resize", resize);
+        return () => window.removeEventListener("resize", resize);
+    }, []);
+    useEffect(() => {
+        composer.current?.focus();
+        composer.current?.setSelectionRange(composer.current.value.length, composer.current.value.length);
+    }, []);
+    // The undo snapshot was taken when Save was clicked, so this clear leaves it alone.
+    // biome-ignore lint/correctness/useExhaustiveDependencies: react to each successful save, not to list updates
+    useEffect(() => {
+        if (!modal.saved) return;
+        setPrompt("");
+        setTab("saved");
+        setJustSavedId(modal.savedIdeas?.[0]?.id);
+        setBanner("Saved paragraph to your ideas list.");
     }, [modal.saved, modal.savedCount]);
-    const start = () => prompt.trim() && act({ type: "start", prompt });
+
+    const empty = !prompt.trim();
+    const start = () => !empty && act({ type: "start", prompt });
+    const change = (next: string) => {
+        setSnapshot(prompt);
+        setPrompt(next);
+        composer.current?.focus();
+    };
+    const undo = () => {
+        if (snapshot === null) return;
+        setSnapshot(prompt);
+        setPrompt(snapshot);
+        composer.current?.focus();
+    };
+    const save = () => {
+        setSnapshot(prompt);
+        setBanner("");
+        composer.current?.focus();
+        act({ type: "savedIdeas.save", prompt });
+    };
+
+    const savedMeta = (idea: NonNullable<typeof modal.savedIdeas>[number]) => {
+        const project = idea.id === justSavedId ? modal.project : idea.projectId === null ? "No project assigned" : null;
+        const flow = idea.id === justSavedId ? "Saved just now" : flows.find(({ id }) => id === (idea.flowId ?? "feature-ui"))?.label ?? idea.flowId ?? "Feature UI";
+        return [project, flow].filter(Boolean).join(" · ");
+    };
+    const items: ShelfItem[] = [
+        ...(modal.followUpIdea ? [{ id: "follow-up", kind: "suggestion", badge: "Suggested follow-up", meta: "From last run", text: modal.followUpIdea } as const] : []),
+        ...(modal.reviewProposal ? [{ id: "review-proposal", kind: "suggestion", badge: "Review proposal", meta: "Previous review", text: modal.reviewProposal } as const] : []),
+        ...(modal.savedIdeas ?? []).map((idea): ShelfItem => ({ id: `saved:${idea.id}`, kind: "saved", badge: "Saved idea", meta: savedMeta(idea), text: idea.prompt })),
+    ].filter(({ id }) => !dismissed.includes(id));
+    const visible = filterShelf(items, tab, query);
+    const tabs: { id: ShelfTab; label: string }[] = [
+        { id: "suggestions", label: `Suggestions (${filterShelf(items, "suggestions", "").length})` },
+        { id: "saved", label: `Saved ideas (${filterShelf(items, "saved", "").length})` },
+        { id: "all", label: "All" },
+    ];
+    const reviewLink = modal.completedReview && (
+        <button type="button" onClick={() => act({ type: "openCompletedReview" })} className={LINK}>
+            {modal.reviewHasProposal ? "Previous review · suggestion available" : "Previous review"}
+        </button>
+    );
+    const reviewOnCard = visible.some(({ id }) => id === "review-proposal");
+    const showSteps = (!selectedFlow || selectedFlow.stages.some(({ kind }) => kind === "builtin")) && workflowSteps.length > 0;
+
     return (
         <div className="space-y-5">
-            <div className="flex items-center justify-between text-xs font-mono text-[var(--muted-foreground)]">
-                <span>01 · INTENT</span>
-                <button type="button" className="hover:text-[var(--foreground)]" onClick={() => act({ type: "savedIdeas.open", draft: prompt })}>
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs font-mono text-[var(--muted-foreground)]">
+                <div className="flex flex-wrap items-center gap-2">
+                    <span className="tracking-wider text-[var(--foreground)]">01 · INTENT</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{composerMetrics(prompt)}</span>
+                </div>
+                <button type="button" className={PILL} onClick={() => { setTab("saved"); search.current?.focus(); }}>
                     Saved ({modal.savedCount ?? 0})
                 </button>
             </div>
-            <input
-                ref={input}
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && start()}
-                placeholder="What would you like to do?"
-                className="w-full bg-transparent text-base sm:text-lg font-normal pb-3 hairline-b focus:outline-none placeholder:text-[var(--muted-foreground)]"
-            />
-            {(prompt || modal.completedReview || (modal.followUpIdea && !dismissedFollowUp)) && (
-                <div className="flex flex-wrap items-baseline gap-x-4 gap-y-2 text-xs font-mono">
-                    {prompt && <button type="button" onClick={() => { setPrompt(""); input.current?.focus(); }} className="underline">Clear idea</button>}
-                    {modal.completedReview && (
-                        <button type="button" onClick={() => act({ type: "openCompletedReview" })} className="underline">{modal.reviewHasProposal ? "Previous review · suggestion available" : "Previous review"}</button>
-                    )}
-                    {modal.followUpIdea && !dismissedFollowUp && !prompt && (
-                        <details className="min-w-0 open:w-full">
-                            <summary className="cursor-pointer text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Suggested follow-up</summary>
-                            <div className="mt-2 space-y-2 rounded-xl quiet-box p-3">
-                                <p className="whitespace-pre-wrap break-words font-sans">{modal.followUpIdea}</p>
-                                <div className="flex gap-3">
-                                    <button type="button" className="underline" onClick={() => { setPrompt(modal.followUpIdea ?? ""); setDismissedFollowUp(true); input.current?.focus(); }}>Use idea</button>
-                                    <button type="button" className="text-[var(--muted-foreground)]" onClick={() => setDismissedFollowUp(true)}>Dismiss</button>
-                                </div>
-                            </div>
-                        </details>
-                    )}
+
+            <div className="intent-composer quiet-box rounded-2xl px-4 pt-4 pb-3">
+                <textarea
+                    ref={composer}
+                    rows={4}
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-label="Intent"
+                    value={prompt}
+                    onChange={(event) => setPrompt(event.target.value)}
+                    onKeyDown={(event) => {
+                        if (!isStartShortcut(event)) return;
+                        event.preventDefault();
+                        start();
+                    }}
+                    placeholder="What would you like to do?"
+                    className="block w-full min-h-[112px] max-h-[360px] resize-none overflow-y-auto bg-transparent text-base leading-relaxed focus:outline-none placeholder:text-[var(--muted-foreground)]"
+                />
+                <div className="mt-3 pt-2.5 hairline-t flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[var(--muted-foreground)]">
+                    <span>Enter adds newline · ⌘Enter starts run</span>
+                    <div className="ml-auto flex items-center gap-3">
+                        {snapshot !== null && <button type="button" className={LINK} onClick={undo}>Undo change</button>}
+                        {prompt && <button type="button" className={LINK} onClick={() => change("")}>Clear idea</button>}
+                    </div>
                 </div>
-            )}
-            <div className="flex flex-wrap items-center gap-3">
-                {!selectedFlow?.id.startsWith("custom:") && <button
-                    type="button"
-                    onClick={() => act({ type: "chooseProject" })}
-                    className="text-xs font-mono text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition"
-                >
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+                {!selectedFlow?.id.startsWith("custom:") && <button type="button" onClick={() => act({ type: "chooseProject" })} className={PILL}>
                     {modal.project ? `project · ${modal.project}` : "choose project…"}
                 </button>}
-                <div className="ml-auto flex flex-wrap items-center justify-end gap-2 text-xs font-mono">
-                    <button type="button" disabled={!prompt.trim()} onClick={() => act({ type: "savedIdeas.save", prompt })} className="rounded-full quiet-box px-4 py-2 disabled:opacity-40">
+                {selectedFlow && <span className="text-[var(--muted-foreground)]">flow · {selectedFlow.label}</span>}
+                {!reviewOnCard && reviewLink}
+                <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+                    <button type="button" disabled={empty} onClick={save} className="rounded-full quiet-box px-4 py-2 disabled:opacity-40">
                         Save for later
                     </button>
-                    <button type="button" disabled={!prompt.trim()} onClick={start} className="px-5 py-2 rounded-full selected-fill font-medium hover:opacity-90 transition disabled:opacity-40">
+                    <button type="button" disabled={empty} onClick={start} className="px-5 py-2 rounded-full selected-fill font-medium hover:opacity-90 transition disabled:opacity-40">
                         Start ↵
                     </button>
                 </div>
             </div>
-            {(!selectedFlow || selectedFlow.stages.some(({ kind }) => kind === "builtin")) && workflowSteps.length > 0 && <ul className="space-y-1 text-xs font-mono text-[var(--muted-foreground)]" aria-label="Workflow steps for this run">
-                {workflowSteps.map((step) => <li key={step.id}>{step.label}{step.oneTime ? " · next run only" : ""}</li>)}
-            </ul>}
+
             {modal.saveError && <p role="alert" className="text-xs">{modal.saveError}</p>}
-            {modal.saved && !prompt && <p role="status" className="text-xs text-[var(--muted-foreground)]">Saved for later.</p>}
+            {banner && <div className="subtle-fill quiet-box rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs font-mono">
+                <span role="status">{banner}</span>
+                <button type="button" className={LINK} onClick={() => setBanner("")}>Dismiss</button>
+            </div>}
+
+            <section aria-label="Suggestions and saved ideas" className="hairline-t pt-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                    <div className="flex flex-wrap gap-1.5">
+                        {tabs.map(({ id, label }) => (
+                            <button key={id} type="button" aria-pressed={tab === id} className={`${PILL} ${tab === id ? "selected-fill font-medium" : ""}`} onClick={() => setTab(id)}>{label}</button>
+                        ))}
+                    </div>
+                    <input
+                        ref={search}
+                        type="search"
+                        value={query}
+                        onChange={(event) => setQuery(event.target.value)}
+                        placeholder="Filter suggestions & ideas…"
+                        aria-label="Filter suggestions and saved ideas"
+                        className="quiet-box rounded-full px-3 py-1.5 min-w-48 focus:outline-none focus-visible:border-[var(--foreground)] placeholder:text-[var(--muted-foreground)]"
+                    />
+                </div>
+                {visible.length === 0 && <p className="quiet-box rounded-xl p-3.5 text-sm text-[var(--muted-foreground)]">No matching suggestions or saved ideas.</p>}
+                <ul className="space-y-2.5">
+                    {visible.map((item) => (
+                        <li key={item.id} className="intent-card quiet-box rounded-xl p-3.5 space-y-2" data-kind={item.kind}>
+                            <div className="flex items-center justify-between gap-2 text-xs font-mono text-[var(--muted-foreground)]">
+                                <span className="rounded-full quiet-box px-2 py-0.5 uppercase tracking-wide text-[var(--foreground)]">{item.badge}</span>
+                                <span className="min-w-0 text-right break-words">{item.meta}</span>
+                            </div>
+                            <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+                                {highlightMatches(item.text, query).map((segment, index) => segment.match
+                                    // biome-ignore lint/suspicious/noArrayIndexKey: segments have no identity beyond their position
+                                    ? <mark key={index}>{segment.text}</mark>
+                                    : segment.text)}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                                <button type="button" className={PILL} onClick={() => { change(item.text); setBanner(`Loaded "${item.badge}" into composer.`); }}>Replace editor</button>
+                                <button type="button" className={PILL} onClick={() => { change(appendParagraph(prompt, item.text)); setBanner(`Appended "${item.badge}" as a new paragraph.`); }}>+ Append paragraph</button>
+                                {item.id === "review-proposal" && reviewLink}
+                                {item.kind === "suggestion" && <button type="button" className={`ml-auto ${LINK}`} onClick={() => setDismissed((ids) => [...ids, item.id])}>Dismiss</button>}
+                            </div>
+                        </li>
+                    ))}
+                </ul>
+            </section>
+
+            {showSteps && <p className="text-xs font-mono text-[var(--muted-foreground)]" aria-label="Workflow steps for this run">
+                Pipeline: {workflowSteps.map((step) => step.oneTime ? `${step.label} (next run only)` : step.label).join(" → ")}
+            </p>}
         </div>
     );
 }
