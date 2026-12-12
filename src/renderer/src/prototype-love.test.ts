@@ -1,9 +1,9 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { Action, ModalView, Prototype } from "#shared/contract.ts";
+import type { Action, DesignRound, ModalView, Prototype } from "#shared/contract.ts";
 import { ModalBody } from "./modal.tsx";
-import { designStatusLine, shouldToggleLove } from "./prototype-love.ts";
+import { arenaDock, designStatusLine, roundBatchLabel, roundHeading, shouldToggleLove, tileState } from "./prototype-love.ts";
 
 type DesignModal = Extract<ModalView, { kind: "design" }>;
 
@@ -659,7 +659,7 @@ describe("shouldToggleLove (L-key guard)", () => {
 });
 
 describe("DesignCard heart-beside-select rendering and interactions", () => {
-    it("renders stage header hint, action row order (No, Love, Select), aria-pressed, and default status line", () => {
+    it("renders the header hint and separate No, Love and Select actions", () => {
         const html = renderDesign(
             designModal([
                 proto("1", "Alpha", { tag: "01" }),
@@ -677,8 +677,6 @@ describe("DesignCard heart-beside-select rendering and interactions", () => {
         expect(html).toContain("Select 01 →");
         expect(html).toContain("Select 02 →");
         expect(html).not.toContain('placeholder="What do you love? (optional)"');
-        expect(html).toContain('role="status"');
-        expect(html).toContain("Love as many as you like. It doesn&#x27;t select anything.");
 
         // Action row order inside the first card: No -> ♡ Love -> More like this -> Select 01 →
         const noIdx = html.search(/>\s*No\s*<\/button>/);
@@ -691,7 +689,7 @@ describe("DesignCard heart-beside-select rendering and interactions", () => {
         expect(selectIdx).toBeGreaterThan(moreIdx);
     });
 
-    it("shows filled ♥ Loved state, optional single-line note input only when loved, and default idle status", () => {
+    it("shows filled ♥ Loved state and an optional single-line note input only when loved", () => {
         const html = renderDesign(
             designModal([
                 proto("1", "Alpha", { tag: "01", loved: true, loveNote: "Airy spacing" }),
@@ -712,7 +710,6 @@ describe("DesignCard heart-beside-select rendering and interactions", () => {
         expect(html).not.toContain("Kept hidden note");
         expect(html).not.toMatch(/<input[^>]*placeholder="What do you love\? \(optional\)"[^>]*required/);
 
-        expect(html).toContain("Love as many as you like. It doesn&#x27;t select anything.");
     });
 
     it("keeps love usable after a pick and displays Building from status", () => {
@@ -822,27 +819,6 @@ describe("DesignCard heart-beside-select rendering and interactions", () => {
 });
 
 describe("DesignCard header strip, More like this, and Inline Steer Dock", () => {
-    it("renders header strip round indicator, inline dock strictly between grid and footer, and idle dock copy", () => {
-        const html = renderDesign(threeModelDesignModal({ round: 4 }));
-
-        expect(html).toContain("DESIGN ARENA · ROUND 4");
-        expect(html).toContain("3 of 3 prototypes");
-        expect(html).toContain("L loves hovered");
-
-        expect(html).toContain("Want another round across all 3 models?");
-        expect(html).toContain("Click &quot;More like this&quot; on any card above, or reject all 3 below.");
-        expect(html).toContain("None of these, try again");
-        expect(html).not.toContain('role="alert"');
-
-        // Inline Steer Dock appears strictly after the prototype grid and strictly before the footer bar.
-        const lastCardSelectIdx = html.indexOf("Select gemini →");
-        const dockIdx = html.indexOf("None of these, try again");
-        const footerStatusIdx = html.indexOf('role="status"');
-        expect(lastCardSelectIdx).toBeGreaterThan(-1);
-        expect(dockIdx).toBeGreaterThan(lastCardSelectIdx);
-        expect(footerStatusIdx).toBeGreaterThan(dockIdx);
-    });
-
     it("adapts dock counts dynamically from designModels and falls back to modelCount / unique modelKeys", () => {
         const twoModelHtml = renderDesign(
             designModal(
@@ -854,7 +830,6 @@ describe("DesignCard header strip, More like this, and Inline Steer Dock", () =>
             ),
         );
         expect(twoModelHtml).toContain("Want another round across all 2 models?");
-        expect(twoModelHtml).toContain("reject all 2 below.");
 
         const fallbackFourHtml = renderDesign(
             designModal(
@@ -867,9 +842,8 @@ describe("DesignCard header strip, More like this, and Inline Steer Dock", () =>
                 { round: 2, modelCount: 4 },
             ),
         );
-        expect(fallbackFourHtml).toContain("DESIGN ARENA · ROUND 2");
+        expect(fallbackFourHtml).toContain("DESIGN ARENA · ROUND 1 (LIVE)");
         expect(fallbackFourHtml).toContain("Want another round across all 4 models?");
-        expect(fallbackFourHtml).toContain("reject all 4 below.");
     });
 
     it("renders Selected <tag>, disables all Select buttons and the picked card's No button when pickedProtoId is set", () => {
@@ -892,41 +866,10 @@ describe("DesignCard header strip, More like this, and Inline Steer Dock", () =>
         expect(html).toMatch(/<button[^>]*disabled[^>]*>Select gemini →<\/button>/);
     });
 
-    it("renders busy state for more and none modes, disables all card actions, and renders inline steerError alert", () => {
-        const busyMoreHtml = renderDesign(
-            threeModelDesignModal({
-                busy: { mode: "more", protoName: "Alpha", note: "Crisper spacing" },
-            }),
-        );
-        expect(busyMoreHtml).toContain("Asking");
-        expect(busyMoreHtml).toContain("claude");
-        expect(busyMoreHtml).toContain("codex");
-        expect(busyMoreHtml).toContain("gemini");
-        expect(busyMoreHtml).toContain("for 3 prototypes like &quot;Alpha&quot;");
-        expect(busyMoreHtml).toContain("Steer: &quot;Crisper spacing&quot;");
-        expect(busyMoreHtml).toContain("Generating…");
-        expect(busyMoreHtml).not.toContain("None of these, try again");
-        expect(busyMoreHtml).toMatch(/<button[^>]*disabled[^>]*>[^<]*More like this/);
-        expect(busyMoreHtml).toMatch(/<button[^>]*disabled[^>]*>[^<]*♡ Love/);
-        expect(busyMoreHtml).toMatch(/<button[^>]*disabled[^>]*>[^<]*Select claude →/);
-
-        const busyNoneBlankHtml = renderDesign(
-            threeModelDesignModal({
-                busy: { mode: "none", note: "" },
-            }),
-        );
-        expect(busyNoneBlankHtml).toContain("Asking");
-        expect(busyNoneBlankHtml).toContain("for 3 fresh prototypes");
-        expect(busyNoneBlankHtml).toContain("Sending without optional note…");
-        expect(busyNoneBlankHtml).toContain("Generating…");
-
-        const errorHtml = renderDesign(
-            threeModelDesignModal({
-                steerError: "All arena models timed out",
-            }),
-        );
-        expect(errorHtml).toContain('role="alert"');
-        expect(errorHtml).toContain("All arena models timed out");
+    it("renders the steer error inline", () => {
+        const html = renderDesign(threeModelDesignModal({ steerError: "All arena models timed out" }));
+        expect(html).toContain('role="alert"');
+        expect(html).toContain("All arena models timed out");
     });
 
     it("stages More like this with aria-pressed, data-staged, target list, footer status, switching, toggle-off, and Cancel", async () => {
@@ -952,16 +895,14 @@ describe("DesignCard header strip, More like this, and Inline Steer Dock", () =>
             expect(harness.isCardStaged("Beta")).toBe(false);
 
             const alphaTreeText = textContent(harness.getTree());
-            expect(alphaTreeText).toContain('Remix "Alpha" across all 3 models');
-            expect(alphaTreeText).toContain("Target:");
+            expect(alphaTreeText).toContain('Remix "Alpha" (Round 1) across 3 models');
             expect(alphaTreeText).toContain("claude");
             expect(alphaTreeText).toContain("codex");
             expect(alphaTreeText).toContain("gemini");
-            expect(alphaTreeText).toContain("3 new prototypes (note is optional)");
+            expect(alphaTreeText).toContain("Adds Round 2 to the top of the filmstrip (note is optional)");
             expect(harness.findInputs().some((i) => i.props?.placeholder === "Keep or change? (optional)")).toBe(true);
             expect(harness.findButton("Cancel")).toBeTruthy();
             expect(harness.findButton("Send to 3 models →")).toBeTruthy();
-            expect(textContent(harness.findByRole("status"))).toContain('Ready to send "Alpha" to all 3 models.');
 
             // Switch to Beta directly by clicking Beta's More like this button.
             harness.click(afterAlphaMore[1]!);
@@ -970,14 +911,12 @@ describe("DesignCard header strip, More like this, and Inline Steer Dock", () =>
             expect(afterBetaMore[1]!.props?.["aria-pressed"]).toBe(true);
             expect(harness.isCardStaged("Alpha")).toBe(false);
             expect(harness.isCardStaged("Beta")).toBe(true);
-            expect(textContent(harness.getTree())).toContain('Remix "Beta" across all 3 models');
-            expect(textContent(harness.findByRole("status"))).toContain('Ready to send "Beta" to all 3 models.');
+            expect(textContent(harness.getTree())).toContain('Remix "Beta" (Round 1) across 3 models');
 
             // Clicking Beta's More like this again toggles back to idle.
             harness.click(afterBetaMore[1]!);
             expect(harness.isCardStaged("Beta")).toBe(false);
             expect(harness.findButton("None of these, try again")).toBeTruthy();
-            expect(textContent(harness.findByRole("status"))).toContain("Love as many as you like.");
 
             // Staging Alpha then clicking Cancel returns to idle and clears staged state.
             harness.click(harness.findButtons((label) => label === "More like this")[0]!);
@@ -991,43 +930,7 @@ describe("DesignCard header strip, More like this, and Inline Steer Dock", () =>
         }
     });
 
-    it("stages None of these, try again, switches directly to More like this, and cancels back to idle", async () => {
-        const harness = await mountDesignModal(threeModelDesignModal({ round: 2 }), () => {});
-        try {
-            harness.click(harness.findButton("None of these, try again"));
-
-            expect(harness.isCardStaged("Alpha")).toBe(false);
-            expect(harness.isCardStaged("Beta")).toBe(false);
-            expect(harness.isCardStaged("Gamma")).toBe(false);
-            for (const btn of harness.findButtons((label) => label === "More like this")) {
-                expect(btn.props?.["aria-pressed"]).toBe(false);
-            }
-
-            const treeText = textContent(harness.getTree());
-            expect(treeText).toContain("None of these — discard batch and try again");
-            expect(treeText).toContain("3 new prototypes (note is optional)");
-            expect(harness.findInputs().some((i) => i.props?.placeholder === "What missed? (optional)")).toBe(true);
-            expect(harness.findButton("Cancel")).toBeTruthy();
-            expect(harness.findButton("Try again (3 models) →")).toBeTruthy();
-            expect(textContent(harness.findByRole("status"))).toContain("Ready to discard Round 2 and request 3 fresh prototypes.");
-
-            // Clicking More like this on Gamma transitions directly from none to more.
-            harness.click(harness.findButtons((label) => label === "More like this")[2]!);
-            expect(harness.isCardStaged("Gamma")).toBe(true);
-            expect(textContent(harness.getTree())).toContain('Remix "Gamma" across all 3 models');
-            expect(harness.findButton("Send to 3 models →")).toBeTruthy();
-
-            // Cancel -> back to idle -> enter none -> Cancel -> back to idle.
-            harness.click(harness.findButton("Cancel"));
-            harness.click(harness.findButton("None of these, try again"));
-            harness.click(harness.findButton("Cancel"));
-            expect(harness.findButton("None of these, try again")).toBeTruthy();
-        } finally {
-            harness.unmount();
-        }
-    });
-
-    it("dispatches iterateDesign for more and none via click or Enter, with empty or filled steer notes, and includes rejected IDs", async () => {
+    it("dispatches an optional remix note and rejected IDs via click or Enter", async () => {
         const actions: Action[] = [];
         const harness = await mountDesignModal(threeModelDesignModal(), (a) => actions.push(a));
         try {
@@ -1055,34 +958,6 @@ describe("DesignCard header strip, More like this, and Inline Steer Dock", () =>
                 },
             ]);
 
-            // 3. Restore Beta, cancel staged more mode back to idle, switch to none, and submit empty note via click.
-            actions.length = 0;
-            harness.click(harness.findButton("Restore"));
-            harness.click(harness.findButton("Cancel"));
-            harness.click(harness.findButton("None of these, try again"));
-            harness.click(harness.findButton("Try again (3 models) →"));
-            expect(actions).toHaveLength(1);
-            expect(actions[0]).toMatchObject({ type: "iterateDesign", mode: "none" });
-            expect(["", undefined]).toContain((actions[0] as Extract<Action, { type: "iterateDesign" }>).note);
-            expect((actions[0] as Extract<Action, { type: "iterateDesign" }>).rejected ?? []).toEqual([]);
-
-            // 4. Reset dock via Cancel, re-enter none, hide Gamma, and submit note via Enter key.
-            actions.length = 0;
-            harness.click(harness.findButton("Cancel"));
-            harness.click(harness.findButton("None of these, try again"));
-            harness.click(harness.findButtons((label) => label === "No")[2]!); // hide Gamma (p3)
-            const noneInput = harness.findInputs().find((i) => i.props?.placeholder === "What missed? (optional)")!;
-            harness.type(noneInput, "Too dense");
-            const updatedNoneInput = harness.findInputs().find((i) => i.props?.placeholder === "What missed? (optional)")!;
-            harness.pressEnter(updatedNoneInput);
-            expect(actions).toEqual([
-                {
-                    type: "iterateDesign",
-                    mode: "none",
-                    note: "Too dense",
-                    rejected: ["p3"],
-                },
-            ]);
         } finally {
             harness.unmount();
         }
@@ -1114,7 +989,7 @@ describe("DesignCard header strip, More like this, and Inline Steer Dock", () =>
         }
     });
 
-    it("preserves staged mode and typed steer note across busy -> steerError failure, and resets on round increment", async () => {
+    it("preserves staged mode and typed steer note across busy -> steerError failure", async () => {
         const actions: Action[] = [];
         const baseModal = threeModelDesignModal({ round: 1 });
         const harness = await mountDesignModal(baseModal, (a) => actions.push(a));
@@ -1137,7 +1012,7 @@ describe("DesignCard header strip, More like this, and Inline Steer Dock", () =>
                 busy: { mode: "more", protoName: "Alpha", note: "Preserve the compact rail" },
             });
             expect(textContent(harness.getTree())).toContain("Generating…");
-            for (const btn of harness.findButtons((l) => l === "No" || l === "♡ Love" || l === "More like this" || l.startsWith("Select "))) {
+            for (const btn of harness.findButtons((l) => l === "No" || l === "More like this" || l.startsWith("Select "))) {
                 expect(btn.props?.disabled).toBe(true);
             }
 
@@ -1156,46 +1031,6 @@ describe("DesignCard header strip, More like this, and Inline Steer Dock", () =>
                 expect(btn.props?.disabled).toBeFalsy();
             }
 
-            // Now verify failure recovery in None mode as well.
-            harness.click(harness.findButton("Cancel"));
-            harness.click(harness.findButton("None of these, try again"));
-            const noneInput = harness.findInputs().find((i) => i.props?.placeholder === "What missed? (optional)")!;
-            harness.type(noneInput, "Needs warmer tone");
-            harness.update({
-                ...baseModal,
-                busy: { mode: "none", note: "Needs warmer tone" },
-            });
-            expect(textContent(harness.getTree())).toContain("Generating…");
-            harness.update({
-                ...baseModal,
-                busy: undefined,
-                steerError: "Quota exceeded",
-            });
-            expect(textContent(harness.findByRole("alert"))).toContain("Quota exceeded");
-            const preservedNoneInput = harness.findInputs().find((i) => i.props?.placeholder === "What missed? (optional)");
-            expect(preservedNoneInput?.props?.value).toBe("Needs warmer tone");
-            expect(harness.findButton("Try again (3 models) →")).toBeTruthy();
-
-            // Finally, hide a card and transition to Round 2 success -> clears hidden/staged/error and resets dock to idle.
-            harness.click(harness.findButtons((label) => label === "No")[0]!);
-            expect(textContent(harness.getTree())).toContain("2 of 3 prototypes");
-            harness.update(
-                designModal(
-                    [
-                        proto("p4", "Delta", { tag: "claude", modelKey: "claude" }),
-                        proto("p5", "Epsilon", { tag: "codex", modelKey: "codex" }),
-                        proto("p6", "Zeta", { tag: "gemini", modelKey: "gemini" }),
-                    ],
-                    { round: 2, designModels: ["claude", "codex", "gemini"], modelCount: 3 },
-                ),
-            );
-            const round2Text = textContent(harness.getTree());
-            expect(round2Text).toContain("DESIGN ARENA · ROUND 2");
-            expect(round2Text).toContain("3 of 3 prototypes");
-            expect(harness.findByRole("alert")).toEqual([]);
-            expect(harness.findButtons((label) => label === "Restore")).toEqual([]);
-            expect(harness.findButton("None of these, try again")).toBeTruthy();
-            expect(harness.isCardStaged("Delta")).toBe(false);
         } finally {
             harness.unmount();
         }
@@ -1213,15 +1048,253 @@ describe("DesignCard header strip, More like this, and Inline Steer Dock", () =>
         try {
             harness.click(harness.findButtons((label) => label === "More like this")[0]!);
             const moreText = textContent(harness.getTree());
-            expect(moreText).toContain('Remix "Alpha" across all 2 models');
+            expect(moreText).toContain('Remix "Alpha" (Round 1) across 2 models');
             expect(moreText).toContain("Opus");
             expect(moreText).toContain("Codex");
-            expect(moreText).toContain("2 new prototypes (note is optional)");
+            expect(moreText).toContain("Adds Round 2 to the top of the filmstrip (note is optional)");
             expect(harness.findButton("Send to 2 models →")).toBeTruthy();
 
             harness.click(harness.findButton("Cancel"));
+            expect(harness.findButton("None of these, try again")).toBeTruthy();
+        } finally {
+            harness.unmount();
+        }
+    });
+});
+
+describe("round filmstrip helpers", () => {
+    it("labels singular and plural batches and distinguishes live and archived headings", () => {
+        expect(roundBatchLabel(1)).toBe("1 batch");
+        expect(roundBatchLabel(3)).toBe("3 batches");
+        expect(roundHeading(3, true)).toBe("DESIGN ARENA · ROUND 3 (LIVE)");
+        expect(roundHeading(1, false)).toBe("DESIGN ARENA · ROUND 1 (ARCHIVED)");
+    });
+
+    it("marks only matching sources and prefers love when both markers apply", () => {
+        const candidate = proto("p1", "Alpha");
+        const loved = { ...candidate, loved: true };
+        expect(tileState(candidate, undefined)).toBe("plain");
+        expect(tileState(candidate, ["p10"])).toBe("plain");
+        expect(tileState(candidate, ["p1"])).toBe("source");
+        expect(tileState(loved, undefined)).toBe("loved");
+        expect(tileState(loved, ["p1"])).toBe("loved");
+    });
+
+    it("describes idle and staged docks using the live round and actual model count", () => {
+        const archived = { viewedRound: 1, liveRound: 3, modelCount: 4 };
+        expect(arenaDock({ ...archived, viewedRound: 3 }).title).toBe("Want another round across all 4 models?");
+        expect(arenaDock(archived)).toEqual({
+            title: "Viewing Round 1 · Pin any card to compare against Round 3",
+            subtitle: "Earlier rounds stay archived in the filmstrip rail.",
+        });
+        expect(arenaDock({ ...archived, staged: { name: "Alpha", round: 1 } })).toEqual({
+            title: 'Remix "Alpha" (Round 1) across 4 models',
+            subtitle: "Adds Round 4 to the top of the filmstrip (note is optional)",
+        });
+    });
+});
+
+function filmstripRounds(): DesignRound[] {
+    return [
+        {
+            round: 1,
+            reason: "Initial batch",
+            prototypes: [proto("a", "Alpha"), proto("b", "Beta", { loved: true }), proto("c", "Gamma")],
+            sourceIds: ["a", "b"],
+        },
+        { round: 2, reason: 'Remixed "Alpha" · Keep the sidebar', prototypes: [proto("d", "Delta")] },
+        {
+            round: 3,
+            reason: 'After "None of these"',
+            prototypes: [proto("e", "Epsilon")],
+            failedModels: ["codex"],
+        },
+    ];
+}
+
+function filmstripModal(rounds = filmstripRounds(), over: Partial<DesignModal> = {}): DesignModal {
+    const live = rounds[rounds.length - 1]!;
+    return designModal(live.prototypes, {
+        rounds,
+        liveRound: live.round,
+        modelCount: 2,
+        designModels: ["claude", "codex"],
+        ...over,
+    });
+}
+
+function renderedRoundEntries(html: string) {
+    return [...html.matchAll(/<button\b([^>]*\bdata-round="(\d+)"[^>]*)>([\s\S]*?)<\/button>/g)]
+        .map(([, attributes, round, body]) => ({
+            round: Number(round),
+            selected: /\baria-selected="([^"]+)"/.exec(attributes!)?.[1],
+            body: body!,
+            tiles: [...body!.matchAll(/\bdata-tile-state="([^"]+)"/g)].map(([, state]) => state),
+        }));
+}
+
+function clickRound(harness: MountedModalHarness, round: number) {
+    const buttons = harness.findButtons((_, el) => String(el.props?.["data-round"]) === String(round));
+    expect(buttons).toHaveLength(1);
+    harness.click(buttons[0]!);
+}
+
+describe("Design Arena round filmstrip", () => {
+    it("opens on the live batch and renders round buttons newest first with ordered status tiles", () => {
+        const html = renderDesign(filmstripModal());
+        for (const copy of [
+            "◧ Filmstrip (3)", "DESIGN ARENA · ROUND 3 (LIVE)", "All Rounds", "3 batches",
+            "Pin any past card to compare side-by-side", "L loves hovered",
+            "Want another round across all 2 models?", "None of these, try again",
+            "Click any round in the filmstrip to preview or pin an earlier candidate.", "Batch 3 of 3",
+        ]) {
+            expect(html).toContain(copy);
+        }
+        const entries = renderedRoundEntries(html);
+        expect(entries.map(({ round, selected }) => [round, selected])).toEqual([
+            [3, "true"], [2, "false"], [1, "false"],
+        ]);
+        const [live, remix, first] = entries;
+        expect(live!.body).toContain("Round 3");
+        expect(live!.body).toContain("● Live");
+        expect(live!.body).toContain("After &quot;None of these&quot;");
+        expect(live!.tiles).toContain("failed");
+        expect(remix!.body).toContain("Round 2");
+        expect(remix!.body).toContain("Archived");
+        expect(remix!.body).toContain("Remixed &quot;Alpha&quot; · Keep the sidebar");
+        expect(first!.body).toContain("Round 1");
+        expect(first!.body).toContain("Initial batch");
+        expect(first!.tiles).toEqual(["source", "loved", "plain"]);
+        expect(first!.body).toContain("↻");
+        expect(first!.body).toContain("♥");
+        expect(html).toContain("Epsilon pitch");
+        expect(html).not.toContain("Alpha pitch");
+    });
+
+    it("falls back to one live batch for a modal without rounds", () => {
+        const html = renderDesign(designModal([proto("legacy", "Legacy")], { round: 4 }));
+        expect(html).toContain("◧ Filmstrip (1)");
+        expect(html).toContain("1 batch");
+        expect(html).toContain("DESIGN ARENA · ROUND 1 (LIVE)");
+        expect(html).toContain("Batch 1 of 1");
+        expect(html).toContain("Legacy pitch");
+        expect(renderedRoundEntries(html)).toEqual([
+            expect.objectContaining({ round: 1, selected: "true", tiles: ["plain"] }),
+        ]);
+    });
+
+    it("keeps the archived view when collapsing the drawer and compares a single pin across rounds", async () => {
+        const harness = await mountDesignModal(filmstripModal(), () => {});
+        try {
+            clickRound(harness, 1);
+            expect(textContent(harness.getTree())).toContain("Viewing Round 1 · Pin any card to compare against Round 3");
+            expect(harness.findButtons((label) => label === "None of these, try again")).toHaveLength(0);
+            harness.click(harness.findButton(/Filmstrip \(3\)/));
+            expect(harness.findButtons((_, el) => el.props?.["data-round"] !== undefined)).toHaveLength(0);
+            expect(textContent(harness.getTree())).toContain("Batch 1 of 3");
+            harness.click(harness.findButton(/Filmstrip \(3\)/));
+            expect(textContent(harness.getTree())).toContain("Batch 1 of 3");
+
+            harness.click(harness.findButtons((label) => label === "Pin")[0]!);
+            harness.click(harness.findButtons((label) => label === "Pin")[0]!);
+            harness.click(harness.findButton("Back to Round 3 (Live) →"));
+            const compare = textContent(harness.getTree());
+            expect(compare).toContain("PINNED REFERENCE");
+            expect(compare).toContain("R1 · Beta");
+            expect(compare).not.toContain("R1 · Alpha");
+            expect(compare.indexOf("Beta pitch")).toBeGreaterThan(-1);
+            expect(compare.indexOf("Beta pitch")).toBeLessThan(compare.indexOf("Epsilon pitch"));
+            expect(harness.findButtons((label) => label === "More like this")).toHaveLength(1);
+
+            clickRound(harness, 1);
+            expect(textContent(harness.getTree()).match(/Beta pitch/g)).toHaveLength(1);
+            harness.click(harness.findButton("Pinned"));
+            expect(textContent(harness.getTree())).not.toContain("PINNED REFERENCE");
+        } finally {
+            harness.unmount();
+        }
+    });
+
+    it("clears a staged note on browsing and opens the next live round after an archived remix", async () => {
+        const actions: Action[] = [];
+        const rounds = filmstripRounds();
+        const harness = await mountDesignModal(filmstripModal(rounds), (action) => actions.push(action));
+        try {
+            clickRound(harness, 1);
+            harness.click(harness.findButtons((label) => label === "More like this")[0]!);
+            expect(textContent(harness.getTree())).toContain('Remix "Alpha" (Round 1) across 2 models');
+            expect(textContent(harness.getTree())).toContain("Adds Round 4 to the top of the filmstrip (note is optional)");
+            const noteInput = () => harness.findInputs().find((el) => el.props?.placeholder === "Keep or change? (optional)")!;
+            harness.type(noteInput(), "Do not carry this note");
+            clickRound(harness, 2);
+            expect(harness.findButtons((label) => label === "Send to 2 models →")).toHaveLength(0);
+            clickRound(harness, 1);
+            harness.click(harness.findButtons((label) => label === "More like this")[0]!);
+            expect(noteInput().props?.value ?? "").toBe("");
+            harness.type(noteInput(), "Keep the rail");
+            harness.click(harness.findButton("Send to 2 models →"));
+            expect(actions).toEqual([
+                expect.objectContaining({ type: "iterateDesign", mode: "more", protoId: "a", note: "Keep the rail" }),
+            ]);
+
+            const pending: DesignRound = {
+                round: 4, reason: 'Remixed "Alpha" · Keep the rail', prototypes: [], pending: true,
+            };
+            const generating = filmstripModal([...rounds, pending], { busy: { mode: "more", protoName: "Alpha", note: "Keep the rail" } });
+            harness.update(generating);
+            expect(textContent(harness.getTree())).toContain("DESIGN ARENA · ROUND 4 (LIVE)");
+            expect(textContent(harness.getTree())).toMatch(/generating|asking/i);
+            expect(renderedRoundEntries(renderDesign(generating))[0]!.tiles).toEqual(["pending", "pending"]);
+            expect(harness.findButton("None of these, try again").props?.disabled).toBe(true);
+            clickRound(harness, 1);
+            expect(harness.findButtons((label) => label === "More like this").map((el) => el.props?.disabled))
+                .toEqual([true, true, true]);
+            harness.click(harness.findButtons((label) => label === "Pin")[0]!);
+            harness.click(harness.findButtons((label) => label.includes("Love") && !label.includes("Loved"))[0]!);
+            expect(actions).toContainEqual(expect.objectContaining({ type: "lovePrototype", id: "a", loved: true }));
+
+            harness.update(filmstripModal([...rounds, {
+                ...pending, pending: false, prototypes: [proto("f", "Zeta")],
+            }]));
+            expect(textContent(harness.getTree())).toContain("DESIGN ARENA · ROUND 1 (ARCHIVED)");
+            expect(harness.findButton("Pinned")).toBeTruthy();
+            expect(harness.findButtons((label) => label === "More like this").every((el) => !el.props?.disabled)).toBe(true);
+            harness.click(harness.findButtons((label) => label.startsWith("Select"))[0]!);
+            expect(actions).toContainEqual(expect.objectContaining({ type: "pickPrototype", id: "a" }));
+        } finally {
+            harness.unmount();
+        }
+    });
+
+    it("requests a fresh batch from the live round and retains the original batch when it appears", async () => {
+        const actions: Action[] = [];
+        const [original] = filmstripRounds();
+        const harness = await mountDesignModal(filmstripModal([original!]), (action) => actions.push(action));
+        try {
             harness.click(harness.findButton("None of these, try again"));
-            expect(harness.findButton("Try again (2 models) →")).toBeTruthy();
+            // The arena may offer an optional note before sending the fresh-batch request.
+            if (actions.length === 0) harness.click(harness.findButton("Try again (2 models) →"));
+            expect(actions).toEqual([expect.objectContaining({ type: "iterateDesign", mode: "none" })]);
+
+            harness.update(filmstripModal([original!, {
+                round: 2, reason: 'After "None of these"', prototypes: [proto("g", "Fresh")],
+            }]));
+            expect(textContent(harness.getTree())).toContain("DESIGN ARENA · ROUND 2 (LIVE)");
+            clickRound(harness, 1);
+            expect(textContent(harness.getTree())).toContain("Alpha pitch");
+        } finally {
+            harness.unmount();
+        }
+    });
+
+    it("allows browsing a completed arena while keeping selection disabled", async () => {
+        const harness = await mountDesignModal(filmstripModal(filmstripRounds(), { pickedProtoId: "b" }), () => {});
+        try {
+            clickRound(harness, 1);
+            expect(textContent(harness.getTree())).toContain("Beta pitch");
+            expect(harness.findButton(/^Selected/).props?.disabled).toBe(true);
+            expect(harness.findButtons((label) => label.startsWith("Select ")).map((el) => el.props?.disabled))
+                .toEqual([true, true]);
         } finally {
             harness.unmount();
         }
