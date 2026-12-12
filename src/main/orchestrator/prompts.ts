@@ -292,6 +292,11 @@ If you need a decision only the developer can make, stop before writing speculat
 
 // ── Verify ───────────────────────────────────────────────────────────────────
 
+const behaviorCheckSchema = z.object({
+    status: z.enum(["passed", "failed"]),
+    evidence: z.string(),
+});
+
 export const verdictSchema = z.object({
     question: z.string().trim().min(1).max(1200).optional().describe("A blocking question for the developer. Include verdict fail, empty findings and a brief summary while waiting."),
     verdict: z.enum(["pass", "fail"]),
@@ -314,14 +319,26 @@ export const verdictSchema = z.object({
         )
         .describe("Empty when verdict is pass"),
     summary: z.string().describe("Two or three sentences for the developer: what was built and how it was verified"),
+    behaviors: z
+        .array(
+            z.object({
+                build: behaviorCheckSchema,
+                code: behaviorCheckSchema,
+            }),
+        )
+        .optional()
+        .describe("One entry per listed behavior, in order. Build means the verification command and tests prove the behavior; code means reading the code confirms it meets the behavior."),
     designNotes: z
         .array(z.string())
         .optional()
         .describe("Visible differences between the built UI and the chosen design's layout, placement or elements. Notes for the developer's Review, never faults."),
 });
 
-export function verifyPrompt(input: { spec: string; testCommand: string; scope: string; targets?: UpstreamTarget[]; feedback?: string; changedFiles?: string[]; design?: DesignRef }) {
+export function verifyPrompt(input: { spec: string; testCommand: string; scope: string; targets?: UpstreamTarget[]; feedback?: string; changedFiles?: string[]; design?: DesignRef; behaviors?: string[] }) {
     const targetList = formatTargetsForPrompt(input.targets ?? []);
+    const behaviorsSection = input.behaviors?.length
+        ? `\nBehaviors:\n${input.behaviors.map((behavior, index) => `${index + 1}. ${behavior}`).join("\n")}\n`
+        : "";
     return {
         system: `${SHARED}
 You are the VERIFIER. Code and tests in this worktree were written independently from the same spec. Judge both:
@@ -332,14 +349,15 @@ You are the VERIFIER. Code and tests in this worktree were written independently
 You can send work back to a single node in a stage even when there are multiple nodes in that stage—set nodeId on each finding so only the responsible node is re-run.
 Arbiter has already assembled both tracks into this Verify worktree. Start with the scoped diff and the tests for it, consulting direct dependencies only when needed. Run the supplied verification command once (${input.testCommand}). Report missing dependencies, commands, or baseline files as blockers instead of installing software, inspecting sibling worktrees, or re-running equivalent commands. Only review the requested change and the checks needed to judge it. Do not fix or edit files.
 Pass only when the tests meaningfully cover the spec and all of them pass.
+When Behaviors are listed, populate "behaviors" with one entry per listed behavior, in order, each {"build": {"status": "passed"|"failed", "evidence": "..."}, "code": {"status": "passed"|"failed", "evidence": "..."}}. Build means the verification command and tests prove the behavior. Code means reading the code confirms it meets the behavior.
 When a chosen design is supplied, compare the UI the code renders with it and list visible differences in layout, placement or elements in designNotes. They go to the developer at Review; they don't make the verdict fail and aren't findings. Answer with the JSON object only.`,
         prompt: `Scope: ${input.scope}
 ${input.changedFiles?.length ? `\nStart with these files or paths: ${input.changedFiles.join(", ")}\n` : ""}
 Spec:
 ${input.spec}
-${targetList ? `\nUpstream nodes you can return work to:\n${targetList}` : ""}
+${behaviorsSection}${targetList ? `\nUpstream nodes you can return work to:\n${targetList}` : ""}
 
 ${input.feedback ? `Recheck requested by Review:\n${input.feedback}\n` : ""}${designSection(input.design, "Check the rendered UI against it.")}
-Return {"verdict": "pass"|"fail", "findings": [{fault, nodeId?, note}], "summary": "...", "designNotes"?: ["..."]}.`,
+Return {"verdict": "pass"|"fail", "findings": [{fault, nodeId?, note}], "summary": "...", "behaviors"?: [{"build": {"status": "passed"|"failed", "evidence": "..."}, "code": {"status": "passed"|"failed", "evidence": "..."}}], "designNotes"?: ["..."]}.`,
     };
 }
