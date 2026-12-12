@@ -160,6 +160,13 @@ export interface TrackNode {
 
 export type Fault = "test" | "code" | "spec" | "design";
 
+export type BehaviorCheckStatus = "waiting" | "checking" | "passed" | "failed";
+
+export interface VerifyBehaviorCheck {
+    status: "passed" | "failed";
+    evidence: string;
+}
+
 /** One verifier pass: over a task, or (taskId "feature") over the merged feature. */
 export interface VerifyRound {
     taskId: string;
@@ -170,6 +177,8 @@ export interface VerifyRound {
     verdict: "pass" | "fail";
     summary: string;
     findings: Array<{ fault: Fault; nodeId?: string; note: string }>;
+    /** Per-behavior Build and Code results, in spec behavior order. */
+    behaviors?: Array<{ build: VerifyBehaviorCheck; code: VerifyBehaviorCheck }>;
     at: number;
 }
 
@@ -188,6 +197,7 @@ export interface VerifyState {
     tasks: VerifyTaskState[];
     /** Every round of the feature, oldest first. */
     rounds: VerifyRound[];
+    spec?: { title: string; text: string; behaviors: string[] };
 }
 
 export interface PermissionPrompt {

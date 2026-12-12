@@ -553,3 +553,125 @@ button { cursor: pointer; }
   color: var(--foreground);
   border-radius: 3px;
 }
+
+/* ── Verify Scorecard inside the Verify inspector ── */
+.verify-scorecard-sec {
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 62%, transparent);
+}
+.verify-scorecard-bar {
+  display: flex;
+  gap: 3px;
+  margin-top: 0.625rem;
+}
+.verify-scorecard-bar:empty {
+  display: none;
+}
+.verify-scorecard-seg {
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  background-color: var(--border);
+}
+.verify-scorecard-seg.is-passed { background-color: #6ee7b7; }
+.verify-scorecard-seg.is-failed { background-color: #f87171; }
+.verify-scorecard-seg.is-checking { background-color: #7aa2f7; }
+.verify-scorecard-seg.is-waiting { background-color: var(--border); }
+
+.verify-scorecard-spec-summary {
+  cursor: pointer;
+  list-style: none;
+}
+.verify-scorecard-spec-summary::-webkit-details-marker {
+  display: none;
+}
+.verify-scorecard-spec-summary::before {
+  content: "▸ ";
+}
+.verify-scorecard-spec[open] .verify-scorecard-spec-summary::before {
+  content: "▾ ";
+}
+
+.verify-scorecard-cols {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) 54px 54px;
+  gap: 0.5rem;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+}
+.verify-scorecard-row {
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+}
+.verify-scorecard-row:last-child {
+  border-bottom: 0;
+}
+.verify-scorecard-row-btn {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) 54px 54px;
+  gap: 0.5rem;
+  align-items: center;
+  text-align: left;
+  padding: 0.5625rem 1rem;
+  background: transparent;
+  border: 0;
+  transition: background-color 140ms ease;
+}
+.verify-scorecard-row-btn:hover,
+.verify-scorecard-row-btn:focus-visible {
+  background-color: color-mix(in srgb, var(--foreground) 5%, transparent);
+  outline: 0;
+}
+
+.verify-scorecard-marker {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  display: inline-grid;
+  place-items: center;
+  font-weight: 800;
+  font-size: 12px;
+  line-height: 1;
+}
+.verify-scorecard-marker.is-col {
+  justify-self: center;
+}
+.verify-scorecard-marker.is-passed {
+  background-color: #6ee7b7;
+  color: #06271b;
+}
+.verify-scorecard-marker.is-col.is-passed {
+  background-color: color-mix(in srgb, #6ee7b7 16%, transparent);
+  color: #6ee7b7;
+}
+.verify-scorecard-marker.is-failed {
+  background-color: #f87171;
+  color: #2b0808;
+}
+.verify-scorecard-marker.is-col.is-failed {
+  background-color: color-mix(in srgb, #f87171 16%, transparent);
+  color: #f87171;
+}
+.verify-scorecard-marker.is-checking {
+  border: 2px solid #7aa2f7;
+  background-color: color-mix(in srgb, #7aa2f7 18%, transparent);
+}
+.verify-scorecard-marker.is-waiting {
+  border: 2px dashed var(--muted-foreground);
+  opacity: 0.7;
+}
+
+.verify-scorecard-ev {
+  padding: 0 1rem 0.75rem calc(1rem + 26px + 0.5rem);
+}
+.verify-scorecard-ev-line {
+  margin-top: 0.375rem;
+  border-left: 2px solid var(--border);
+  padding-left: 0.625rem;
+  color: var(--foreground);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.verify-scorecard-ev-line.is-bad {
+  border-color: #f87171;
+}
