@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import { and, asc, count, desc, eq, inArray, isNull, like, sql } from "drizzle-orm";
 import { AUTO_META_MODEL, DEFAULT_META_MODELS, LOOP_BACK_LABELS, LOOP_BACK_TARGETS, META_ROLES, type LoopBackTarget, type MetaModelConfigs, type MetaRoleKey } from "#shared/contract.ts";
-import type { AccountStatus, Action, FlowEvent, ModalView, PreviewView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState, WorkflowStepView } from "#shared/contract.ts";
+import type { AccountStatus, Action, DesignRound, FlowEvent, ModalView, PreviewView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState, WorkflowStepView } from "#shared/contract.ts";
 import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, PROVIDER_LABELS, resolveModelKey, type Provider, type StageConfigs, type WorkerTrack } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
 import { SPLIT_NODE, workflowNodeId } from "../agents/nodes.ts";
@@ -230,6 +230,7 @@ interface Checkpoint {
     /** Models whose prototypes are missing from the arena because they failed, even after fallbacks. */
     designFailed?: string[];
     prototypes: Prototype[];
+    designRounds?: DesignRound[];
     pickedProtoId?: string;
     seededLoves?: Array<{ name: string; pitch: string; note: string | null }>;
     revisionFeedback: string;
@@ -453,7 +454,7 @@ export class Orchestrator {
         const projectId = this.currentProject()?.id;
         const stageConfigs = this.configuredStagePools(projectId);
         const flowGraph = this.flowGraph(f);
-        const winner = f?.prototypes.find(({ id }) => id === f.pickedProtoId);
+        const winner = f ? this.findPickedPrototype(f) : undefined;
         const workers = f ? this.runWorkerModels(f) : this.workerModels;
         const candidates = (track: WorkerTrack) => {
             const fallback = DEFAULT_TRACKS[track];
@@ -1467,7 +1468,7 @@ export class Orchestrator {
     private builtinOutputs(f: Checkpoint): Record<string, KnownOutput> {
         const known: Record<string, KnownOutput> = {};
         const text = (title: string, markdown: string, modelKey = "Arbiter") => ({ title, output: { kind: "agent" as const, markdown, modelKey } });
-        const proto = f.prototypes.find(({ id }) => id === f.pickedProtoId);
+        const proto = this.findPickedPrototype(f);
         if (proto) known.design = text("Design", `## ${proto.name}\n\n${proto.pitch}`, proto.modelKey);
         if (f.spec) known.spec = text("Behavior", f.spec, f.specModel);
         const tasks = f.tasks.map((task) => `- ${task.title}: ${task.status}`).join("\n");
@@ -1704,11 +1705,24 @@ export class Orchestrator {
             const replaced = new Set([...allSlots.filter((slot) => !failures.some((x) => x.slot === slot)), ...results.map(({ key }) => key)]);
             const combined = f.designTargets?.length ? [...f.prototypes.filter((p) => !replaced.has(p.modelKey)), ...generated] : generated;
             f.prototypes = combined.map((p, idx) => ({ ...p, tag: String(idx + 1).padStart(2, "0") }));
-            if (f.pickedProtoId && !f.prototypes.some((p) => p.id === f.pickedProtoId)) f.pickedProtoId = undefined;
             f.designTargets = undefined;
             f.fixingNodes = undefined;
             f.designDone = undefined;
             f.designFailed = failures.length ? failures.map(({ slot }) => slot) : undefined;
+            if (!f.designRounds?.length) {
+                f.designRounds = [{
+                    round: 1,
+                    reason: "Initial batch",
+                    prototypes: f.prototypes,
+                    ...(f.designFailed?.length ? { failedModels: [...f.designFailed] } : {}),
+                }];
+            } else {
+                const live = f.designRounds[f.designRounds.length - 1]!;
+                live.prototypes = f.prototypes;
+                if (f.designFailed?.length) live.failedModels = [...f.designFailed];
+                else delete live.failedModels;
+            }
+            if (f.pickedProtoId && !this.findPrototype(f, f.pickedProtoId)) f.pickedProtoId = undefined;
             this.artifact(f, "prototype", f.prototypes);
             f.stage = "design";
             this.waiting(f.iteration > 1 ? "design arena · revised prototypes" : "design arena · choose prototype");
@@ -1719,22 +1733,74 @@ export class Orchestrator {
     private async iterateDesign(action: Extract<Action, { type: "iterateDesign" }>): Promise<void> {
         const f = this.feature;
         if (!f || f.stage !== "design" || this.modal?.kind !== "design" || this.moving) return;
-        const prototype = action.mode === "more" ? f.prototypes.find((p) => p.id === action.protoId) : undefined;
-        if (action.mode === "more" && !prototype) return;
+        const rounds = this.ensureDesignRounds(f);
+        const liveRound = rounds[rounds.length - 1]!;
+        if (liveRound.pending) return;
+        const sourceMatch = action.mode === "more" ? this.findPrototype(f, action.protoId) : undefined;
+        if (action.mode === "more" && !sourceMatch) return;
+        const prototype = sourceMatch?.prototype;
         const note = action.note?.trim() ?? "";
         const targets = [...f.designModels];
         const signal = this.abort.signal;
         const status = this.status;
         const directionDetails = ({ name, pitch, modelKey }: Prototype) => ({ name, pitch, modelKey });
         const rejected = new Set(action.rejected);
+        const allBefore = rounds.flatMap((r) => r.prototypes);
+        const seenLoved = new Set<string>();
+        const loved = allBefore
+            .filter((p) => {
+                if (!p.loved || seenLoved.has(p.id)) return false;
+                seenLoved.add(p.id);
+                return true;
+            })
+            .map((p) => ({ ...directionDetails(p), loveNote: p.loveNote }));
+        const rejectedSource = prototype ? allBefore : liveRound.prototypes;
         const input = {
             idea: this.requestFor(f), repo: f.repo, feedback: f.revisionFeedback, note,
-            loved: f.prototypes.filter((p) => p.loved).map((p) => ({ ...directionDetails(p), loveNote: p.loveNote })),
-            rejected: f.prototypes.filter((p) => rejected.has(p.id)).map(directionDetails),
+            loved,
+            rejected: rejectedSource.filter((p) => rejected.has(p.id)).map(directionDetails),
         };
         const { system, prompt } = P.designIteratePrompt(prototype
             ? { ...input, mode: "more", prototype: { ...directionDetails(prototype), html: prototype.html } }
-            : { ...input, mode: "none", previous: f.prototypes.map(directionDetails) });
+            : { ...input, mode: "none", previous: liveRound.prototypes.map(directionDetails) });
+
+        const reason = prototype
+            ? `Remixed "${prototype.name}"${note ? ` · ${note}` : ""}`
+            : `After "None of these"${note ? ` · ${note}` : ""}`;
+        const prevPickedProtoId = f.pickedProtoId;
+        const prevDesignFailed = f.designFailed;
+        const sourceRoundNumber = sourceMatch?.round.round;
+        const hadSourceId = Boolean(sourceMatch && sourceMatch.round.sourceIds?.includes(prototype!.id));
+        if (sourceMatch && !hadSourceId) {
+            sourceMatch.round.sourceIds = [...(sourceMatch.round.sourceIds ?? []), prototype!.id];
+        }
+        const pendingRound: DesignRound = {
+            round: liveRound.round + 1,
+            reason,
+            prototypes: [],
+            pending: true,
+        };
+        rounds.push(pendingRound);
+        f.prototypes = [];
+        f.designFailed = undefined;
+
+        const rollbackPending = () => {
+            const idx = f.designRounds?.indexOf(pendingRound) ?? -1;
+            if (idx >= 0) f.designRounds!.splice(idx, 1);
+            if (sourceRoundNumber !== undefined && !hadSourceId) {
+                const sourceInFeature = f.designRounds?.find((r) => r.round === sourceRoundNumber);
+                if (sourceInFeature?.sourceIds) {
+                    const nextIds = sourceInFeature.sourceIds.filter((id) => id !== prototype!.id);
+                    if (nextIds.length) sourceInFeature.sourceIds = nextIds;
+                    else delete sourceInFeature.sourceIds;
+                }
+            }
+            const remainingLive = f.designRounds?.[f.designRounds.length - 1];
+            f.prototypes = remainingLive ? remainingLive.prototypes : [];
+            f.pickedProtoId = prevPickedProtoId;
+            f.designFailed = prevDesignFailed;
+        };
+
         this.moving = true;
         this.status = "design arena · generating another round";
         this.showDesign(undefined, { busy: { mode: action.mode, note, ...(prototype ? { protoName: prototype.name } : {}) } });
@@ -1769,13 +1835,20 @@ export class Orchestrator {
             this.d.log(`[orchestrator] Could not generate another design round: ${String(error)}`);
         }
 
-        if (signal.aborted || this.feature !== f || this.modal?.kind !== "design") return;
+        if (signal.aborted || this.feature !== f || this.modal?.kind !== "design") {
+            rollbackPending();
+            return;
+        }
         if (!generated.length) {
+            rollbackPending();
             this.moving = false;
             this.status = status;
             this.showDesign(undefined, { steerError: "Could not generate another design round. Try again." });
             return;
         }
+        pendingRound.prototypes = generated;
+        delete pendingRound.pending;
+        if (failedModels.length) pendingRound.failedModels = failedModels;
         f.iteration += 1;
         f.prototypes = generated;
         f.pickedProtoId = undefined;
@@ -1790,10 +1863,20 @@ export class Orchestrator {
         steering?: Pick<Extract<ModalView, { kind: "design" }>, "busy" | "steerError">,
     ): void {
         const f = this.need();
+        const rounds = this.roundsFor(f).map((r) => ({
+            ...r,
+            prototypes: [...r.prototypes],
+            ...(r.sourceIds ? { sourceIds: [...r.sourceIds] } : {}),
+            ...(r.failedModels ? { failedModels: [...r.failedModels] } : {}),
+        }));
+        const live = rounds[rounds.length - 1]!;
         this.modal = {
             kind: "design", prototypes: f.prototypes, modelCount: new Set(f.prototypes.map((prototype) => prototype.modelKey)).size,
             revisionFeedback: f.revisionFeedback, pickedProtoId: f.pickedProtoId,
-            round: f.iteration, designModels: [...f.designModels],
+            round: f.iteration,
+            rounds,
+            liveRound: live.round,
+            designModels: [...f.designModels],
             ...(f.designFailed?.length ? { failedModels: f.designFailed } : {}),
             ...(loveError ? { loveError } : {}),
             ...steering,
@@ -1811,20 +1894,48 @@ export class Orchestrator {
         if (!featureId) return;
         const isCurrent = this.feature?.id === featureId;
         const designModal = isCurrent && this.modal?.kind === "design" ? this.modal : undefined;
-        if (designModal?.busy) return;
-        const steering = designModal?.steerError ? { steerError: designModal.steerError } : undefined;
-        const f = isCurrent ? this.feature : this.loadStoredCheckpoint(featureId);
-        const prototype = f && Array.isArray(f.prototypes)
-            ? f.prototypes.find((p) => p && typeof p === "object" && p.id === protoId)
+        const steering = designModal && (designModal.busy || designModal.steerError)
+            ? {
+                  ...(designModal.busy ? { busy: designModal.busy } : {}),
+                  ...(designModal.steerError ? { steerError: designModal.steerError } : {}),
+              }
             : undefined;
-        if (!f || !prototype) return;
-        const updated = { ...prototype, loved, ...(note !== undefined ? { loveNote: note } : {}) };
-        const prototypes = f.prototypes.map((p) => p === prototype ? updated : p);
+        const f = isCurrent ? this.feature : this.loadStoredCheckpoint(featureId);
+        if (!f) return;
+        const inLive = Array.isArray(f.prototypes) ? f.prototypes : [];
+        const inRounds = Array.isArray(f.designRounds)
+            ? f.designRounds.flatMap((r) => (Array.isArray(r?.prototypes) ? r.prototypes : []))
+            : [];
+        const prototype = [...inLive, ...inRounds].find((p): p is Prototype => Boolean(p && typeof p === "object" && p.id === protoId));
+        if (!prototype) return;
+        const updated: Prototype = { ...prototype, loved, ...(note !== undefined ? { loveNote: note } : {}) };
+        const replaceProto = (list: Prototype[]) => list.map((p) => (p && typeof p === "object" && p.id === protoId ? updated : p));
+        const prototypes = Array.isArray(f.prototypes) ? replaceProto(f.prototypes) : f.prototypes;
+        const designRounds = Array.isArray(f.designRounds)
+            ? f.designRounds.map((round) =>
+                  Array.isArray(round?.prototypes) && round.prototypes.some((p) => p && typeof p === "object" && p.id === protoId)
+                      ? { ...round, prototypes: replaceProto(round.prototypes) }
+                      : round,
+              )
+            : undefined;
         const { name, pitch, modelKey, loveNote } = updated;
+        const checkpointToSave = (() => {
+            if (designRounds?.some((r) => r.pending)) {
+                const persistedRounds = designRounds.filter((r) => !r.pending);
+                const persistedLive = persistedRounds[persistedRounds.length - 1];
+                return {
+                    ...f,
+                    prototypes: persistedLive?.prototypes ?? prototypes,
+                    designRounds: persistedRounds,
+                    ...(persistedLive?.failedModels ? { designFailed: persistedLive.failedModels } : { designFailed: undefined }),
+                };
+            }
+            return { ...f, prototypes, ...(designRounds ? { designRounds } : {}) };
+        })();
         try {
             this.d.db.transaction((tx) => {
                 // The saved run may be paused or merged; preserve its lifecycle status.
-                const result = tx.update(t.features).set({ checkpoint: { ...f, prototypes }, updatedAt: new Date() })
+                const result = tx.update(t.features).set({ checkpoint: checkpointToSave, updatedAt: new Date() })
                     .where(eq(t.features.id, featureId)).run();
                 if (!result.changes) throw new Error("Run no longer exists.");
                 if (this.d.tasteStore && prototype.loved && (!loved || prototype.loveNote !== loveNote)) {
@@ -1851,6 +1962,7 @@ export class Orchestrator {
         }
         if (isCurrent && this.feature) {
             this.feature.prototypes = prototypes;
+            if (designRounds) this.feature.designRounds = designRounds;
             if (designModal) this.showDesign(undefined, steering);
         }
     }
@@ -1868,9 +1980,11 @@ export class Orchestrator {
                 f = this.feature?.id === featureId ? this.feature : this.loadStoredCheckpoint(featureId);
                 checkpoints.set(featureId, f);
             }
-            const prototype = f && Array.isArray(f.prototypes)
-                ? f.prototypes.find((p) => p && typeof p === "object" && p.id === protoId)
-                : undefined;
+            const candidates = [
+                ...(Array.isArray(f?.prototypes) ? f.prototypes : []),
+                ...(Array.isArray(f?.designRounds) ? f.designRounds.flatMap((r) => (Array.isArray(r?.prototypes) ? r.prototypes : [])) : []),
+            ];
+            const prototype = candidates.find((p): p is Prototype => Boolean(p && typeof p === "object" && p.id === protoId));
             if (!prototype || typeof prototype.name !== "string") continue;
             seeded.push({
                 name: prototype.name,
@@ -1887,19 +2001,20 @@ export class Orchestrator {
     private async pickPrototype(protoId: string, rejectedIds: readonly string[] = []): Promise<void> {
         const f = this.need();
         if (this.moving || f.stage !== "design") return;
-        const proto = f.prototypes.find((p) => p.id === protoId);
-        if (!proto) return;
+        const match = this.findPrototype(f, protoId);
+        if (!match) return;
+        const { prototype: proto, round: pickedRound } = match;
         f.pickedProtoId = protoId;
-        const rejected = f.prototypes.filter((p) => p.id !== protoId && rejectedIds.includes(p.id));
+        const rejected = this.allPrototypes(f).filter((p) => p.id !== protoId && rejectedIds.includes(p.id));
         this.decision(f, "design", "pick-prototype", {
             protoId, name: proto.name, pitch: proto.pitch, modelKey: proto.modelKey, iteration: f.iteration,
-            shown: f.prototypes.map((p) => ({ id: p.id, modelKey: p.modelKey, name: p.name })),
+            shown: pickedRound.prototypes.map((p) => ({ id: p.id, modelKey: p.modelKey, name: p.name })),
             // Cards you said No to: taste evidence for what you don't want.
             rejected: rejected.map((p) => ({ id: p.id, modelKey: p.modelKey, name: p.name, pitch: p.pitch })),
         });
         // Only explicit choices move routing: a pick against another model is a win; a No is a loss
         // (once per model, never for the model you picked); cards you left alone count for nothing.
-        const offered = new Set(f.prototypes.map(({ modelKey }) => modelKey));
+        const offered = new Set(pickedRound.prototypes.map(({ modelKey }) => modelKey));
         if (offered.size > 1) this.observe(f, "design", "prototype-pick", [{ modelKey: proto.modelKey, outcome: "win" }]);
         const refused = [...new Set(rejected.map(({ modelKey }) => modelKey))].filter((key) => key !== proto.modelKey);
         this.observe(f, "design", "prototype-reject", refused.map((modelKey) => ({ modelKey, outcome: "loss" as const })));
@@ -1921,7 +2036,7 @@ export class Orchestrator {
             const signal = this.abort.signal;
             await this.runWorkflowAdvisories(f, `Selected prototype: ${proto.name}\n${proto.pitch}`, "design");
             if (signal.aborted || !(await this.runAddedStages(f, "spec"))) return;
-            const targets = upstreamTargets(f, "spec");
+            const targets = upstreamTargets(this.targetInput(f), "spec");
             const { system, prompt } = P.behaviorPrompt({ idea: this.requestFor(f), protoName: proto.name, protoHtml: proto.html, feedback: f.revisionFeedback, targets });
             const result = await this.routed(specModel, this.rankModels(f, "spec", [...this.runStageConfigs(f).spec, ...fallbacksFor(specModel)]), (key) => {
                 if (f.specModel !== key) {
@@ -2046,7 +2161,7 @@ export class Orchestrator {
             // After a mid-sequence send-back the planner sees the parts that already passed.
             const base = lastKept ? await gitOps.git(f.repo, ["rev-parse", lastKept.verifyBranch]) : f.baseCommit ?? f.baseBranch;
             const planningDir = await gitOps.addPlanningWorktree(f.repo, `${f.id}-split`, base);
-            const targets = upstreamTargets(f, "split");
+            const targets = upstreamTargets(this.targetInput(f), "split");
             let split: AgentResult<z.output<typeof P.splitSchema>>;
             const splitPrompt = P.splitPrompt({
                 idea: this.requestFor(f), spec: f.spec ?? "", repo: planningDir, targets,
@@ -2246,7 +2361,7 @@ export class Orchestrator {
     }
 
     private async verifyLoop(f: Checkpoint, task: TaskState, buildDir: string, testDir: string, signal: AbortSignal): Promise<void> {
-        const pickedProto = f.prototypes.find((p) => p.id === f.pickedProtoId) ?? f.prototypes[0];
+        const pickedProto = this.findPickedPrototype(f) ?? f.prototypes[0];
         const defaultDesignNodeId = pickedProto ? nodeId.design(pickedProto.modelKey) : undefined;
         for (let loop = 1; ; loop++) {
             task.status = "verifying";
@@ -2267,7 +2382,7 @@ export class Orchestrator {
             for (const finding of verdict.findings) {
                 this.d.db.insert(t.verifyFindings).values({ id: randomUUID(), featureId: f.id, taskId: task.id, loop, fault: finding.fault, note: finding.note }).run();
             }
-            const targets = upstreamTargets(f, "verify", task.id);
+            const targets = upstreamTargets(this.targetInput(f), "verify", task.id);
             const routed = routeVerifyFindings(verdict.findings, targets, { defaultTaskId: task.id, defaultDesignNodeId });
             const verifier = f.verifier ?? this.verifierModel();
             const findingsText = [`Could not verify "${task.title}".`, ...verdict.findings.map((finding) => `• (${finding.fault}) ${finding.note}`)].join("\n");
@@ -2458,7 +2573,7 @@ export class Orchestrator {
 
     /** The prototype you picked, as the visual reference for Split, Build and Verify (Test stays clean-room). */
     private designRef(f: Checkpoint): { design?: P.DesignRef } {
-        const proto = f.prototypes.find((p) => p.id === f.pickedProtoId);
+        const proto = this.findPickedPrototype(f);
         return proto?.html ? { design: { name: proto.name, html: proto.html } } : {};
     }
 
@@ -2529,7 +2644,7 @@ export class Orchestrator {
         const parallel = this.parallelNodes(f).filter((n) => n.id.endsWith(`_${task.id}`));
         this.light(parallel.map((n) => ({ from: n.id, to: nodeId.verify(verifier) })), 820);
 
-        const targets = upstreamTargets(f, "verify", task.id);
+        const targets = upstreamTargets(this.targetInput(f), "verify", task.id);
         // The last part of a sequential plan sits on every earlier part, so its verifier checks the whole suite.
         const lastOfMany = f.sequential && f.tasks.length > 1 && f.tasks.at(-1) === task;
         const scope = lastOfMany
@@ -2622,7 +2737,7 @@ export class Orchestrator {
 
         if (needsVerification) {
             this.working("verifying the merged feature · full suite");
-            const targets = upstreamTargets(f, "verify");
+            const targets = upstreamTargets(this.targetInput(f), "verify");
             const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets, ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}), ...this.designRef(f) });
             this.requireEnabled(verifier);
             this.spendVerify(f);
@@ -2641,7 +2756,7 @@ export class Orchestrator {
                     this.d.db.insert(t.verifyFindings).values({ id: randomUUID(), featureId: f.id, taskId: "feature", loop: roundNum, fault: finding.fault, note: finding.note }).run();
                 }
                 const findingsText = [result.data.summary, ...result.data.findings.map((x) => `• (${x.fault}) ${x.note}`)].join("\n");
-                const pickedProto = f.prototypes.find((p) => p.id === f.pickedProtoId) ?? f.prototypes[0];
+                const pickedProto = this.findPickedPrototype(f) ?? f.prototypes[0];
                 const routed = routeVerifyFindings(result.data.findings, targets, pickedProto ? { defaultDesignNodeId: nodeId.design(pickedProto.modelKey) } : {});
                 for (const task of f.tasks) {
                     const event = `feature-round-${roundNum}-${task.id}`;
@@ -2903,7 +3018,7 @@ export class Orchestrator {
                 for (const stage of tunableStages) {
                     const trial = run.promptTrials[stage];
                     if (!trial?.models.length) continue;
-                    const actualModel = stage === "design" ? run.prototypes.find(({ id }) => id === run.pickedProtoId)?.modelKey
+                    const actualModel = stage === "design" ? (run.pickedProtoId ? this.findPrototype(run, run.pickedProtoId)?.prototype.modelKey : undefined)
                         : stage === "spec" ? run.specModel
                         : stage === "build" ? run.tasks[0]?.buildModel
                         : stage === "test" ? run.tasks[0]?.testModel
@@ -3064,9 +3179,15 @@ export class Orchestrator {
     }
 
     private lovedDesignInputs(f: Checkpoint) {
+        const evidence = this.lovedPrototypeEvidence(f);
+        const byId = new Set(evidence.map(({ data }) => data.protoId));
+        const extra = this.allPrototypes(f)
+            .filter((p) => p.loved === true && !byId.has(p.id))
+            .map((p) => ({ name: p.name, pitch: p.pitch, note: p.loveNote ?? null }));
         return [
             ...(f.seededLoves ?? []),
-            ...this.lovedPrototypeEvidence(f).map(({ data: { name, pitch, note } }) => ({ name, pitch, note })),
+            ...evidence.map(({ data: { name, pitch, note } }) => ({ name, pitch, note })),
+            ...extra,
         ];
     }
 
@@ -3339,7 +3460,7 @@ export class Orchestrator {
         this.decision(f, source, "send-back", { target, chips, text, feedback, iteration: f.iteration });
 
         if (source === "review") {
-            const design = f.prototypes.find(({ id }) => id === f.pickedProtoId);
+            const design = this.findPickedPrototype(f);
             if (target === "design" && design) this.observe(f, "design", "review-return", [{ modelKey: design.modelKey, outcome: "loss" }]);
             if (target === "spec" && f.specModel) this.observe(f, "spec", "review-return", [{ modelKey: f.specModel, outcome: "loss" }]);
         }
@@ -3615,7 +3736,16 @@ export class Orchestrator {
             this.moving = false;
             // An agent's request to send work back waits on you, whatever the stage.
             if (f.verificationFailure) return this.showVerifyFailure();
-            if (f.stage === "design") return this.showDesign();
+            if (f.stage === "design") {
+                if (f.designRounds?.some((r) => r.pending)) {
+                    f.designRounds = f.designRounds.filter((r) => !r.pending);
+                    const last = f.designRounds[f.designRounds.length - 1];
+                    f.prototypes = last?.prototypes ?? f.prototypes;
+                    f.designFailed = last?.failedModels?.length ? [...last.failedModels] : undefined;
+                    this.checkpoint("waiting");
+                }
+                return this.showDesign();
+            }
             if (f.stage === "spec") return this.showSpec();
             if (f.stage === "review") return this.showReview();
         }
@@ -3699,8 +3829,50 @@ export class Orchestrator {
         });
     }
 
+    private roundsFor(f: Checkpoint): DesignRound[] {
+        if (f.designRounds?.length) {
+            return [...f.designRounds].sort((a, b) => a.round - b.round);
+        }
+        return [{
+            round: 1,
+            reason: "Initial batch",
+            prototypes: Array.isArray(f.prototypes) ? f.prototypes : [],
+            ...(f.designFailed?.length ? { failedModels: [...f.designFailed] } : {}),
+        }];
+    }
+
+    private ensureDesignRounds(f: Checkpoint): DesignRound[] {
+        if (!f.designRounds?.length) {
+            f.designRounds = this.roundsFor(f);
+        }
+        return f.designRounds;
+    }
+
+    private allPrototypes(f: Checkpoint): Prototype[] {
+        return this.roundsFor(f).flatMap((r) => (Array.isArray(r.prototypes) ? r.prototypes : []));
+    }
+
+    private findPrototype(f: Checkpoint, protoId: string | undefined): { prototype: Prototype; round: DesignRound } | undefined {
+        if (!protoId) return undefined;
+        for (const round of this.roundsFor(f)) {
+            const prototype = Array.isArray(round.prototypes) ? round.prototypes.find((p) => p?.id === protoId) : undefined;
+            if (prototype) return { prototype, round };
+        }
+        return undefined;
+    }
+
+    private findPickedPrototype(f: Checkpoint): Prototype | undefined {
+        return this.findPrototype(f, f.pickedProtoId)?.prototype;
+    }
+
+    private targetInput(f: Checkpoint): Checkpoint {
+        if (!f.pickedProtoId || f.prototypes.some((p) => p.id === f.pickedProtoId)) return f;
+        const pickedRound = this.findPrototype(f, f.pickedProtoId)?.round;
+        return pickedRound ? { ...f, prototypes: pickedRound.prototypes } : f;
+    }
+
     private picked(f: Checkpoint): Prototype {
-        const proto = f.prototypes.find((p) => p.id === f.pickedProtoId) ?? f.prototypes[0];
+        const proto = this.findPickedPrototype(f) ?? f.prototypes[0] ?? this.allPrototypes(f)[0];
         if (!proto) throw new Error("No prototype chosen.");
         return proto;
     }

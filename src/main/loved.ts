@@ -16,6 +16,9 @@ const prototypeSchema = z.object({
 
 const checkpointSchema = z.object({
     prototypes: z.array(z.unknown()).optional(),
+    designRounds: z.array(z.object({
+        prototypes: z.array(z.unknown()).optional(),
+    })).optional().catch(undefined),
     pickedProtoId: z.string().nullish().catch(undefined),
 });
 
@@ -38,13 +41,23 @@ export function loadLovedOverview(db: Db): LovedOverview {
     const runs: LovedRun[] = [];
     for (const row of rows) {
         const parsed = checkpointSchema.safeParse(row.checkpoint);
-        if (!parsed.success || !parsed.data.prototypes?.length) continue;
+        if (!parsed.success) continue;
+
+        const rawCandidates: unknown[] = [
+            ...(parsed.data.designRounds ?? []).flatMap((round) => round.prototypes ?? []),
+            ...(parsed.data.prototypes ?? []),
+        ];
+        if (!rawCandidates.length) continue;
 
         const allPrototypes: Array<z.infer<typeof prototypeSchema>> = [];
-        for (const raw of parsed.data.prototypes) {
+        const seenIds = new Set<string>();
+        for (const raw of rawCandidates) {
             const proto = prototypeSchema.safeParse(raw);
-            if (proto.success) allPrototypes.push(proto.data);
+            if (!proto.success || seenIds.has(proto.data.id)) continue;
+            seenIds.add(proto.data.id);
+            allPrototypes.push(proto.data);
         }
+        if (!allPrototypes.length) continue;
 
         const pickedProtoId = parsed.data.pickedProtoId ?? undefined;
         const prototypes: LovedPrototype[] = [];
