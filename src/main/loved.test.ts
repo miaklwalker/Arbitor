@@ -138,7 +138,7 @@ describe("Loved actions", () => {
                     designPrompts.push(`${call.system}\n${call.prompt}`);
                     return {
                         ...result,
-                        data: { prototypes: [{ name: "Current design", pitch: "Simple", html: "<p>Current</p>" }] },
+                        data: { prototypes: [{ name: `Design ${designPrompts.length}`, pitch: "Simple", html: `<p>Design ${designPrompts.length}</p>` }] },
                     };
                 }
                 throw new Error(`Unexpected agent role: ${call.role}`);
@@ -196,6 +196,42 @@ describe("Loved actions", () => {
         expect(loadLovedOverview(db).runs.find((run) => run.featureId === featureId)?.prototypes)
             .toMatchObject([{ protoId: current.id, note: "Current note" }]);
         expect(pastRun()?.prototypes).toMatchObject([{ protoId: archived.id, note: "" }]);
+    });
+
+    it("lists archived and live loves once each and seeds a new run from an archived love", async () => {
+        await orch.act({ type: "start", prompt: "Build a dashboard" });
+        const { featureId, modal } = orch.view();
+        if (!featureId || modal?.kind !== "design") throw new Error("Expected a current design run");
+        const archived = modal.prototypes[0]!;
+        const archivedNote = "Keep the compact chart labels";
+
+        await orch.act({ type: "iterateDesign", mode: "none" });
+        const iterated = orch.view().modal;
+        if (iterated?.kind !== "design") throw new Error("Expected an iterated design round");
+        const live = iterated.prototypes[0]!;
+        expect(live.id).not.toBe(archived.id);
+
+        await orch.act({ type: "lovePrototype", id: archived.id, loved: true, note: archivedNote });
+        await orch.act({ type: "lovePrototype", id: live.id, loved: true, note: "Keep the live margins" });
+        const entries = () => loadLovedOverview(db).runs.find((run) => run.featureId === featureId)?.prototypes;
+        expect(entries()).toHaveLength(2);
+        expect(entries()).toEqual(expect.arrayContaining([
+            expect.objectContaining({ protoId: archived.id, html: archived.html, note: archivedNote }),
+            expect.objectContaining({ protoId: live.id, html: live.html, note: "Keep the live margins" }),
+        ]));
+
+        await orch.act({ type: "lovePrototype", id: archived.id, loved: false });
+        expect(entries()?.map((entry) => entry.protoId)).toEqual([live.id]);
+        await orch.act({ type: "lovePrototype", id: archived.id, loved: true, note: archivedNote });
+
+        await orch.act({ type: "loved.newRun", items: [{ featureId, protoId: archived.id }] });
+        expect(orch.view().modal?.kind).toBe("idea");
+        const callsBefore = designPrompts.length;
+        await orch.act({ type: "start", prompt: "Design a new activity feed" });
+
+        expect(designPrompts[callsBefore]).toContain(archived.name);
+        expect(designPrompts[callsBefore]).toContain(archivedNote);
+        expect(designPrompts[callsBefore]).not.toContain("Keep the live margins");
     });
 
     it("opens the intent flow and feeds selected cross-run references to the first Design prompt", async () => {
