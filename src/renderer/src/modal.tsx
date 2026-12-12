@@ -185,13 +185,6 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow, flows }: { selected
 
     return (
         <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3 text-xs font-mono text-[var(--muted-foreground)]">
-                <span>{`01 · INTENT · ${composerMetrics(prompt)}`}</span>
-                <button type="button" className={PILL} onClick={() => { setTab("saved"); search.current?.focus(); }}>
-                    Saved ({modal.savedCount ?? 0})
-                </button>
-            </div>
-
             <div className="intent-composer quiet-box rounded-2xl px-4 pt-4 pb-3">
                 <textarea
                     ref={composer}
@@ -216,6 +209,13 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow, flows }: { selected
                         {prompt && <button type="button" className={LINK} onClick={() => change("")}>Clear idea</button>}
                     </div>
                 </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs font-mono text-[var(--muted-foreground)]">
+                <span>{`01 · INTENT · ${composerMetrics(prompt)}`}</span>
+                <button type="button" className={PILL} onClick={() => { setTab("saved"); search.current?.focus(); }}>
+                    Saved ({modal.savedCount ?? 0})
+                </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
