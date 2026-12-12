@@ -651,6 +651,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                                 <p className="text-[11px] font-mono text-[var(--muted-foreground)]">{dockCopy.subtitle}</p>
                             </div>
                         </div>
+                        {anyPending && <span role="status" className="design-steer-generating">Generating…</span>}
                         {stagedProto ? (
                             <form className="design-steer-controls" onSubmit={(event) => { event.preventDefault(); submitMore(); }}>
                                 <input
@@ -685,17 +686,14 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                                 </button>
                             </form>
                         ) : isLiveRound ? (
-                            <div className="flex flex-wrap items-center gap-2">
-                                {anyPending && <span role="status" className="design-steer-generating">Generating…</span>}
-                                <button
-                                    type="button"
-                                    disabled={anyPending}
-                                    className="design-arena-button quiet-box"
-                                    onClick={requestNone}
-                                >
-                                    None of these, try again
-                                </button>
-                            </div>
+                            <button
+                                type="button"
+                                disabled={anyPending}
+                                className="design-arena-button quiet-box"
+                                onClick={requestNone}
+                            >
+                                None of these, try again
+                            </button>
                         ) : (
                             <button
                                 type="button"
