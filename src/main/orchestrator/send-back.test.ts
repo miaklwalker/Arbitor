@@ -303,8 +303,9 @@ describe("node-targeted send-back across multi-node stages", () => {
         expect(orch.view().iteration).toBe(2);
         const design2 = orch.view().modal as Extract<ViewState["modal"], { kind: "design" }>;
         expect(design2.revisionFeedback).toContain("UI layout is not clean enough");
-        expect(design2.prototypes.filter((p) => p.modelKey === "Opus").map((p) => p.name)).toEqual(["Opus Initial 1", "Opus Initial 2", "Opus Initial 3"]);
-        expect(design2.prototypes.filter((p) => p.modelKey === "Hydrogen").map((p) => p.name)).toEqual(["Hydrogen Revised 1", "Hydrogen Revised 2", "Hydrogen Revised 3"]);
+        expect(design2.prototypes.filter((p) => p.modelKey === "Opus").map((p) => p.name).sort()).toEqual(["Opus Initial 1", "Opus Initial 2", "Opus Initial 3"]);
+        // Fresh prototypes are shuffled so the arena stays blind; compare by membership.
+        expect(design2.prototypes.filter((p) => p.modelKey === "Hydrogen").map((p) => p.name).sort()).toEqual(["Hydrogen Revised 1", "Hydrogen Revised 2", "Hydrogen Revised 3"]);
 
         // Only design:Hydrogen ran on iteration 2 (not design:Opus)
         expect(calls.filter((c) => c.role === "design:Opus")).toHaveLength(1);

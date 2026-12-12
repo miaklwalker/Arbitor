@@ -398,7 +398,8 @@ describe("Behavior stage answers card routing", () => {
         await orch.init();
         await orch.act({ type: "start", prompt: "Add quick notes" });
         const designModal = orch.view().modal as Extract<ModalView, { kind: "design" }>;
-        await orch.act({ type: "pickPrototype", id: designModal.prototypes[0]!.id });
+        // Prototypes are shuffled for a blind arena: pick by name.
+        await orch.act({ type: "pickPrototype", id: designModal.prototypes.find((p) => p.name === "Hydrogen Compact")!.id });
 
         expect(orch.view().stage).toBe("spec");
         expect(orch.view().moving).toBe(false);

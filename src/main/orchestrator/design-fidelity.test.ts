@@ -110,7 +110,8 @@ async function toReview(orch: Orchestrator): Promise<Review> {
     await orch.init();
     await orch.act({ type: "start", prompt: "Pin the logo left" });
     const design = orch.view().modal as Extract<ViewState["modal"], { kind: "design" }>;
-    await orch.act({ type: "pickPrototype", id: design.prototypes[0]!.id });
+    // Prototypes are shuffled for a blind arena: pick the one carrying PICKED.
+    await orch.act({ type: "pickPrototype", id: design.prototypes.find((p) => p.html === PICKED)!.id });
     await orch.act({ type: "lockBehavior", optionId: "opt0" });
     // The preview is set up in the background once Review opens.
     for (let i = 0; i < 200 && (orch.view().modal as Review).preview?.status !== "running"; i++) await new Promise((r) => setTimeout(r, 10));

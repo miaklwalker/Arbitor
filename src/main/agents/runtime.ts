@@ -126,6 +126,9 @@ export class AgentRuntime {
             let error: string | undefined;
             let toolCalls = 0;
             const roundStart = text.length;
+            // Ends this round early: the caller's signal, or a Claude Code answer that already fits the schema.
+            const stop = call.signal ? abortFrom(call.signal) : new AbortController();
+            let message = "";
             try {
                 const stream = chat({
                     adapter: this.adapterFor(model, call),
@@ -136,15 +139,28 @@ export class AgentRuntime {
                     stream: true,
                     ...(output ? { outputSchema: output.json } : {}),
                     ...(sessionId ? { modelOptions: { sessionId } } : {}),
-                    ...(call.signal ? { abortController: abortFrom(call.signal) } : {}),
+                    abortController: stop,
                     middleware: [withSandbox(this.sandboxFor(call.cwd, model.provider !== "openai"))],
                 } as unknown as Parameters<typeof chat>[0]) as unknown as AsyncIterable<Record<string, unknown>>;
 
                 for await (const chunk of stream) {
                     this.hub.push(runId, chunk);
                     const type = chunk.type;
-                    if (type === "TEXT_MESSAGE_CONTENT" && typeof chunk.delta === "string") text += chunk.delta;
-                    else if (type === "TOOL_CALL_START") toolCalls++;
+                    if (type === "TEXT_MESSAGE_START") message = "";
+                    else if (type === "TEXT_MESSAGE_CONTENT" && typeof chunk.delta === "string") {
+                        text += chunk.delta;
+                        message += chunk.delta;
+                    } else if (type === "TEXT_MESSAGE_END" && model.provider === "claude-code" && data === undefined && pending.length === 0) {
+                        // Claude Code sometimes writes the answer as text instead of calling its
+                        // StructuredOutput tool, then makes the model write it all again. An answer
+                        // that already fits the schema is the answer: take it and end the run.
+                        const answer = schemaAnswer(call.schema, output, message);
+                        if (answer !== undefined) {
+                            data = answer;
+                            stop.abort();
+                            break;
+                        }
+                    } else if (type === "TOOL_CALL_START") toolCalls++;
                     else if (type === "RUN_ERROR") {
                         error = errorMessage(chunk.error ?? chunk);
                         console.error(`[agent] ${call.label} RUN_ERROR`, JSON.stringify(chunk).slice(0, 2000));
@@ -166,8 +182,11 @@ export class AgentRuntime {
                     }
                 }
             } catch (err) {
-                error = errorMessage(err);
-                console.error(`[agent] ${call.label} threw`, err);
+                // Ending the run after taking a text answer is not a failure.
+                if (!(stop.signal.aborted && data !== undefined && !call.signal?.aborted)) {
+                    error = errorMessage(err);
+                    console.error(`[agent] ${call.label} threw`, err);
+                }
             } finally {
                 this.hub.end(runId);
             }
@@ -438,6 +457,18 @@ function abortFrom(signal: AbortSignal): AbortController {
     if (signal.aborted) controller.abort(signal.reason);
     else signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true });
     return controller;
+}
+
+/** The JSON object in `text` when it fits the call's schema, else undefined. */
+function schemaAnswer(schema: z.ZodType | undefined, output: ReturnType<typeof strictOutputSchema> | undefined, text: string): unknown {
+    if (!schema || !output || !text.trim()) return undefined;
+    const parsed = parseTrailingJson(text);
+    if (parsed === undefined) return undefined;
+    try {
+        return schema.safeParse(output.restore(parsed)).success ? parsed : undefined;
+    } catch {
+        return undefined;
+    }
 }
 
 /** Fallback when a harness answered in text: the last JSON object in it. */

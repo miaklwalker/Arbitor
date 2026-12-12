@@ -374,11 +374,11 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                 className={`design-prototype min-w-0 rounded-xl p-4 quiet-box flex flex-col gap-3.5 ${isPinnedRef ? "pinned-ref" : ""}`}
             >
                 <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2 text-xs">
+                    {/* No model names on prototypes: the arena is a blind test. */}
+                    <div className="flex items-center gap-2 text-xs">
                         <span className="truncate font-medium" title={p.name}>
                             {isPinnedRef ? `R${roundNumber} · ${p.name}` : p.name}
                         </span>
-                        <span className="shrink-0 font-mono text-[var(--muted-foreground)]">{p.modelKey}</span>
                     </div>
                     <p className="truncate text-xs text-[var(--muted-foreground)]" title={p.pitch}>{p.pitch}</p>
                     <div className="rounded-lg subtle-fill p-3 min-h-[116px] flex flex-col justify-center">
@@ -609,7 +609,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                             ) : null}
                             {activeRound.failedModels?.length ? (
                                 <span role="status" className="text-xs font-mono text-[var(--muted-foreground)]">
-                                    {activeRound.failedModels.join(", ")} failed; showing the other models' prototypes
+                                    {activeRound.failedModels.length === 1 ? "1 model" : `${activeRound.failedModels.length} models`} failed; showing the other prototypes
                                 </span>
                             ) : null}
                         </div>
@@ -618,7 +618,6 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                         {showPinnedCard && pinnedProto && renderPrototypeCard(pinnedProto, pinned!.round, true)}
                         {visible.map((p) => renderPrototypeCard(p, activeRound.round, false))}
                         {Array.from({ length: pendingSlots }, (_, idx) => {
-                            const modelLabel = models[activeRound.prototypes.length + idx] ?? `Model ${activeRound.prototypes.length + idx + 1}`;
                             return (
                                 <article
                                     key={`pending-card-${activeRound.round}-${idx}`}
@@ -626,9 +625,8 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                                     className="design-prototype min-w-0 rounded-xl p-4 quiet-box flex flex-col gap-3.5"
                                 >
                                     <div className="space-y-2.5">
-                                        <div className="flex items-center justify-between gap-2 text-xs">
+                                        <div className="flex items-center gap-2 text-xs">
                                             <span className="truncate font-medium text-[var(--muted-foreground)]">Generating…</span>
-                                            <span className="shrink-0 font-mono text-[var(--muted-foreground)]">{modelLabel}</span>
                                         </div>
                                         <p role="status" className="text-xs text-[var(--muted-foreground)]">
                                             Generating Round {activeRound.round}…

@@ -1696,9 +1696,10 @@ export class Orchestrator {
             if (failures.length && !done.results.length) throw failures[0]!.error;
             for (const { slot, error } of failures) this.d.log(`[orchestrator] Design Arena: ${slot} failed and was left out: ${error instanceof Error ? error.message : String(error)}`);
             const results = done.results;
+            // Ordered by their random ids, so one model's prototypes don't sit together: the arena is a blind test.
             const generated = results.flatMap(({ key: modelKey, prototypes }) =>
                 prototypes.map((p) => ({ id: randomUUID().slice(0, 8), tag: "", name: p.name, pitch: p.pitch, html: p.html, modelKey })),
-            );
+            ).sort((a, b) => a.id.localeCompare(b.id));
             const replaced = new Set([...allSlots.filter((slot) => !failures.some((x) => x.slot === slot)), ...results.map(({ key }) => key)]);
             const combined = f.designTargets?.length ? [...f.prototypes.filter((p) => !replaced.has(p.modelKey)), ...generated] : generated;
             f.prototypes = combined.map((p, idx) => ({ ...p, tag: String(idx + 1).padStart(2, "0") }));

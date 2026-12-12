@@ -117,8 +117,8 @@ describe("No on a prototype card", () => {
             { modelKey: "Opus", outcome: "loss" },
         ]);
         const decision = db.select().from(t.decisions).all().find((d) => d.kind === "pick-prototype")!;
-        expect((decision.data as { rejected: Array<{ id: string; modelKey: string }> }).rejected.map((r) => r.modelKey))
-            .toEqual(["Opus", "Opus", "Hydrogen"]);
+        expect((decision.data as { rejected: Array<{ id: string; modelKey: string }> }).rejected.map((r) => r.modelKey).sort())
+            .toEqual(["Hydrogen", "Opus", "Opus"]);
     });
 
     it("records no routing win when the arena offered only one model", async () => {
