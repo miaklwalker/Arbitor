@@ -544,3 +544,12 @@ button { cursor: pointer; }
 @media (max-width: 900px) {
   .review-triptych { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* 01 · Intent: paragraph composer and suggestions shelf */
+.intent-composer:focus-within { border-color: color-mix(in srgb, var(--foreground) 52%, transparent); }
+.intent-card[data-kind="suggestion"] { border-color: color-mix(in srgb, var(--foreground) 24%, transparent); }
+.intent-card mark {
+  background: color-mix(in srgb, var(--foreground) 18%, transparent);
+  color: var(--foreground);
+  border-radius: 3px;
+}
