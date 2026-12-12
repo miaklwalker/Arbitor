@@ -1,13 +1,13 @@
 import type { FlowOption } from "#shared/flows.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type Prototype, type SpecGapPrompt, type WorkflowStepView } from "#shared/contract.ts";
+import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type DesignRound, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type Prototype, type SpecGapPrompt, type WorkflowStepView } from "#shared/contract.ts";
 import { questionPreviewDocument } from "./question-preview.ts";
 import { type ExpandedPreview, ReviewHeader, SendBackComposer, Triptych, VerificationDrawer } from "./final-review.tsx";
 import { escapeTarget } from "./final-review-state.ts";
 import { SavedIdeasCard } from "./saved-ideas.tsx";
 import { OnboardingCard } from "./onboarding.tsx";
 import { BehaviorAnswersCard } from "./behavior-answers-card.tsx";
-import { designIdleStatus, designSteerStatus, shouldToggleLove } from "./prototype-love.ts";
+import { arenaDock, roundBatchLabel, roundHeading, shouldToggleLove, tileState } from "./prototype-love.ts";
 
 /**
  * v16's centered modal contents, as JSX. Markup and classes follow
@@ -78,7 +78,7 @@ export function ModalBody(props: {
         case "savedIdeas":
             return <SavedIdeasCard modal={modal} act={act} />;
         case "design":
-            return <DesignCard key={modal.round ?? 1} modal={modal} act={act} />;
+            return <DesignCard modal={modal} act={act} />;
         case "spec":
             return <SpecCard modal={modal} act={act} />;
         case "behaviorAnswers":
@@ -203,57 +203,120 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow }: { selectedFlow?: 
 // ── Design Arena ─────────────────────────────────────────────────────────────
 
 function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design" }>; act: Act }) {
+    const rounds = useMemo<DesignRound[]>(() => {
+        if (modal.rounds?.length) {
+            return [...modal.rounds].sort((a, b) => a.round - b.round);
+        }
+        return [{
+            round: 1,
+            reason: "Initial batch",
+            prototypes: modal.prototypes,
+            ...(modal.failedModels?.length ? { failedModels: modal.failedModels } : {}),
+        }];
+    }, [modal.rounds, modal.prototypes, modal.failedModels]);
+    const liveRound = modal.liveRound ?? rounds[rounds.length - 1]!.round;
+
+    const [viewedRound, setViewedRound] = useState<number>(() => liveRound);
+    const [drawerOpen, setDrawerOpen] = useState(true);
+    const [pinned, setPinned] = useState<{ protoId: string; round: number } | null>(null);
+    const [staged, setStaged] = useState<{ protoId: string; round: number }>();
+    const [steerNote, setSteerNote] = useState("");
     const [dismissed, setDismissed] = useState<string[]>([]);
     const [drafts, setDrafts] = useState<Record<string, string>>({});
     const [lastEditedId, setLastEditedId] = useState<string>();
-    const [steer, setSteer] = useState<{ mode: "more"; protoId: string } | { mode: "none" }>();
-    const [steerNote, setSteerNote] = useState("");
     const hoveredId = useRef<string | null>(null);
-    // A loved card stays visible until the server confirms the unlove.
-    const hiddenIds = dismissed.filter((id) => modal.prototypes.some((p) => p.id === id && !p.loved));
-    const visible = modal.prototypes.filter((p) => !hiddenIds.includes(p.id));
-    const errorId = visible.find(({ id }) => id === lastEditedId)?.id ?? visible[0]?.id;
-    const round = modal.round ?? 1;
-    const models = [...new Set(modal.designModels?.length ? modal.designModels : modal.prototypes.map((p) => p.modelKey))];
-    const modelCount = modal.designModels?.length ? models.length : modal.modelCount || models.length;
-    const targetModels = models.join(" · ") || "the arena models";
-    const staged = steer?.mode === "more" ? visible.find((p) => p.id === steer.protoId) : undefined;
-    const busy = modal.busy;
-    const mode = busy ? "busy" : staged ? "more" : steer?.mode === "none" ? "none" : "idle";
-    const steerPlaceholder = staged ? "Keep or change? (optional)" : "What missed? (optional)";
-    const picked = modal.prototypes.find((p) => p.id === modal.pickedProtoId);
-    const footerStatus = picked
-        ? `Building from ${picked.name}.`
-        : mode === "more" && staged
-            ? designSteerStatus({ mode: "more", protoName: staged.name }, round, modelCount)
-            : mode === "none"
-                ? designSteerStatus({ mode: "none" }, round, modelCount)
-                : designIdleStatus;
-    const dockTitle = busy
-        ? `Asking ${targetModels} for ${modelCount} ${busy.mode === "more" ? `prototypes like "${busy.protoName ?? staged?.name ?? "the staged prototype"}"` : "fresh prototypes"}…`
-        : staged
-            ? `Remix "${staged.name}" across all ${modelCount} models`
-            : mode === "none"
-                ? "None of these — discard batch and try again"
-                : `Want another round across all ${modelCount} models?`;
-    const dockSubtitle = busy
-        ? busy.note.trim() ? `Steer: "${busy.note}"` : "Sending without optional note…"
-        : mode === "idle"
-            ? `Click "More like this" on any card above, or reject all ${modal.prototypes.length} below.`
-            : `Target: ${targetModels} → ${modelCount} new prototypes (note is optional)`;
+    const pendingJumpFromRound = useRef<number | null>(null);
 
-    function stage(next?: typeof steer) {
-        setSteer(next);
+    useEffect(() => {
+        if (pendingJumpFromRound.current !== null && liveRound > pendingJumpFromRound.current) {
+            pendingJumpFromRound.current = null;
+            setViewedRound(liveRound);
+            setStaged(undefined);
+            setSteerNote("");
+        }
+    }, [liveRound]);
+
+    useEffect(() => {
+        if (modal.steerError && !modal.busy) {
+            pendingJumpFromRound.current = null;
+        }
+    }, [modal.steerError, modal.busy]);
+
+    useEffect(() => {
+        if (!rounds.some((r) => r.round === viewedRound)) {
+            setViewedRound(liveRound);
+        }
+    }, [rounds, viewedRound, liveRound]);
+
+    const activeRound = rounds.find((r) => r.round === viewedRound)
+        ?? rounds.find((r) => r.round === liveRound)
+        ?? rounds[rounds.length - 1]!;
+    const isLiveRound = activeRound.round === liveRound;
+    const allPrototypes = rounds.flatMap((r) => r.prototypes);
+    const models = [...new Set(modal.designModels?.length ? modal.designModels : allPrototypes.map((p) => p.modelKey))];
+    const modelCount = modal.designModels?.length ? models.length : (modal.modelCount || models.length);
+
+    // A loved card stays visible until the server confirms the unlove.
+    const hiddenIds = dismissed.filter((id) => allPrototypes.some((p) => p.id === id && !p.loved));
+    const visible = activeRound.prototypes.filter((p) => !hiddenIds.includes(p.id));
+    const pinnedProto = pinned
+        ? rounds.find((r) => r.round === pinned.round)?.prototypes.find((p) => p.id === pinned.protoId)
+        : undefined;
+    const showPinnedCard = Boolean(pinnedProto && pinned && pinned.round !== activeRound.round);
+    const stagedProto = staged && staged.round === activeRound.round
+        ? visible.find((p) => p.id === staged.protoId)
+        : undefined;
+    const picked = allPrototypes.find((p) => p.id === modal.pickedProtoId);
+    const busy = modal.busy;
+    const anyPending = Boolean(busy || rounds.some((r) => r.pending));
+    const displayedCards = [...(showPinnedCard && pinnedProto ? [pinnedProto] : []), ...visible];
+    const errorId = displayedCards.find(({ id }) => id === lastEditedId)?.id ?? displayedCards[0]?.id;
+    const roundsNewestFirst = [...rounds].sort((a, b) => b.round - a.round);
+    const dockCopy = arenaDock({
+        viewedRound: activeRound.round,
+        liveRound,
+        modelCount,
+        ...(stagedProto ? { staged: { name: stagedProto.name, round: activeRound.round } } : {}),
+    });
+    const dockMode = stagedProto ? "more" : "idle";
+    const steerPlaceholder = "Keep or change? (optional)";
+    const pendingSlots = activeRound.pending
+        ? Math.max(
+              modelCount - activeRound.prototypes.length,
+              activeRound.prototypes.length === 0 ? Math.max(modelCount, 1) : 0,
+          )
+        : 0;
+
+    function selectRound(nextRound: number) {
+        setViewedRound(nextRound);
+        setStaged(undefined);
         setSteerNote("");
     }
 
-    function submitSteer() {
-        if (mode !== "more" && mode !== "none") return;
+    function stage(next?: typeof staged) {
+        setStaged(next);
+        setSteerNote("");
+    }
+
+    function submitMore() {
+        if (anyPending || !stagedProto) return;
         const note = steerNote.trim();
+        pendingJumpFromRound.current = liveRound;
         void act({
-            type: "iterateDesign", mode,
-            ...(staged ? { protoId: staged.id } : {}),
+            type: "iterateDesign",
+            mode: "more",
+            protoId: stagedProto.id,
             ...(note ? { note } : {}),
+            ...(hiddenIds.length ? { rejected: hiddenIds } : {}),
+        });
+    }
+
+    function requestNone() {
+        if (anyPending || !isLiveRound) return;
+        pendingJumpFromRound.current = liveRound;
+        void act({
+            type: "iterateDesign",
+            mode: "none",
             ...(hiddenIds.length ? { rejected: hiddenIds } : {}),
         });
     }
@@ -278,11 +341,11 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
 
         function onKeyDown(event: KeyboardEvent) {
             const targetIsTextField = isTextField(event.target) || isTextField(document.activeElement);
-            if (busy || event.defaultPrevented || event.repeat || event.isComposing ||
+            if (event.defaultPrevented || event.repeat || event.isComposing ||
                 !shouldToggleLove({
                     key: event.key, metaKey: event.metaKey, ctrlKey: event.ctrlKey, altKey: event.altKey, targetIsTextField,
                 }, hoveredId.current, hiddenIds)) return;
-            const prototype = visible.find(({ id }) => id === hoveredId.current);
+            const prototype = displayedCards.find(({ id }) => id === hoveredId.current);
             if (!prototype) return;
             event.preventDefault();
             toggleLove(prototype);
@@ -291,129 +354,384 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
         return () => window.removeEventListener("keydown", onKeyDown);
     });
 
+    function renderPrototypeCard(p: Prototype, roundNumber: number, isPinnedRef: boolean) {
+        const isStaged = !isPinnedRef && stagedProto?.id === p.id;
+        const isPicked = picked?.id === p.id;
+        const isPinned = pinned?.protoId === p.id && pinned.round === roundNumber;
+        const selectLabel = isPicked
+            ? (p.tag ? `Selected ${p.tag}` : "Selected")
+            : (p.tag ? `Select ${p.tag} →` : "Select →");
+
+        return (
+            <article
+                key={isPinnedRef ? `pinned-${roundNumber}-${p.id}` : p.id}
+                data-loved={!!p.loved}
+                data-staged={isStaged}
+                data-picked={isPicked}
+                data-pinned={isPinnedRef || isPinned}
+                onMouseEnter={() => { hoveredId.current = p.id; }}
+                onMouseLeave={() => { if (hoveredId.current === p.id) hoveredId.current = null; }}
+                className={`design-prototype min-w-0 rounded-xl p-4 quiet-box flex flex-col gap-3.5 ${isPinnedRef ? "pinned-ref" : ""}`}
+            >
+                <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="truncate font-medium" title={p.name}>
+                            {isPinnedRef ? `R${roundNumber} · ${p.name}` : p.name}
+                        </span>
+                        <span className="shrink-0 font-mono text-[var(--muted-foreground)]">{p.modelKey}</span>
+                    </div>
+                    <p className="truncate text-xs text-[var(--muted-foreground)]" title={p.pitch}>{p.pitch}</p>
+                    <div className="rounded-lg subtle-fill p-3 min-h-[116px] flex flex-col justify-center">
+                        <Mockup html={p.html} title={p.name} className="h-[clamp(12rem,28vh,18rem)]" />
+                    </div>
+                </div>
+                {p.loved && (
+                    <input
+                        type="text"
+                        aria-label={`What do you love about ${p.name}?`}
+                        placeholder="What do you love? (optional)"
+                        value={drafts[p.id] ?? p.loveNote ?? ""}
+                        onChange={(event) => {
+                            const note = event.currentTarget.value;
+                            setDrafts((current) => ({ ...current, [p.id]: note }));
+                        }}
+                        onBlur={(event) => {
+                            if (event.currentTarget.value !== (p.loveNote ?? "")) saveLove(p, true);
+                        }}
+                        onKeyDown={(event) => {
+                            if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur();
+                        }}
+                        className="design-love-note w-full py-1.5 text-xs"
+                    />
+                )}
+                <div className="mt-auto flex flex-wrap gap-1.5">
+                    {!isPinnedRef && (
+                        <button
+                            type="button"
+                            aria-label={`No, hide ${p.name}`}
+                            disabled={anyPending || p.id === modal.pickedProtoId}
+                            onClick={() => {
+                                hoveredId.current = null;
+                                if (stagedProto?.id === p.id) stage();
+                                if (pinned?.protoId === p.id && pinned.round === roundNumber) setPinned(null);
+                                setDismissed((ids) => ids.includes(p.id) ? ids : [...ids, p.id]);
+                                if (p.loved) saveLove(p, false);
+                            }}
+                            className="design-arena-button quiet-box"
+                        >
+                            No
+                        </button>
+                    )}
+                    <button
+                        type="button"
+                        aria-pressed={!!p.loved}
+                        onClick={() => toggleLove(p)}
+                        className="design-arena-button design-love-button quiet-box"
+                    >
+                        {p.loved ? "♥ Loved" : "♡ Love"}
+                    </button>
+                    {isPinnedRef ? (
+                        <button
+                            type="button"
+                            onClick={() => setPinned(null)}
+                            className="design-arena-button quiet-box"
+                        >
+                            Unpin
+                        </button>
+                    ) : (
+                        <>
+                            <button
+                                type="button"
+                                aria-pressed={isPinned}
+                                onClick={() => setPinned(isPinned ? null : { protoId: p.id, round: roundNumber })}
+                                className={`design-arena-button quiet-box ${isPinned ? "is-active" : ""}`}
+                            >
+                                {isPinned ? "Pinned" : "Pin"}
+                            </button>
+                            <button
+                                type="button"
+                                disabled={anyPending}
+                                aria-pressed={isStaged}
+                                onClick={() => stage(isStaged ? undefined : { protoId: p.id, round: roundNumber })}
+                                className="design-arena-button design-more-button quiet-box"
+                            >
+                                More like this
+                            </button>
+                        </>
+                    )}
+                    <button
+                        type="button"
+                        disabled={anyPending || !!modal.pickedProtoId}
+                        onClick={() => act({ type: "pickPrototype", id: p.id, ...(hiddenIds.length ? { rejected: hiddenIds } : {}) })}
+                        className={`design-arena-button quiet-box flex-1 ${isPicked ? "selected-fill" : "enabled:hover:bg-[var(--foreground)] enabled:hover:text-[var(--background)]"}`}
+                    >
+                        {selectLabel}
+                    </button>
+                </div>
+                {modal.loveError && p.id === errorId && <p role="alert" className="text-xs">{modal.loveError}</p>}
+            </article>
+        );
+    }
+
     return (
         <section className="design-arena" aria-label="Design Arena">
             <header className="design-arena-bar hairline-b">
-                <h2 className="font-semibold text-[var(--foreground)]">DESIGN ARENA · ROUND {round}</h2>
-                <div className="flex flex-wrap gap-x-2">
-                    <span>{visible.length} of {modal.prototypes.length} prototypes</span>
+                <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                        type="button"
+                        aria-expanded={drawerOpen}
+                        onClick={() => setDrawerOpen((open) => !open)}
+                        className={`design-arena-button quiet-box ${drawerOpen ? "is-active" : ""}`}
+                    >
+                        {`◧ Filmstrip (${rounds.length})`}
+                    </button>
+                    <h2 className="font-semibold tracking-[0.04em] text-[var(--foreground)]">
+                        {roundHeading(activeRound.round, isLiveRound)}
+                    </h2>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    <span>{`${visible.length} of ${activeRound.prototypes.length} prototypes`}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Pin any past card to compare side-by-side</span>
                     <span aria-hidden="true">·</span>
                     <span>L loves hovered</span>
                 </div>
             </header>
-            <div className="design-arena-body">
-                {(modal.revisionFeedback || !!modal.failedModels?.length) && <div className="flex flex-wrap items-baseline gap-2">
-                    {modal.revisionFeedback ? (
-                        <span className="text-xs font-mono px-2.5 py-1 rounded-full quiet-box text-[var(--foreground)]">revision: "{modal.revisionFeedback}"</span>
-                    ) : null}
-                    {modal.failedModels?.length ? (
-                        <span role="status" className="text-xs font-mono text-[var(--muted-foreground)]">
-                            {modal.failedModels.join(", ")} failed; showing the other models' prototypes
-                        </span>
-                    ) : null}
-                </div>}
-                <div className="design-arena-grid">
-                    {visible.map((p) => (
-                        <article key={p.id} data-loved={!!p.loved} data-staged={staged?.id === p.id} data-picked={picked?.id === p.id}
-                            onMouseEnter={() => { hoveredId.current = p.id; }}
-                            onMouseLeave={() => { if (hoveredId.current === p.id) hoveredId.current = null; }}
-                            className="design-prototype min-w-0 rounded-xl p-4 quiet-box flex flex-col gap-3.5">
-                            <div className="space-y-2.5">
-                                <div className="flex items-center justify-between gap-2 text-xs">
-                                    <span className="truncate font-medium" title={p.name}>{p.name}</span>
-                                    <span className="shrink-0 font-mono text-[var(--muted-foreground)]">{p.modelKey}</span>
-                                </div>
-                                <p className="truncate text-xs text-[var(--muted-foreground)]" title={p.pitch}>{p.pitch}</p>
-                                <div className="rounded-lg subtle-fill p-3 min-h-[116px] flex flex-col justify-center">
-                                    <Mockup html={p.html} title={p.name} className="h-[clamp(12rem,28vh,18rem)]" />
-                                </div>
+            <div className={`design-arena-workspace ${drawerOpen ? "" : "collapsed"}`}>
+                {drawerOpen && (
+                    <aside className="design-arena-rail" aria-label="Round filmstrip">
+                        <div className="design-arena-rail-head">
+                            <span>All Rounds</span>
+                            <span>{roundBatchLabel(rounds.length)}</span>
+                        </div>
+                        <div className="design-arena-rail-list">
+                            {roundsNewestFirst.map((r) => {
+                                const entryIsLive = r.round === liveRound;
+                                const entrySelected = r.round === activeRound.round;
+                                const entryPendingSlots = r.pending
+                                    ? Math.max(
+                                          modelCount - r.prototypes.length,
+                                          r.prototypes.length === 0 ? Math.max(modelCount, 1) : 0,
+                                      )
+                                    : 0;
+                                return (
+                                    <button
+                                        key={r.round}
+                                        type="button"
+                                        className="design-arena-rail-item"
+                                        data-round={r.round}
+                                        data-live={entryIsLive}
+                                        aria-selected={entrySelected}
+                                        onClick={() => selectRound(r.round)}
+                                    >
+                                        <div className="design-arena-rail-top">
+                                            <strong>Round {r.round}</strong>
+                                            <span className="design-arena-rail-tag">
+                                                {entryIsLive ? "● Live" : "Archived"}
+                                            </span>
+                                        </div>
+                                        <div className="design-arena-rail-reason" title={r.reason}>
+                                            {r.reason}
+                                        </div>
+                                        <div className="design-arena-thumbs">
+                                            {r.prototypes.map((p) => {
+                                                const state = tileState(p, r.sourceIds);
+                                                return (
+                                                    <div
+                                                        key={p.id}
+                                                        className="design-arena-thumb"
+                                                        data-tile-state={state}
+                                                        title={p.name}
+                                                    >
+                                                        <div className="design-arena-thumb-line" style={{ width: "70%" }} />
+                                                        <div className="design-arena-thumb-line" style={{ width: "45%" }} />
+                                                        {state === "loved" ? (
+                                                            <span className="design-arena-thumb-mark is-loved" aria-hidden="true">♥</span>
+                                                        ) : state === "source" ? (
+                                                            <span className="design-arena-thumb-mark is-source" aria-hidden="true">↻</span>
+                                                        ) : null}
+                                                    </div>
+                                                );
+                                            })}
+                                            {Array.from({ length: entryPendingSlots }, (_, idx) => (
+                                                <div
+                                                    key={`pending-${r.round}-${idx}`}
+                                                    className="design-arena-thumb animate-pulse"
+                                                    data-tile-state="pending"
+                                                    title="Generating…"
+                                                >
+                                                    <div className="design-arena-thumb-line" style={{ width: "65%" }} />
+                                                    <div className="design-arena-thumb-line" style={{ width: "40%" }} />
+                                                    <span className="design-arena-thumb-mark is-pending" aria-hidden="true">…</span>
+                                                </div>
+                                            ))}
+                                            {!r.pending && r.failedModels?.map((model) => (
+                                                <div
+                                                    key={`failed-${r.round}-${model}`}
+                                                    className="design-arena-thumb"
+                                                    data-tile-state="failed"
+                                                    title={`${model} failed`}
+                                                >
+                                                    <div className="design-arena-thumb-line" style={{ width: "60%" }} />
+                                                    <div className="design-arena-thumb-line" style={{ width: "35%" }} />
+                                                    <span className="design-arena-thumb-mark is-failed" aria-hidden="true">✕</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </button>
+                                );
+                            })}
+                        </div>
+                    </aside>
+                )}
+                <div className="design-arena-body">
+                    {pinnedProto && pinned && (
+                        <div className="design-arena-pinned-bar">
+                            <div className="text-xs">
+                                <span className="font-mono text-[11px] text-[var(--steer-accent)]">PINNED REFERENCE</span>
+                                <span className="ml-2">"{pinnedProto.name}" from Round {pinned.round}</span>
                             </div>
-                            {p.loved && <input
-                                type="text"
-                                disabled={!!busy}
-                                aria-label={`What do you love about ${p.name}?`}
-                                placeholder="What do you love? (optional)"
-                                value={drafts[p.id] ?? p.loveNote ?? ""}
-                                onChange={(event) => {
-                                    const note = event.currentTarget.value;
-                                    setDrafts((current) => ({ ...current, [p.id]: note }));
-                                }}
-                                onBlur={(event) => {
-                                    if (event.currentTarget.value !== (p.loveNote ?? "")) saveLove(p, true);
-                                }}
-                                onKeyDown={(event) => {
-                                    if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur();
-                                }}
-                                className="design-love-note w-full py-1.5 text-xs"
-                            />}
-                            <div className="mt-auto flex flex-wrap gap-1.5">
-                                <button type="button" aria-label={`No, hide ${p.name}`} disabled={!!busy || p.id === modal.pickedProtoId}
-                                    onClick={() => {
-                                        hoveredId.current = null;
-                                        if (staged?.id === p.id) stage();
-                                        setDismissed((ids) => ids.includes(p.id) ? ids : [...ids, p.id]);
-                                        if (p.loved) saveLove(p, false);
+                            <button
+                                type="button"
+                                className="design-arena-button quiet-box"
+                                onClick={() => setPinned(null)}
+                            >
+                                Unpin
+                            </button>
+                        </div>
+                    )}
+                    {(modal.revisionFeedback || !!activeRound.failedModels?.length) && (
+                        <div className="flex flex-wrap items-baseline gap-2">
+                            {modal.revisionFeedback ? (
+                                <span className="text-xs font-mono px-2.5 py-1 rounded-full quiet-box text-[var(--foreground)]">
+                                    revision: "{modal.revisionFeedback}"
+                                </span>
+                            ) : null}
+                            {activeRound.failedModels?.length ? (
+                                <span role="status" className="text-xs font-mono text-[var(--muted-foreground)]">
+                                    {activeRound.failedModels.join(", ")} failed; showing the other models' prototypes
+                                </span>
+                            ) : null}
+                        </div>
+                    )}
+                    <div className="design-arena-grid">
+                        {showPinnedCard && pinnedProto && renderPrototypeCard(pinnedProto, pinned!.round, true)}
+                        {visible.map((p) => renderPrototypeCard(p, activeRound.round, false))}
+                        {Array.from({ length: pendingSlots }, (_, idx) => {
+                            const modelLabel = models[activeRound.prototypes.length + idx] ?? `Model ${activeRound.prototypes.length + idx + 1}`;
+                            return (
+                                <article
+                                    key={`pending-card-${activeRound.round}-${idx}`}
+                                    data-pending="true"
+                                    className="design-prototype min-w-0 rounded-xl p-4 quiet-box flex flex-col gap-3.5"
+                                >
+                                    <div className="space-y-2.5">
+                                        <div className="flex items-center justify-between gap-2 text-xs">
+                                            <span className="truncate font-medium text-[var(--muted-foreground)]">Generating…</span>
+                                            <span className="shrink-0 font-mono text-[var(--muted-foreground)]">{modelLabel}</span>
+                                        </div>
+                                        <p role="status" className="text-xs text-[var(--muted-foreground)]">
+                                            Generating Round {activeRound.round}…
+                                        </p>
+                                        <div className="rounded-lg subtle-fill p-3 min-h-[116px] flex flex-col justify-center gap-2 animate-pulse">
+                                            <div className="h-3 w-2/3 rounded bg-[var(--border)]" />
+                                            <div className="h-3 w-1/2 rounded bg-[var(--border)]" />
+                                        </div>
+                                    </div>
+                                </article>
+                            );
+                        })}
+                    </div>
+                    {modal.loveError && !errorId && <p role="alert" className="text-xs">{modal.loveError}</p>}
+                    <div className="design-steer-dock quiet-box" data-mode={dockMode}>
+                        <div className="design-steer-summary">
+                            {dockMode === "more" && <div className="design-steer-thumb" aria-hidden="true" />}
+                            <div className="min-w-0">
+                                <p className="text-xs font-semibold">{dockCopy.title}</p>
+                                <p className="text-[11px] font-mono text-[var(--muted-foreground)]">{dockCopy.subtitle}</p>
+                            </div>
+                        </div>
+                        {anyPending && <span role="status" className="design-steer-generating">Generating…</span>}
+                        {stagedProto ? (
+                            <form className="design-steer-controls" onSubmit={(event) => { event.preventDefault(); submitMore(); }}>
+                                <input
+                                    key={stagedProto.id}
+                                    autoFocus
+                                    type="text"
+                                    className="design-steer-input"
+                                    aria-label={steerPlaceholder}
+                                    placeholder={steerPlaceholder}
+                                    value={steerNote}
+                                    onChange={(event) => setSteerNote(event.currentTarget.value)}
+                                    onKeyDown={(event) => {
+                                        if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                                            event.preventDefault();
+                                            submitMore();
+                                        }
                                     }}
-                                    className="design-arena-button quiet-box">
-                                    No
-                                </button>
-                                <button type="button" disabled={!!busy} aria-pressed={!!p.loved} onClick={() => toggleLove(p)}
-                                    className="design-arena-button design-love-button quiet-box">
-                                    {p.loved ? "♥ Loved" : "♡ Love"}
-                                </button>
-                                <button type="button" disabled={!!busy} aria-pressed={staged?.id === p.id}
-                                    onClick={() => stage(staged?.id === p.id ? undefined : { mode: "more", protoId: p.id })}
-                                    className="design-arena-button design-more-button quiet-box">
-                                    More like this
-                                </button>
+                                />
                                 <button
                                     type="button"
-                                    disabled={!!busy || !!modal.pickedProtoId}
-                                    onClick={() => act({ type: "pickPrototype", id: p.id, ...(hiddenIds.length ? { rejected: hiddenIds } : {}) })}
-                                    className={`design-arena-button quiet-box flex-1 ${picked?.id === p.id ? "selected-fill" : "enabled:hover:bg-[var(--foreground)] enabled:hover:text-[var(--background)]"}`}
+                                    className="design-arena-button quiet-box"
+                                    onClick={() => stage()}
                                 >
-                                    {picked?.id === p.id ? `Selected ${p.tag}` : `Select ${p.tag} →`}
+                                    Cancel
                                 </button>
-                            </div>
-                            {modal.loveError && p.id === errorId && <p role="alert" className="text-xs">{modal.loveError}</p>}
-                        </article>
-                    ))}
-                </div>
-                {modal.loveError && !errorId && <p role="alert" className="text-xs">{modal.loveError}</p>}
-                <div className="design-steer-dock quiet-box" data-mode={mode}>
-                    <div className="design-steer-summary">
-                        {mode === "more" && <div className="design-steer-thumb" aria-hidden="true" />}
-                        <div className="min-w-0">
-                            <p className="text-xs font-semibold">{dockTitle}</p>
-                            <p className="text-[11px] font-mono text-[var(--muted-foreground)]">{dockSubtitle}</p>
-                        </div>
-                    </div>
-                    {busy ? <span role="status" className="design-steer-generating">Generating…</span> : mode === "idle" ? (
-                        <button type="button" className="design-arena-button quiet-box" onClick={() => stage({ mode: "none" })}>
-                            None of these, try again
-                        </button>
-                    ) : (
-                        <form className="design-steer-controls" onSubmit={(event) => { event.preventDefault(); submitSteer(); }}>
-                            <input key={staged?.id ?? mode} autoFocus type="text" className="design-steer-input"
-                                aria-label={steerPlaceholder} placeholder={steerPlaceholder}
-                                value={steerNote} onChange={(event) => setSteerNote(event.currentTarget.value)}
-                                onKeyDown={(event) => {
-                                    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
-                                    event.preventDefault();
-                                    submitSteer();
-                                }} />
-                            <button type="button" className="design-arena-button quiet-box" onClick={() => stage()}>Cancel</button>
-                            <button type="submit" className="design-arena-button quiet-box selected-fill">
-                                {staged ? `Send to ${modelCount} models →` : `Try again (${modelCount} models) →`}
+                                <button
+                                    type="submit"
+                                    disabled={anyPending}
+                                    className="design-arena-button quiet-box selected-fill"
+                                >
+                                    {`Send to ${modelCount} models →`}
+                                </button>
+                            </form>
+                        ) : isLiveRound ? (
+                            <button
+                                type="button"
+                                disabled={anyPending}
+                                className="design-arena-button quiet-box"
+                                onClick={requestNone}
+                            >
+                                None of these, try again
                             </button>
-                        </form>
-                    )}
-                    {modal.steerError && <p role="alert" className="basis-full text-xs">{modal.steerError}</p>}
+                        ) : (
+                            <button
+                                type="button"
+                                className="design-arena-button quiet-box"
+                                onClick={() => selectRound(liveRound)}
+                            >
+                                {`Back to Round ${liveRound} (Live) →`}
+                            </button>
+                        )}
+                        {modal.steerError && <p role="alert" className="basis-full text-xs">{modal.steerError}</p>}
+                    </div>
                 </div>
             </div>
             <footer className="design-arena-bar hairline-t">
-                <p role="status">{footerStatus}</p>
-                {hiddenIds.length > 0 && <button type="button" disabled={!!busy} className="design-arena-button quiet-box" onClick={() => setDismissed([])}>Restore</button>}
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span>
+                        {`Round ${liveRound} (Live) · Click any round in the filmstrip to preview or pin an earlier candidate.`}
+                    </span>
+                    {picked && (
+                        <>
+                            <span aria-hidden="true">·</span>
+                            <p role="status" className="text-[var(--foreground)]">{`Building from ${picked.name}.`}</p>
+                        </>
+                    )}
+                </div>
+                <div className="flex items-center gap-2">
+                    {hiddenIds.length > 0 && (
+                        <button
+                            type="button"
+                            disabled={anyPending}
+                            className="design-arena-button quiet-box"
+                            onClick={() => setDismissed([])}
+                        >
+                            Restore
+                        </button>
+                    )}
+                    <span>{`Batch ${activeRound.round} of ${rounds.length}`}</span>
+                </div>
             </footer>
         </section>
     );
