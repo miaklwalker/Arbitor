@@ -914,8 +914,11 @@ export class Orchestrator {
         this.status = "awaiting intent";
         const project = this.currentProject();
         const savedCount = this.d.db.select({ total: count() }).from(t.savedIdeas).where(eq(t.savedIdeas.status, "saved")).get()?.total ?? 0;
+        const savedIdeas = this.savedIdeas.list();
+        const proposal = completed?.evolutionProposal;
         this.modal = { kind: "idea", prompt: this.lastPrompt, project: project?.name ?? null, ...(savedCount ? { savedCount } : {}),
-            ...(completed ? { completedReview: true, reviewHasProposal: Boolean(completed.evolutionProposal), followUpIdea: completed.reviewChoices?.followUpIdea } : {}), ...feedback };
+            ...(completed ? { completedReview: true, reviewHasProposal: Boolean(completed.evolutionProposal), followUpIdea: completed.reviewChoices?.followUpIdea } : {}),
+            ...(savedIdeas.length ? { savedIdeas } : {}), ...(proposal ? { reviewProposal: `${proposal.title}: ${describeProposal(proposal)}` } : {}), ...feedback };
         this.push();
     }
 
@@ -3381,7 +3384,7 @@ export class Orchestrator {
             this.checkpoint();
             if (this.modal?.kind === "review") this.showReview();
             if (this.modal?.kind === "idea") {
-                this.modal = { ...this.modal, reviewHasProposal: true };
+                this.modal = { ...this.modal, reviewHasProposal: true, reviewProposal: `${candidate.title}: ${describeProposal(candidate)}` };
                 this.push();
             }
         } catch (error) {
