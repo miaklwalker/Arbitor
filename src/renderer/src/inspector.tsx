@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { AgentRunRef, Fault, RunSummary, VerifyRound, VerifyState } from "#shared/contract.ts";
 import { inspectConnection } from "./agent-streams.tsx";
 import { formatDuration, formatRunElapsed, heldElapsedMs, type HoldInterval } from "./run-duration.ts";
+import { VerifyScorecard } from "./verify-scorecard.tsx";
 
 /**
  * Click a lit node on the canvas → its agent runs, live or past: the model's
@@ -62,6 +63,13 @@ export function RunInspector({
 
     const own = runs.filter((r) => r.nodeId === nodeId);
     const run = runs.find((r) => r.runId === picked) ?? own[own.length - 1] ?? runs[runs.length - 1];
+    const liveMatch = liveRuns.find((r) => r.nodeId === nodeId);
+    const scorecardRun: Pick<RunSummary, "label" | "active" | "startedAt" | "endedAt"> | undefined =
+        run ??
+        (liveMatch?.startedAt !== undefined
+            ? { label: liveMatch.label, active: liveMatch.active, startedAt: liveMatch.startedAt, endedAt: null }
+            : undefined);
+    const scorecardHolds = run ? (run.nodeId === nodeId ? holds : []) : holds;
     const stage = STAGE_OF[nodeId.split("_")[0] ?? ""] ?? "Agent";
     const model = run?.label.split(" · ")[0] ?? "";
 
@@ -76,7 +84,21 @@ export function RunInspector({
                     ✕
                 </button>
             </div>
-            {nodeId.startsWith("v_") && verify && verify.rounds.length > 0 ? <VerifyHistory verify={verify} /> : null}
+            {nodeId.startsWith("v_") && verify ? (
+                verify.spec ? (
+                    <div className="max-h-[55%] overflow-y-auto shrink-0 border-b border-[var(--border)]">
+                        <VerifyScorecard
+                            verify={verify}
+                            run={scorecardRun ?? null}
+                            now={now}
+                            holds={scorecardHolds}
+                            {...(!scorecardRun && liveMatch ? { model: liveMatch.label.split(" · ")[0] } : {})}
+                        />
+                    </div>
+                ) : verify.rounds.length > 0 ? (
+                    <VerifyHistory verify={verify} />
+                ) : null
+            ) : null}
             {runs.length > 1 ? (
                 <div className="flex flex-wrap gap-1.5 px-4 py-2.5 border-b border-[var(--border)] font-mono text-[11px]">
                     {runs.map((r, i) => {
