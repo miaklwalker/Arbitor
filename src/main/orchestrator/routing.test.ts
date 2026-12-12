@@ -15,8 +15,8 @@ describe("fallbacksFor", () => {
 
 describe("GPT-6.2 Sol", () => {
     it("is a fallback like any other non-Opus model, after a different provider's", () => {
-        expect(fallbacksFor("Sonnet")).toEqual(["Hydrogen", "GPT-6.2 Sol"]);
-        expect(fallbacksFor("GPT-6.2 Sol")).toEqual(["Hydrogen", "Sonnet"]);
+        expect(fallbacksFor("Sonnet")).toEqual(["Hydrogen", "Muse Wonder", "Muse Spark", "GPT-6.2 Sol"]);
+        expect(fallbacksFor("GPT-6.2 Sol")).toEqual(["Hydrogen", "Sonnet", "Muse Wonder", "Muse Spark"]);
     });
     it("is kept in any saved stage pool", () => {
         expect(knownPools({ design: ["GPT-5.5"], spec: ["GPT-6.2 Sol"], verify: ["Opus", "GPT-6.2 Sol"] })).toEqual({ design: ["GPT-6.2 Sol"], spec: ["GPT-6.2 Sol"], verify: ["Opus", "GPT-6.2 Sol"] });

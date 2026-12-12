@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { withSessionModel } from "./session-model.ts";
+import { type SetupRequest, withSessionSetup } from "./session-model.ts";
 
 type Msg = Record<string, unknown>;
 
@@ -25,10 +25,12 @@ async function next(reader: ReadableStreamDefaultReader<Msg>): Promise<Msg> {
     return value as Msg;
 }
 
-describe("withSessionModel", () => {
+const model = (modelId: string): SetupRequest[] => [{ method: "session/set_model", params: { modelId } }];
+
+describe("withSessionSetup", () => {
     it("sets the model after session/new and holds the reply until it is set", async () => {
         const agent = fakeAgent();
-        const wrapped = withSessionModel(agent.stream, "gemini-4-hydrogen-high");
+        const wrapped = withSessionSetup(agent.stream, model("gemini-4-hydrogen-high"));
         const writer = wrapped.writable.getWriter();
         const reader = wrapped.readable.getReader();
 
@@ -46,7 +48,7 @@ describe("withSessionModel", () => {
 
     it("uses the requested session id on session/load", async () => {
         const agent = fakeAgent();
-        const wrapped = withSessionModel(agent.stream, "m");
+        const wrapped = withSessionSetup(agent.stream, model("m"));
         const writer = wrapped.writable.getWriter();
         const reader = wrapped.readable.getReader();
 
@@ -62,9 +64,32 @@ describe("withSessionModel", () => {
 
     it("passes every other message straight through", async () => {
         const agent = fakeAgent();
-        const wrapped = withSessionModel(agent.stream, "m");
+        const wrapped = withSessionSetup(agent.stream, model("m"));
         const reader = wrapped.readable.getReader();
         agent.push({ jsonrpc: "2.0", method: "session/update", params: { x: 1 } });
         expect(await next(reader)).toEqual({ jsonrpc: "2.0", method: "session/update", params: { x: 1 } });
+    });
+
+    it("sends every setup request in order, and fails the session when a required one fails", async () => {
+        const agent = fakeAgent();
+        const wrapped = withSessionSetup(agent.stream, [
+            { method: "session/set_config_option", params: { configId: "model", value: "m" }, required: true },
+            { method: "session/set_mode", params: { modeId: "denyUnmatched" }, required: true },
+        ]);
+        const writer = wrapped.writable.getWriter();
+        const reader = wrapped.readable.getReader();
+
+        await writer.write({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x" } });
+        agent.push({ jsonrpc: "2.0", id: 1, result: { sessionId: "s1" } });
+        const pending = next(reader);
+        await new Promise((r) => setTimeout(r, 10));
+        expect(agent.sent.map((m) => m.method)).toEqual(["session/new", "session/set_config_option"]);
+
+        agent.push({ jsonrpc: "2.0", id: agent.sent[1]?.id, result: {} });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(agent.sent[2]?.params).toEqual({ sessionId: "s1", modeId: "denyUnmatched" });
+
+        agent.push({ jsonrpc: "2.0", id: agent.sent[2]?.id, error: { code: -32602, message: "no such mode" } });
+        expect(await pending).toMatchObject({ id: 1, error: { message: expect.stringContaining("session/set_mode failed") } });
     });
 });

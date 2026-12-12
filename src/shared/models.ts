@@ -6,14 +6,17 @@
  * through `agy acp` on the Google sign-in, which also offers Claude models: those are
  * listed under Claude Code only, so one subscription's quota isn't spent twice.
  *
+ * Muse models run through `muse acp` on the `muse login` subscription.
+ *
  * OpenAI models run through the Codex CLI on the `codex login` ChatGPT plan, and
  * go anywhere a Claude Code or Antigravity model can.
  */
-export type Provider = "claude-code" | "antigravity" | "openai";
+export type Provider = "claude-code" | "antigravity" | "muse" | "openai";
 
 export const PROVIDER_LABELS: Record<Provider, string> = {
     "claude-code": "Claude Code",
     antigravity: "Antigravity",
+    muse: "Muse Code",
     openai: "OpenAI",
 };
 
@@ -30,6 +33,8 @@ const models: ModelInfo[] = [
     { key: "Opus", label: "Opus", provider: "claude-code", modelId: "opus", opusClass: true },
     { key: "Hydrogen", label: "Hydrogen", provider: "antigravity", modelId: "gemini-4-hydrogen-high", opusClass: false },
     { key: "Sonnet", label: "Sonnet", provider: "claude-code", modelId: "sonnet", opusClass: false },
+    { key: "Muse Wonder", label: "Muse Wonder", provider: "muse", modelId: "muse-wonder-1.0", opusClass: false },
+    { key: "Muse Spark", label: "Muse Spark", provider: "muse", modelId: "muse-spark-1.3", opusClass: false },
     { key: "GPT-6.2 Sol", label: "GPT-6.2 Sol", provider: "openai", modelId: "gpt-6.2-sol", opusClass: false },
 ];
 

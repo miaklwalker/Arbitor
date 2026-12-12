@@ -22,7 +22,7 @@ import { Orchestrator, type OrchestratorDeps } from "./orchestrator.ts";
 
 type ProviderMode = "connected" | "missing" | "hang";
 
-function fakeCliScript(name: "claude" | "agy", mode: ProviderMode, delayMs = 0): string {
+function fakeCliScript(name: "claude" | "agy" | "muse", mode: ProviderMode, delayMs = 0): string {
     const cfg = JSON.stringify({ name, mode, delayMs });
     return `#!${process.execPath}
 const readline = require("node:readline");
@@ -188,6 +188,8 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
         for (const [name, opts] of [
             ["claude", cfg.claude],
             ["agy", cfg.agy],
+            // Muse follows Antigravity: both are probed over ACP.
+            ["muse", cfg.agy],
         ] as const) {
             const binPath = path.join(binDir, name);
             await rm(binPath, { force: true });
@@ -343,7 +345,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
             () => expectOnboarding(orch.view().modal),
             (m) => m.accounts.every((a) => a.state === "missing"),
         );
-        expect(missingModal.accounts.map((a) => a.state)).toEqual(["missing", "missing", "missing"]);
+        expect(missingModal.accounts.map((a) => a.state)).toEqual(["missing", "missing", "missing", "missing"]);
 
         // Continue when both missing is a no-op
         await orch.act({ type: "onboarding.continue" });
@@ -923,7 +925,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
         expect(connectConnectedHtml).toContain("Found from the CLIs signed in on this Mac.");
         expect(connectConnectedHtml).toContain("Claude Code");
         expect(connectConnectedHtml).toContain("Antigravity");
-        expect(connectConnectedHtml).toContain("4 models available");
+        expect(connectConnectedHtml).toContain("6 models available");
         expect(connectConnectedHtml).toContain("GPT-6.2 Sol");
 
         const connectMissingHtml = renderStep({
@@ -999,7 +1001,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
         });
         expect(readyPartialHtml).toContain("Ready");
         expect(readyPartialHtml).toContain("From here Arbiter learns from what you pick. At most one suggestion per run.");
-        expect(readyPartialHtml).toContain("3 · 4 models");
+        expect(readyPartialHtml).toContain("4 · 6 models");
         expect(readyPartialHtml).toContain("arbiter");
         expect(readyPartialHtml).toContain("v1 · 6 stages");
         expect(readyPartialHtml).toContain("2 of 4");

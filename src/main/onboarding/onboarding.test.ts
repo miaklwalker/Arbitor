@@ -399,6 +399,7 @@ describe("initialOnboarding & reduceOnboarding", () => {
             { provider: "claude-code", label: "Claude Code", state: "detecting", models: [] },
             { provider: "antigravity", label: "Antigravity", state: "detecting", models: [] },
             { provider: "openai", label: "OpenAI", state: "detecting", models: [] },
+            { provider: "muse", label: "Muse Code", state: "detecting", models: [] },
         ]);
         expect(v.scan).toEqual({ kind: "idle" });
         expect(v.stageConfigs).toEqual(DEFAULT_STAGE_CONFIGS);
@@ -431,8 +432,8 @@ describe("initialOnboarding & reduceOnboarding", () => {
         const retried = reduceOnboarding(missing, { type: "onboarding.retryDetect" });
         const rv = viewOf(retried);
         expect(rv.step).toBe("connect");
-        expect(rv.accounts.map((a) => a.state)).toEqual(["detecting", "detecting", "detecting"]);
-        expect(rv.accounts.map((a) => a.models)).toEqual([[], [], []]);
+        expect(rv.accounts.map((a) => a.state)).toEqual(["detecting", "detecting", "detecting", "detecting"]);
+        expect(rv.accounts.map((a) => a.models)).toEqual([[], [], [], []]);
     });
 
     it("computes pools on detected and advances from connect to scan when >= 1 account is connected (§10.3, §10.4)", () => {

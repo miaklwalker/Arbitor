@@ -140,6 +140,7 @@ it("leaves a disabled provider for the user instead of waiting on the clock", as
         await app.act({ type: "setProviderEnabled", provider: "claude-code", enabled: false });
         await app.act({ type: "setProviderEnabled", provider: "antigravity", enabled: false });
         await app.act({ type: "setProviderEnabled", provider: "openai", enabled: false });
+        await app.act({ type: "setProviderEnabled", provider: "muse", enabled: false });
         await app.act({ type: "start", prompt: "Add a feature" });
         const modal = app.view().modal;
         expect(modal?.kind === "error" && modal.message).toContain("disabled");

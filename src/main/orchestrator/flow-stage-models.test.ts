@@ -59,7 +59,7 @@ it("runs every flow's stages on any provider, by the routing rules UI Build's st
         const flow = orch.approveFlow(ideas);
 
         // Any model may be in a flow stage's pool, not only Claude Code's.
-        expect(orch.view().flows.find(({ id }) => id === flow.flowId)?.stageModelPools?.pitch).toEqual(["Opus", "Hydrogen", "Sonnet", "GPT-6.2 Sol"]);
+        expect(orch.view().flows.find(({ id }) => id === flow.flowId)?.stageModelPools?.pitch).toEqual(["Opus", "Hydrogen", "Sonnet", "Muse Wonder", "Muse Spark", "GPT-6.2 Sol"]);
         await orch.act({ type: "setStageModels", flowId: flow.flowId, stageId: "pitch", models: ["Hydrogen", "GPT-6.2 Sol"] });
         await orch.act({ type: "setStageModels", flowId: flow.flowId, stageId: "write", models: ["Hydrogen"] });
         expect(orch.view().flows.find(({ id }) => id === flow.flowId)?.stageModelPools).toEqual({ pitch: ["Hydrogen", "GPT-6.2 Sol"], write: ["Hydrogen"] });
@@ -116,7 +116,7 @@ it("runs every flow's stages on any provider, by the routing rules UI Build's st
         expect(orch.view().flows.find(({ id }) => id === splitFlow.flowId)?.stageModelPools).toEqual({
             "work:a": ["Sonnet"],
             "work:b": ["GPT-6.2 Sol"],
-            summary: ["Opus", "Hydrogen", "Sonnet", "GPT-6.2 Sol"],
+            summary: ["Opus", "Hydrogen", "Sonnet", "Muse Wonder", "Muse Spark", "GPT-6.2 Sol"],
         });
         await orch.act({ type: "flow.finish" });
         calls.length = 0;

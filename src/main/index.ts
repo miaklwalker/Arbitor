@@ -1,4 +1,4 @@
-import { readAgyQuota, readClaudeQuota, readCodexQuota } from "./quota.ts";
+import { readAgyQuota, readMuseQuota, readClaudeQuota, readCodexQuota } from "./quota.ts";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { app, BrowserWindow, dialog, ipcMain, Menu, powerSaveBlocker, shell } from "electron";
@@ -31,7 +31,7 @@ let orchestrator: Orchestrator | null = null;
 let keepAwake: number | null = null;
 
 /**
- * A Finder-launched app gets a bare PATH, so `claude` and `agy` wouldn't be found.
+ * A Finder-launched app gets a bare PATH, so `claude`, `agy` and `muse` wouldn't be found.
  * Take PATH from the login shell, once, before any agent starts.
  */
 function adoptLoginShellPath(): void {
@@ -214,7 +214,7 @@ app.whenReady().then(async () => {
         log: (m) => console.log(m),
     });
 
-    ipcMain.handle(IPC.readQuota, (_event, provider: unknown) => provider === "claude-code" ? readClaudeQuota() : provider === "antigravity" ? readAgyQuota() : readCodexQuota());
+    ipcMain.handle(IPC.readQuota, (_event, provider: unknown) => provider === "claude-code" ? readClaudeQuota() : provider === "antigravity" ? readAgyQuota() : provider === "muse" ? readMuseQuota() : readCodexQuota());
     ipcMain.handle(IPC.getState, () => orchestrator?.view());
     ipcMain.handle(IPC.act, (_e, action: Action) => orchestrator?.act(action));
     ipcMain.handle(IPC.flowPropose, (_e, request: unknown) => orchestrator?.proposeFlow(request));

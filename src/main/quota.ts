@@ -105,3 +105,26 @@ export async function readAgyQuota(): Promise<ProviderQuota> {
         return parseAgyQuota(result.stdout) ?? unavailable('Antigravity did not return structured quota data. Check your sign-in and retry.');
     } catch { return unavailable('Antigravity quota could not be read. Check that agy is installed and signed in.'); }
 }
+
+/** `muse usage --json`: a 5-hour and a weekly window, read without a model turn. */
+export function parseMuseQuota(output: string, now = Date.now()): ProviderQuota | null {
+    let value: any;
+    try { value = JSON.parse(output); } catch { return null; }
+    const convert = (raw: any, durationMinutes: number): QuotaWindow | null => typeof raw?.usedPercent === 'number' && Number.isFinite(raw.usedPercent)
+        ? { used: Math.max(0, Math.min(100, raw.usedPercent)), durationMinutes, resetsAt: typeof raw.resetsAtMs === 'number' ? raw.resetsAtMs : null }
+        : null;
+    const short = convert(value?.allowance?.window, 300);
+    const weekly = convert(value?.allowance?.weekly, 10080);
+    if (!short && !weekly) return null;
+    return { provider: 'muse', short, weekly, plan: typeof value.allowance.tier === 'string' ? value.allowance.tier : null, updatedAt: now, error: null };
+}
+
+export async function readMuseQuota(): Promise<ProviderQuota> {
+    const unavailable = (error: string): ProviderQuota => ({ provider: 'muse', short: null, weekly: null, plan: null, updatedAt: null, error });
+    try {
+        const { execFile } = await import('node:child_process');
+        const { promisify } = await import('node:util');
+        const result = await promisify(execFile)('muse', ['usage', '--json'], { timeout: 30000, maxBuffer: 512 * 1024 });
+        return parseMuseQuota(result.stdout) ?? unavailable('Muse Code reported no usage data. It can be empty before the first use in a new window.');
+    } catch { return unavailable('Muse Code quota could not be read. Check that muse is installed and signed in.'); }
+}

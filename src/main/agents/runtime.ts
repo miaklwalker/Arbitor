@@ -21,7 +21,7 @@ import { nodeForRole } from "./nodes.ts";
 import { strictOutputSchema } from "./strict-schema.ts";
 import type { RunHub } from "./run-hub.ts";
 import { changedPaths, revertPaths } from "../workspace/git.ts";
-import { withSessionModel } from "./session-model.ts";
+import { type SetupRequest, withSessionSetup } from "./session-model.ts";
 
 /** Claude Code's and Antigravity's usage-limit messages. */
 /**
@@ -64,8 +64,8 @@ export interface AgentCall<S extends z.ZodType | undefined = undefined> {
     /**
      * Takes and returns text only: no tools, no repository, no writes. Every
      * provider has a mode for it (Claude Code with tools disabled, Codex in a
-     * read-only sandbox, Antigravity with every tool request refused), and the
-     * call runs in an empty scratch folder.
+     * read-only sandbox, Antigravity with every tool request refused, Muse with
+     * writes, shell and network off), and the call runs in an empty scratch folder.
      */
     textOnly?: boolean;
     signal?: AbortSignal;
@@ -86,10 +86,10 @@ interface PendingApproval {
 
 const BEHAVIOR_TOOLS = ["Read", "Glob", "Grep", "LS", "NotebookRead", "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Task", "Agent", "WebFetch", "WebSearch"];
 
-const SCRUB = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"];
+const SCRUB = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "META_API_KEY"];
 const PASS = [
     "USER", "HOME", "PATH", "LANG", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME",
-    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE", "MUSE_NO_AUTO_UPDATE",
 ];
 
 /**
@@ -180,7 +180,8 @@ export class AgentRuntime {
             }
             if (pending.length === 0) {
                 // A text-only call ran in a read-only sandbox, in a scratch folder that is no repository: nothing to check.
-                if (model.provider === "openai" && call.writeScope && !call.textOnly) await this.enforceScopeAfter(call, model);
+                // Codex and Muse write inside their own sandbox without asking.
+                if ((model.provider === "openai" || model.provider === "muse") && call.writeScope && !call.textOnly) await this.enforceScopeAfter(call, model);
                 if (call.schema && data === undefined) data = parseTrailingJson(text);
                 const parsed = call.schema && output ? call.schema.parse(output.restore(data)) : undefined;
                 return { data: parsed as never, text, sessionId, threadId, usage };
@@ -237,7 +238,7 @@ export class AgentRuntime {
             // resolves its cwd inside that root.
             return codexText(model.modelId, {
                 authMode: "host",
-                sandboxMode: (call.textOnly || call.role === "behavior" || call.role.startsWith("plan:")) ? "read-only" : "workspace-write",
+                sandboxMode: isReadOnly(call) ? "read-only" : "workspace-write",
                 approvalPolicy: "never",
                 skipGitRepoCheck: true,
             });
@@ -263,19 +264,20 @@ export class AgentRuntime {
                 this.decideClaude(request, call, model);
             return adapter;
         }
+        const acp = model.provider === "muse" ? museLaunch(model.modelId, isReadOnly(call)) : agyLaunch(model.modelId);
         return acpCompatibleText(model.modelId, {
-            name: "antigravity",
+            name: model.provider,
             cwd: call.cwd,
             authMode: "host",
             emitDiff: false,
             onPermissionRequest: (request) => this.decideAcp(request, call, model),
-            openTransport: (ctx) => openAgyTransport(ctx, model.modelId, this.log),
+            openTransport: (ctx) => openAcpTransport(ctx, acp, this.log),
         });
     }
 
     /**
-     * Codex has no permission callback, so a clean-room track's writes outside
-     * its files are judged after the run: a `deny` scope reverts them, an `ask`
+     * Codex has no permission callback, and Muse doesn't ask before writing in its
+     * folder, so a clean-room track's writes outside its files are judged after the run: a `deny` scope reverts them, an `ask`
      * scope asks you whether to keep them.
      */
     private async enforceScopeAfter(call: AgentCall<z.ZodType | undefined>, model: ModelInfo): Promise<void> {
@@ -354,11 +356,41 @@ export class AgentRuntime {
     }
 }
 
-/** Launches `agy acp` in the sandbox and sets the session's model over ACP. */
-async function openAgyTransport(ctx: AcpHarnessContext, modelId: string, log: (m: string) => void): Promise<AcpSessionTransport> {
-    const handle = await ctx.sandbox.process.spawn("agy acp", { cwd: ctx.cwd, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+/** Planning, behavior and text-only calls never write. */
+function isReadOnly(call: AgentCall<z.ZodType | undefined>): boolean {
+    return Boolean(call.textOnly) || call.role === "behavior" || call.role.startsWith("plan:");
+}
+
+interface AcpLaunch {
+    command: string;
+    setup: SetupRequest[];
+}
+
+function agyLaunch(modelId: string): AcpLaunch {
+    return { command: "agy acp", setup: [{ method: "session/set_model", params: { modelId } }] };
+}
+
+/**
+ * Muse fences itself with its own OS sandbox and only asks to step outside it.
+ * Network is restricted, since its default proxy lets requests out unasked. A
+ * read-only call also loses writes and shell, and refuses anything unmatched.
+ * The mode is always set, so a saved "allow all" never applies here.
+ */
+export function museLaunch(modelId: string, readOnly: boolean): AcpLaunch {
+    return {
+        command: `muse acp --sandbox-network restricted${readOnly ? " --disable-write --disable-shell" : ""}`,
+        setup: [
+            { method: "session/set_config_option", params: { configId: "model", value: modelId }, required: true },
+            { method: "session/set_mode", params: { modeId: readOnly ? "denyUnmatched" : "onRequest" }, required: true },
+        ],
+    };
+}
+
+/** Launches an ACP agent in the sandbox and applies its session settings over ACP. */
+async function openAcpTransport(ctx: AcpHarnessContext, { command, setup }: AcpLaunch, log: (m: string) => void): Promise<AcpSessionTransport> {
+    const handle = await ctx.sandbox.process.spawn(command, { cwd: ctx.cwd, ...(ctx.signal ? { signal: ctx.signal } : {}) });
     const bytes = spawnHandleToAcpTransport(handle);
-    const stream = withSessionModel(ndJsonStream(bytes.writable, bytes.readable), modelId, (m) => log(`[agy] ${m}`));
+    const stream = withSessionSetup(ndJsonStream(bytes.writable, bytes.readable), setup, (m) => log(`[${command.split(" ")[0]}] ${m}`));
     return { kind: "stream", stream: stream as never, dispose: () => bytes.kill(), stderrTail: bytes.stderrTail };
 }
 

@@ -1,9 +1,9 @@
 /**
- * `agy acp` has no `--model` flag: the model is chosen per session with ACP's
- * `session/set_model`, which TanStack's ACP client doesn't send. This wraps the
- * JSON-RPC message stream so that, right after the agent answers `session/new`
- * (or load/resume), we send `session/set_model` and hold the answer back until
- * the model is set. The client never sees the extra request.
+ * Neither `agy acp` nor `muse acp` takes what we need on the command line, and
+ * TanStack's ACP client sends none of it: the session's model (and, for Muse, its
+ * approval mode). This wraps the JSON-RPC message stream so that, right after the
+ * agent answers `session/new` (or load/resume), we send those requests and hold
+ * the answer back until they're done. The client never sees the extra requests.
  */
 
 type JsonRpcMessage = {
@@ -22,17 +22,31 @@ export interface MessageStream<M = JsonRpcMessage> {
 
 const SESSION_OPENERS = new Set(["session/new", "session/load", "session/resume"]);
 
-export function withSessionModel<M>(
+export interface SetupRequest {
+    method: string;
+    params: Record<string, unknown>;
+    /** A failure fails the session, rather than running it without this setting. */
+    required?: boolean;
+}
+
+export function withSessionSetup<M>(
     inner: MessageStream<M>,
-    modelId: string,
+    setup: readonly SetupRequest[],
     onError: (message: string) => void = () => {},
 ): MessageStream<M> {
     const writer = inner.writable.getWriter();
     /** Opener request id → the session id it names, when the request carries one. */
     const openers = new Map<string | number, string | undefined>();
-    /** Our set_model request id → the held opener response. */
-    const held = new Map<string, JsonRpcMessage>();
+    /** Our pending request id → the held opener response and what's left to send. */
+    const held = new Map<string, { opener: JsonRpcMessage; sessionId: string; index: number }>();
     let counter = 0;
+
+    async function send(opener: JsonRpcMessage, sessionId: string, index: number): Promise<void> {
+        const { method, params } = setup[index] as SetupRequest;
+        const id = `arbiter-setup-${++counter}`;
+        held.set(id, { opener, sessionId, index });
+        await writer.write({ jsonrpc: "2.0", id, method, params: { sessionId, ...params } } as M);
+    }
 
     const writable = new WritableStream<M>({
         async write(message) {
@@ -55,29 +69,32 @@ export function withSessionModel<M>(
             async transform(message, controller) {
                 const msg = message as JsonRpcMessage;
                 const isResponse = msg.method === undefined && msg.id != null;
-                if (isResponse && typeof msg.id === "string" && held.has(msg.id)) {
-                    if (msg.error) onError(`session/set_model failed: ${JSON.stringify(msg.error)}`);
-                    const original = held.get(msg.id);
-                    held.delete(msg.id);
-                    controller.enqueue(original as M);
+                const pending = isResponse && typeof msg.id === "string" ? held.get(msg.id) : undefined;
+                if (pending) {
+                    held.delete(msg.id as string);
+                    const { opener, sessionId, index } = pending;
+                    if (msg.error) {
+                        const { method, required } = setup[index] as SetupRequest;
+                        const reason = `${method} failed: ${JSON.stringify(msg.error)}`;
+                        onError(reason);
+                        if (required) {
+                            controller.enqueue({ jsonrpc: "2.0", id: opener.id, error: { code: -32603, message: reason } } as M);
+                            return;
+                        }
+                    }
+                    if (index + 1 < setup.length) await send(opener, sessionId, index + 1);
+                    else controller.enqueue(opener as M);
                     return;
                 }
                 if (isResponse && msg.id != null && openers.has(msg.id)) {
                     const requestedSession = openers.get(msg.id);
                     openers.delete(msg.id);
                     const sessionId = typeof msg.result?.sessionId === "string" ? msg.result.sessionId : requestedSession;
-                    if (msg.error || !sessionId) {
+                    if (msg.error || !sessionId || !setup.length) {
                         controller.enqueue(message);
                         return;
                     }
-                    const requestId = `arbiter-set-model-${++counter}`;
-                    held.set(requestId, msg);
-                    await writer.write({
-                        jsonrpc: "2.0",
-                        id: requestId,
-                        method: "session/set_model",
-                        params: { sessionId, modelId },
-                    } as M);
+                    await send(msg, sessionId, 0);
                     return;
                 }
                 controller.enqueue(message);

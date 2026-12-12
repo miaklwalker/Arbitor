@@ -161,7 +161,7 @@ export type OnboardingStep = "connect" | "scan" | "propose" | "calibrate" | "rea
 
 export interface AccountStatus {
     provider: Provider;
-    label: "Claude Code" | "Antigravity" | "OpenAI";
+    label: "Claude Code" | "Antigravity" | "OpenAI" | "Muse Code";
     state: "detecting" | "connected" | "missing";
     /** Model keys. */
     models: string[];
@@ -184,7 +184,7 @@ export interface CalibrationQuestion {
 export interface OnboardingView {
     kind: "onboarding";
     step: OnboardingStep;
-    /** Always [Claude Code, Antigravity], in that order. */
+    /** Always [Claude Code, Antigravity, OpenAI, Muse Code], in that order. */
     accounts: AccountStatus[];
     scan: ScanState;
     /** The draft pools. */
@@ -449,7 +449,7 @@ export type Action =
 /** The bridge the preload script exposes as `window.arbiter`. */
 export interface ArbiterBridge {
     getState(): Promise<ViewState>;
-    readQuota(provider: "openai" | "claude-code" | "antigravity"): Promise<ProviderQuota>;
+    readQuota(provider: Provider): Promise<ProviderQuota>;
     act(action: Action): Promise<void>;
     onState(listener: (state: ViewState) => void): () => void;
     onFlow(listener: (event: FlowEvent) => void): () => void;

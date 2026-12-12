@@ -40,7 +40,7 @@ const READ_KINDS = new Set(["read", "search", "think"]);
 const WRITE_KINDS = new Set(["edit", "move", "delete"]);
 
 /**
- * Decides an ACP (`agy acp`) permission request. ACP requests carry paths, so
+ * Decides an ACP (`agy acp`, `muse acp`) permission request. ACP requests carry paths, so
  * unlike Claude Code's prompt tool we can also escalate anything outside `root`.
  */
 export function classifyAcpRequest(toolCall: AcpToolCallLike, root: string, policy: SandboxPolicy = ARBITER_POLICY, scope?: WriteScope): PolicyDecision {

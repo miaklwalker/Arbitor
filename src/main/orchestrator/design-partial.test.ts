@@ -116,7 +116,7 @@ describe("Design Arena when one model fails", () => {
         expect(designRuns(calls, "Hydrogen")).toBe(1);
         expect(designRuns(calls, "Opus")).toBe(1);
         // Sonnet's slot had moved to its fallback before the pause; only that one model ran again.
-        expect(calls.map((c) => c.role)).toEqual(["work-type", "design:Hydrogen", "design:Opus", "design:Sonnet", "design:GPT-6.2 Sol", "design:GPT-6.2 Sol"]);
+        expect(calls.map((c) => c.role)).toEqual(["work-type", "design:Hydrogen", "design:Opus", "design:Sonnet", "design:Muse Wonder", "design:Muse Spark", "design:GPT-6.2 Sol", "design:GPT-6.2 Sol"]);
     });
 
     it("keeps finished prototypes across a restart while paused", async () => {

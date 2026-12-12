@@ -253,7 +253,7 @@ describe("ACP account detection adapter (§5.1)", () => {
         });
 
         const accounts = await runDetect();
-        expect(accounts).toHaveLength(3);
+        expect(accounts).toHaveLength(4);
         expect(accounts[0]).toMatchObject({
             provider: "claude-code",
             label: "Claude Code",
@@ -289,7 +289,7 @@ describe("ACP account detection adapter (§5.1)", () => {
         });
 
         const accounts = await runDetect();
-        expect(accounts.map((a) => a.state)).toEqual(["connected", "connected", "missing"]);
+        expect(accounts.map((a) => a.state)).toEqual(["connected", "connected", "missing", "missing"]);
 
         const rawLog = await readFile(logFile, "utf8");
         const events = rawLog
@@ -319,7 +319,7 @@ describe("ACP account detection adapter (§5.1)", () => {
         });
 
         const accounts = await runDetect();
-        expect(accounts).toHaveLength(3);
+        expect(accounts).toHaveLength(4);
         expect(accounts[0]?.provider).toBe("claude-code");
         expect(accounts[0]?.label).toBe("Claude Code");
         expect(accounts[0]?.state).toBe("missing");

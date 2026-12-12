@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { quotaWindow } from './quota.ts';
+import { quotaWindow, parseMuseQuota } from './quota.ts';
 
 describe('provider quota normalization', () => {
     it('converts provider reset seconds and duration to the workspace format', () => {
@@ -29,5 +29,14 @@ describe('Antigravity quota', () => {
         const { parseAgyQuota } = await import('./quota.ts');
         expect(parseAgyQuota(JSON.stringify({ status: 'SUCCESS', result: 'usage' }))).toBeNull();
         expect(parseAgyQuota(JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'x', buckets: [{ id: 'x', remaining_fraction: null }] }] } } }))).toBeNull();
+    });
+});
+
+describe('Muse quota', () => {
+    it('reads the 5-hour and weekly windows from `muse usage --json`', () => {
+        const output = JSON.stringify({ allowance: { tier: 'Everyday', window: { usedPercent: 12, resetsAtMs: 5 }, weekly: { usedPercent: 3, resetsAtMs: 9 } } });
+        expect(parseMuseQuota(output, 1)).toEqual({ provider: 'muse', short: { used: 12, durationMinutes: 300, resetsAt: 5 }, weekly: { used: 3, durationMinutes: 10080, resetsAt: 9 }, plan: 'Everyday', updatedAt: 1, error: null });
+        expect(parseMuseQuota(JSON.stringify({ allowance: null, reason: 'server_sent_no_usage' }))).toBeNull();
+        expect(parseMuseQuota('not json')).toBeNull();
     });
 });

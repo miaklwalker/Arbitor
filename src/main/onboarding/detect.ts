@@ -13,7 +13,7 @@ export interface ProbeResult {
 }
 export type Probe = (provider: Provider, signal: AbortSignal) => Promise<ProbeResult>;
 
-const MISSING = { "claude-code": "claude not found", antigravity: "agy not found", openai: "codex not found" } as const;
+const MISSING = { "claude-code": "claude not found", antigravity: "agy not found", openai: "codex not found", muse: "muse not found" } as const;
 
 /** OpenAI: `codex login status` exits 0 once `codex login` has signed in. */
 function probeCodex(signal: AbortSignal): Promise<ProbeResult> {
@@ -46,10 +46,10 @@ function probeClaude(signal: AbortSignal): Promise<ProbeResult> {
     });
 }
 
-/** Antigravity: `agy acp` must answer ACP `initialize` and open a session (which fails when signed out). */
-function probeAgy(signal: AbortSignal): Promise<ProbeResult> {
+/** Antigravity and Muse: `<cli> acp` must answer ACP `initialize` and open a session (which fails when signed out). */
+function probeAcp(command: "agy" | "muse", missing: string, signal: AbortSignal): Promise<ProbeResult> {
     return new Promise((resolve) => {
-        const child = spawn("agy", ["acp"], { stdio: ["pipe", "pipe", "ignore"], signal });
+        const child = spawn(command, ["acp"], { stdio: ["pipe", "pipe", "ignore"], signal });
         let buffer = "";
         let done = false;
         const finish = (result: ProbeResult) => {
@@ -60,8 +60,8 @@ function probeAgy(signal: AbortSignal): Promise<ProbeResult> {
         };
         const send = (msg: unknown) => child.stdin?.write(`${JSON.stringify(msg)}\n`);
         child.stdin?.on("error", () => {});
-        child.once("error", () => finish({ connected: false, reason: MISSING.antigravity }));
-        child.once("close", () => finish({ connected: false, reason: "agy exited before answering" }));
+        child.once("error", () => finish({ connected: false, reason: missing }));
+        child.once("close", () => finish({ connected: false, reason: `${command} exited before answering` }));
         child.stdout?.on("data", (d: Buffer) => {
             buffer += d.toString();
             for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
@@ -87,7 +87,7 @@ function probeAgy(signal: AbortSignal): Promise<ProbeResult> {
 
 /** Default probe: asks each provider itself, so an installed but signed-out CLI is `missing`. */
 export const cliProbe: Probe = (provider, signal) =>
-    provider === "claude-code" ? probeClaude(signal) : provider === "openai" ? probeCodex(signal) : probeAgy(signal);
+    provider === "claude-code" ? probeClaude(signal) : provider === "openai" ? probeCodex(signal) : provider === "muse" ? probeAcp("muse", MISSING.muse, signal) : probeAcp("agy", MISSING.antigravity, signal);
 
 function account(provider: Provider, result: ProbeResult): AccountStatus {
     const base = detectingAccounts().find((a) => a.provider === provider) as AccountStatus;
@@ -102,7 +102,7 @@ export interface DetectOptions {
     onUpdate?: (accounts: AccountStatus[]) => void;
 }
 
-/** Resolves with [Claude Code, Antigravity, OpenAI]; a provider that doesn't answer in time is `missing` ("timed out"). */
+/** Resolves with [Claude Code, Antigravity, OpenAI, Muse Code]; a provider that doesn't answer in time is `missing` ("timed out"). */
 export async function detectAccounts(options: DetectOptions = {}): Promise<AccountStatus[]> {
     const probe = options.probe ?? cliProbe;
     const timeoutMs = options.timeoutMs ?? DETECT_TIMEOUT_MS;

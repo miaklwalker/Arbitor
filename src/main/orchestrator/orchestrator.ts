@@ -22,7 +22,7 @@ import { freePort, type PreviewRunner } from "../preview/runner.ts";
 import { seedArbiterData } from "../preview/seed.ts";
 import { matches, schedulable } from "../workspace/reservations.ts";
 import { detectAccounts as defaultDetect, scanRepo as defaultScan } from "../onboarding/index.ts";
-import { CALIBRATION_QUESTIONS, initialOnboarding, type OnboardingEvent, type OnboardingState, reduceOnboarding, restoreOnboarding, serializeDraft } from "../onboarding/onboarding.ts";
+import { detectingAccounts, CALIBRATION_QUESTIONS, initialOnboarding, type OnboardingEvent, type OnboardingState, reduceOnboarding, restoreOnboarding, serializeDraft } from "../onboarding/onboarding.ts";
 import type { LearningStage, ModelRouter } from "./learning.ts";
 import { withTasteGuidance, type ReviewTasteInput, type TasteStore } from "./taste.ts";
 import { distillTastePrompt, distillTasteSchema, reviewChipsPrompt, reviewChipsSchema, tasteReviewPrompt, tasteReviewSchema } from "../taste/prompts.ts";
@@ -819,10 +819,7 @@ export class Orchestrator {
         detect(feed).then(feed, (err: unknown) => {
             this.d.log(`[onboarding] detection failed: ${err instanceof Error ? err.message : String(err)}`);
             const reason = "detection failed";
-            feed([
-                { provider: "claude-code", label: "Claude Code", state: "missing", models: [], reason },
-                { provider: "antigravity", label: "Antigravity", state: "missing", models: [], reason },
-            ]);
+            feed(detectingAccounts().map((account) => ({ ...account, state: "missing", reason })));
         });
     }
 
