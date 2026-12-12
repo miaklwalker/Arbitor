@@ -102,6 +102,21 @@ function makeDeps(options: HarnessOptions = {}) {
                     },
                 });
             }
+            if (call.role === "split") {
+                return ok({
+                    testCommand: "npm test",
+                    tasks: [{ title: "UI", description: "UI", files: ["src/ui.tsx"], testFiles: ["src/ui.test.tsx"] }],
+                });
+            }
+            if (call.role.startsWith("build:") || call.role.startsWith("test:")) {
+                const file = call.role.startsWith("build:") ? "src/ui.tsx" : "src/ui.test.tsx";
+                await writeFile(path.join(call.cwd, file), `// ${call.role}\n`);
+                return ok(undefined, `${call.role}-session`);
+            }
+            if (call.role.startsWith("verify:")) return ok({ verdict: "pass", findings: [], summary: "ok" });
+            if (call.role === "taste-review") return ok({ summary: "fits", findings: [] });
+            if (call.role === "review-choices") return ok({ chips: ["Tighter"], reflections: ["Keep it"] });
+            if (call.role === "distill-taste") return ok({ notes: [] });
             throw new Error(`no fake for ${call.role}`);
         },
     } as unknown as AgentRuntime;
@@ -182,6 +197,8 @@ describe("Design Arena round iteration contract and prompts", () => {
         expect(modal.round).toBe(1);
         expect(modal.designModels).toEqual(["Opus", "Hydrogen", "Sonnet"]);
         expect(modal.modelCount).toBe(3);
+        expect(modal.liveRound).toBe(1);
+        expect(modal.rounds).toMatchObject([{ round: 1, reason: "Initial batch", prototypes: modal.prototypes }]);
         expect(modal.prototypes).toHaveLength(9);
         expect(modal.busy).toBeUndefined();
         expect(modal.steerError).toBeUndefined();
@@ -189,7 +206,7 @@ describe("Design Arena round iteration contract and prompts", () => {
 });
 
 describe("Orchestrator iterateDesign handler", () => {
-    it("remixes a staged prototype ('more') in-place: emits busy, queries every model for 1 prototype with taste/rejection signals, and replaces round cleanly", async () => {
+    it("remixes a staged prototype ('more') in-place: emits busy, queries every model for 1 prototype with taste/rejection signals, and preserves the earlier round", async () => {
         let releaseIteration: (() => void) | undefined;
         const gate = new Promise<void>((resolve) => {
             releaseIteration = resolve;
@@ -219,6 +236,7 @@ describe("Orchestrator iterateDesign handler", () => {
         await orch.act({ type: "lovePrototype", id: unloved.id, loved: true, note: "Avoid neon borders" });
         await orch.act({ type: "lovePrototype", id: unloved.id, loved: false });
 
+        const archived = structuredClone(designModal(orch).prototypes);
         const callsBefore = calls.length;
         const statesBefore = states.length;
         round2Started = true;
@@ -227,28 +245,42 @@ describe("Orchestrator iterateDesign handler", () => {
             type: "iterateDesign",
             mode: "more",
             protoId: staged.id,
-            note: "Tighten header and keep left nav",
+            note: "  Tighten header and keep left nav  ",
             rejected: [rejectedCard.id],
         };
         const pending = orch.act(action);
 
-        // Wait a tick for async dispatch to reach runtime.run
-        for (let i = 0; i < 50 && calls.length < callsBefore + 3; i++) {
-            await new Promise((r) => setTimeout(r, 5));
-        }
+        try {
+            await expect.poll(() => calls.length).toBe(callsBefore + 3);
 
-        // Modal stays open as "design" with busy indicator and existing round intact while in flight
-        const inFlightStates = states.slice(statesBefore);
-        expect(inFlightStates.every((s) => s.modal?.kind === "design")).toBe(true);
-        const busyModal = designModal(orch);
-        expect(busyModal.busy).toEqual({
-            mode: "more",
-            protoName: staged.name,
-            note: "Tighten header and keep left nav",
-        });
-        expect(busyModal.steerError).toBeUndefined();
-        expect(busyModal.round).toBe(1);
-        expect(busyModal.prototypes).toHaveLength(9);
+            const inFlightStates = states.slice(statesBefore);
+            expect(inFlightStates.every((s) => s.modal?.kind === "design")).toBe(true);
+            expect(inFlightStates.map((s) => s.modal)).toContainEqual(expect.objectContaining({
+                kind: "design", liveRound: 2, prototypes: [],
+                rounds: expect.arrayContaining([expect.objectContaining({ round: 2, pending: true })]),
+            }));
+            const busyModal = designModal(orch);
+            expect(busyModal.busy).toMatchObject({ mode: "more", protoName: staged.name });
+            expect(busyModal.steerError).toBeUndefined();
+            expect(busyModal.liveRound).toBe(2);
+            expect(busyModal.prototypes).toEqual([]);
+            expect(busyModal.rounds).toMatchObject([
+                { round: 1, reason: "Initial batch", prototypes: archived },
+                { round: 2, reason: `Remixed "${staged.name}" · Tighten header and keep left nav`, pending: true, prototypes: [] },
+            ]);
+
+            await orch.act({ type: "pickPrototype", id: staged.id });
+            expect(orch.view().stage).toBe("design");
+            expect(designModal(orch).pickedProtoId).toBeUndefined();
+
+            await orch.act({ type: "lovePrototype", id: staged.id, loved: true, note: "Loved while generating" });
+            expect(designModal(orch).rounds?.[0]?.prototypes.find((p) => p.id === staged.id))
+                .toMatchObject({ loved: true, loveNote: "Loved while generating" });
+            expect(designModal(orch).rounds?.[1]?.pending).toBe(true);
+        } finally {
+            releaseIteration?.();
+            await pending;
+        }
 
         // Every participating model in f.designModels is queried once with singlePrototypesSchema
         const iterCalls = calls.slice(callsBefore);
@@ -276,9 +308,6 @@ describe("Orchestrator iterateDesign handler", () => {
             expect(combined).toContain(rejectedCard.name);
         }
 
-        releaseIteration?.();
-        await pending;
-
         const round2 = designModal(orch);
         expect(orch.view().iteration).toBe(2);
         expect(round2.round).toBe(2);
@@ -290,81 +319,70 @@ describe("Orchestrator iterateDesign handler", () => {
         expect(round2.prototypes.map((p) => p.tag)).toEqual(["01", "02", "03"]);
         expect(round2.prototypes.every((p) => !p.loved && !p.loveNote)).toBe(true);
         expect(round2.pickedProtoId).toBeUndefined();
+        expect(round2.rounds?.[0]?.prototypes).toEqual(archived.map((p) =>
+            p.id === staged.id ? { ...p, loved: true, loveNote: "Loved while generating" } : p,
+        ));
+        expect(round2.rounds?.[0]?.sourceIds).toEqual([staged.id]);
+        expect(round2.rounds?.[1]?.sourceIds ?? []).toEqual([]);
+        expect(round2.rounds?.[1]?.pending).toBeFalsy();
+        expect(round2.rounds?.[1]?.prototypes).toEqual(round2.prototypes);
     });
 
-    it("discards batch ('none') with omitted note, adapts to non-3 model pools, and supports consecutive rounds", async () => {
-        let releaseIter: (() => void) | undefined;
-        let holdGate = false;
-        const gate = new Promise<void>((resolve) => {
-            releaseIter = resolve;
-        });
-
-        const { orch, calls } = makeDeps({
-            designModels: ["Opus", "Hydrogen"],
-            onRun: async (call) => {
-                if (holdGate && call.role.startsWith("design:")) await gate;
-                return undefined;
-            },
-        });
-
+    it("numbers remixes of archived candidates after Live and uses only Live for None of these", async () => {
+        const { orch, calls } = makeDeps({ designModels: ["Opus", "Hydrogen"] });
         await orch.init();
         await orch.act({ type: "start", prompt: "Show runs" });
 
-        const round1 = designModal(orch);
-        expect(round1.designModels).toEqual(["Opus", "Hydrogen"]);
-        expect(round1.prototypes).toHaveLength(6);
-
-        const rejected = [round1.prototypes[0]!.id, round1.prototypes[3]!.id];
-        const callsBefore = calls.length;
-        holdGate = true;
-
-        const pending = orch.act({ type: "iterateDesign", mode: "none", rejected });
-        for (let i = 0; i < 50 && calls.length < callsBefore + 2; i++) {
-            await new Promise((r) => setTimeout(r, 5));
-        }
-
-        const busy = designModal(orch);
-        expect(busy.busy).toEqual({ mode: "none", note: "" });
-        expect(busy.round).toBe(1);
-
-        const iterCalls = calls.slice(callsBefore);
-        expect(iterCalls).toHaveLength(2);
-        expect(new Set(iterCalls.map((c) => c.modelKey))).toEqual(new Set(["Opus", "Hydrogen"]));
-        for (const call of iterCalls) {
-            const combined = `${call.system}\n${call.prompt}`;
-            expect(combined).toMatch(/discard|fresh|none/i);
-            expect(combined).toContain(round1.prototypes[0]!.name);
-            expect(combined).toContain(round1.prototypes[3]!.name);
-        }
-
-        releaseIter?.();
-        await pending;
-        holdGate = false;
-
+        const initial = structuredClone(designModal(orch).prototypes);
+        const [source, favorite] = initial;
+        await orch.act({ type: "iterateDesign", mode: "none" });
         const round2 = designModal(orch);
-        expect(round2.round).toBe(2);
-        expect(orch.view().iteration).toBe(2);
         expect(round2.prototypes).toHaveLength(2);
-        expect(round2.prototypes.map((p) => p.tag)).toEqual(["01", "02"]);
-        expect(round2.busy).toBeUndefined();
+        expect(round2.designModels).toEqual(["Opus", "Hydrogen"]);
 
-        // Round 2 -> Round 3
-        await orch.act({ type: "lovePrototype", id: round2.prototypes[0]!.id, loved: true, note: "R2 favorite" });
-        const r3CallsBefore = calls.length;
-        await orch.act({ type: "iterateDesign", mode: "more", protoId: round2.prototypes[1]!.id, note: "Refine R2" });
-
-        const r3Calls = calls.slice(r3CallsBefore);
-        expect(r3Calls).toHaveLength(2);
-        for (const call of r3Calls) {
-            expect(`${call.system}\n${call.prompt}`).toContain("R2 favorite");
-            expect(`${call.system}\n${call.prompt}`).toContain("Refine R2");
+        const note = "Keep the archived card's typography";
+        await orch.act({ type: "lovePrototype", id: favorite!.id, loved: true, note });
+        const callsBeforeRemix = calls.length;
+        await orch.act({ type: "iterateDesign", mode: "more", protoId: source!.id, note: "   " });
+        const remixCalls = calls.slice(callsBeforeRemix);
+        expect(remixCalls.map((call) => call.modelKey).sort()).toEqual(["Hydrogen", "Opus"]);
+        for (const call of remixCalls) {
+            const prompt = `${call.system}\n${call.prompt}`;
+            expect(prompt).toContain(source!.html);
+            expect(prompt).toContain(favorite!.name);
+            expect(prompt).toContain(note);
         }
 
         const round3 = designModal(orch);
-        expect(round3.round).toBe(3);
-        expect(orch.view().iteration).toBe(3);
-        expect(round3.prototypes).toHaveLength(2);
-        expect(round3.prototypes.every((p) => !p.loved && !p.loveNote)).toBe(true);
+        expect(round3.liveRound).toBe(3);
+        expect(round3.rounds).toMatchObject([
+            { round: 1, reason: "Initial batch", sourceIds: [source!.id] },
+            { round: 2, reason: 'After "None of these"', prototypes: round2.prototypes },
+            { round: 3, reason: `Remixed "${source!.name}"`, prototypes: round3.prototypes },
+        ]);
+        expect(round3.rounds?.[0]?.prototypes).toEqual(initial.map((p) =>
+            p.id === favorite!.id ? { ...p, loved: true, loveNote: note } : p,
+        ));
+
+        await orch.act({ type: "lovePrototype", id: favorite!.id, loved: false });
+        expect(designModal(orch).rounds?.[0]?.prototypes.find((p) => p.id === favorite!.id)?.loved).toBe(false);
+
+        const callsBeforeNone = calls.length;
+        await orch.act({
+            type: "iterateDesign", mode: "none", note: "  Try a denser layout  ",
+            rejected: [source!.id, ...round3.prototypes.map((p) => p.id)],
+        });
+        const noneCalls = calls.slice(callsBeforeNone);
+        expect(noneCalls).toHaveLength(2);
+        for (const call of noneCalls) {
+            const prompt = `${call.system}\n${call.prompt}`;
+            for (const live of round3.prototypes) expect(prompt).toContain(live.name);
+            expect(prompt).not.toContain(source!.name);
+            expect(prompt).not.toContain(note);
+        }
+        const round4 = designModal(orch);
+        expect(round4.liveRound).toBe(4);
+        expect(round4.rounds?.at(-1)).toMatchObject({ round: 4, reason: 'After "None of these" · Try a denser layout' });
     });
 
     it("preserves current round prototypes, iteration, loves, and feedback while setting steerError when all models fail, and recovers on retry", async () => {
@@ -412,7 +430,8 @@ describe("Orchestrator iterateDesign handler", () => {
 
         await orch.init();
         const before = designModal(orch);
-        expect(before.round).toBe(1);
+        expect(before.liveRound).toBe(1);
+        expect(before.rounds).toMatchObject([{ round: 1, reason: "Initial batch", prototypes: seededProtos }]);
         expect(before.revisionFeedback).toBe("Existing round feedback");
 
         const statesBefore = states.length;
@@ -426,7 +445,10 @@ describe("Orchestrator iterateDesign handler", () => {
         expect(afterFail.busy).toBeUndefined();
         expect(afterFail.steerError).toEqual(expect.any(String));
         expect(afterFail.steerError!.length).toBeGreaterThan(0);
-        expect(afterFail.round).toBe(1);
+        expect(afterFail.liveRound).toBe(1);
+        expect(afterFail.rounds).toHaveLength(1);
+        expect(afterFail.rounds?.[0]?.prototypes).toEqual(seededProtos);
+        expect(afterFail.rounds?.[0]?.pending).toBeFalsy();
         expect(orch.view().iteration).toBe(1);
         expect(afterFail.revisionFeedback).toBe("Existing round feedback");
         expect(afterFail.prototypes).toEqual(seededProtos);
@@ -438,10 +460,20 @@ describe("Orchestrator iterateDesign handler", () => {
         const recovered = designModal(orch);
         expect(recovered.busy).toBeUndefined();
         expect(recovered.steerError).toBeUndefined();
-        expect(recovered.round).toBe(2);
+        expect(recovered.liveRound).toBe(2);
+        expect(recovered.rounds?.map((round) => round.round)).toEqual([1, 2]);
         expect(orch.view().iteration).toBe(2);
         expect(recovered.prototypes).toHaveLength(3);
         expect(recovered.prototypes.every((p) => !p.loved && !p.loveNote)).toBe(true);
+
+        const recoveredHistory = structuredClone(recovered.rounds);
+        shouldFailAll = true;
+        await orch.act({ type: "iterateDesign", mode: "none" });
+        const failedAgain = designModal(orch);
+        expect(failedAgain.liveRound).toBe(2);
+        expect(failedAgain.rounds).toEqual(recoveredHistory);
+        expect(failedAgain.prototypes).toEqual(recovered.prototypes);
+        expect(failedAgain.steerError).toEqual(expect.any(String));
     });
 
     it("advances with remaining models when only a subset of models fails during iterateDesign", async () => {
@@ -457,6 +489,7 @@ describe("Orchestrator iterateDesign handler", () => {
 
         await orch.init();
         await orch.act({ type: "start", prompt: "Show runs" });
+        const initial = structuredClone(designModal(orch).prototypes);
         round2 = true;
 
         await orch.act({ type: "iterateDesign", mode: "none", note: "Simpler layout" });
@@ -468,35 +501,84 @@ describe("Orchestrator iterateDesign handler", () => {
         expect(modal.prototypes).toHaveLength(2);
         expect(new Set(modal.prototypes.map((p) => p.modelKey))).toEqual(new Set(["Opus", "Hydrogen"]));
         expect(modal.failedModels).toEqual(["Sonnet"]);
+        expect(modal.rounds).toHaveLength(2);
+        expect(modal.rounds?.[0]?.prototypes).toEqual(initial);
+        expect(modal.rounds?.[1]).toMatchObject({ round: 2, failedModels: ["Sonnet"], prototypes: modal.prototypes });
+        expect(modal.rounds?.[1]?.pending).toBeFalsy();
     });
 
-    it("persists iterated round across restart and allows picking a new-round prototype to advance to Behavior", async () => {
+    it("restores history and carries an archived pick and archived love through the rest of the run", async () => {
         const first = makeDeps();
         await first.orch.init();
         await first.orch.act({ type: "start", prompt: "Show runs" });
 
         const round1 = designModal(first.orch);
         await first.orch.act({ type: "iterateDesign", mode: "more", protoId: round1.prototypes[0]!.id, note: "Bigger charts" });
+        await first.orch.act({ type: "iterateDesign", mode: "none" });
 
-        const round2 = designModal(first.orch);
-        expect(round2.round).toBe(2);
-        expect(round2.prototypes).toHaveLength(3);
+        const picked = round1.prototypes[0]!;
+        const live = designModal(first.orch).prototypes[0]!;
+        await first.orch.act({ type: "lovePrototype", id: picked.id, loved: true, note: "Archived favorite" });
+        await first.orch.act({ type: "lovePrototype", id: live.id, loved: true, note: "Live favorite" });
+        const beforeRestart = designModal(first.orch);
+        expect(beforeRestart.rounds?.map((round) => round.round)).toEqual([1, 2, 3]);
+        expect(beforeRestart.rounds?.[0]?.prototypes[0]).toMatchObject({ id: picked.id, loved: true, loveNote: "Archived favorite" });
+        expect(beforeRestart.rounds?.[2]?.prototypes).toEqual(beforeRestart.prototypes);
+        expect(beforeRestart.prototypes[0]).toMatchObject({ id: live.id, loved: true, loveNote: "Live favorite" });
 
         // Restart Orchestrator against the same database
         const second = makeDeps();
         await second.orch.init();
 
         const restored = designModal(second.orch);
-        expect(second.orch.view().iteration).toBe(2);
-        expect(restored.round).toBe(2);
-        expect(restored.prototypes).toEqual(round2.prototypes);
+        expect(second.orch.view().iteration).toBe(3);
+        expect(restored.liveRound).toBe(3);
+        expect(restored.rounds).toEqual(beforeRestart.rounds);
+        expect(restored.prototypes).toEqual(beforeRestart.prototypes);
 
-        const picked = restored.prototypes[1]!;
         await second.orch.act({ type: "pickPrototype", id: picked.id });
         expect(second.orch.view().stage).toBe("spec");
         expect(second.orch.view().modal?.kind).toBe("spec");
+        const saved = db.select().from(t.features).where(eq(t.features.id, second.orch.view().featureId!)).get();
+        expect(saved?.checkpoint).toMatchObject({ pickedProtoId: picked.id });
         const behaviorCall = second.calls.find((c) => c.role === "behavior")!;
         expect(`${behaviorCall.system}\n${behaviorCall.prompt}`).toContain(picked.html);
+
+        await second.orch.act({ type: "lockBehavior", optionId: "opt0" });
+        expect(second.orch.view().modal?.kind).toBe("review");
+        for (const role of ["split", "build:", "verify:"]) {
+            const stageCalls = second.calls.filter((call) => call.role.startsWith(role));
+            expect(stageCalls.length).toBeGreaterThan(0);
+            for (const call of stageCalls) {
+                expect(`${call.system}\n${call.prompt}`).toContain(picked.html);
+            }
+        }
+
+        await second.orch.act({ type: "pass" });
+        const tasteCall = second.calls.find((call) => call.role === "distill-taste");
+        expect(tasteCall?.prompt).toContain("Archived favorite");
+        expect(tasteCall?.prompt).toContain("Live favorite");
+    });
+
+    it("keeps targeted runDesign revisions within the initial batch", async () => {
+        const { orch } = makeDeps();
+        await orch.init();
+        await orch.act({ type: "start", prompt: "Show runs" });
+
+        const initial = designModal(orch);
+        const picked = initial.prototypes.find((p) => p.modelKey === "Opus")!;
+        const retained = initial.prototypes
+            .filter((p) => p.modelKey === "Hydrogen")
+            .map(({ id, name, pitch, html, modelKey }) => ({ id, name, pitch, html, modelKey }));
+        await orch.act({ type: "pickPrototype", id: picked.id });
+        const opusNode = orch.view().designModels.find((id) => id.toLowerCase().includes("opus"))!;
+        await orch.act({ type: "sendBack", target: "design", nodes: [opusNode], chips: [], text: "Redo Opus only" });
+
+        const revised = designModal(orch);
+        expect(revised.liveRound).toBe(1);
+        expect(revised.rounds).toMatchObject([{ round: 1, reason: "Initial batch", prototypes: revised.prototypes }]);
+        expect(revised.prototypes.filter((p) => p.modelKey === "Hydrogen")).toMatchObject(retained);
+        expect(revised.prototypes.some((p) => p.modelKey === "Opus" && p.html !== picked.html)).toBe(true);
     });
 
     it("ignores iterateDesign before a feature starts or outside the design stage", async () => {
