@@ -219,11 +219,7 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow, flows }: { selected
     return (
         <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3 text-xs font-mono text-[var(--muted-foreground)]">
-                <div className="flex flex-wrap items-center gap-2">
-                    <span className="tracking-wider text-[var(--foreground)]">01 · INTENT</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{composerMetrics(prompt)}</span>
-                </div>
+                <span>{`01 · INTENT · ${composerMetrics(prompt)}`}</span>
                 <button type="button" className={PILL} onClick={() => { setTab("saved"); search.current?.focus(); }}>
                     Saved ({modal.savedCount ?? 0})
                 </button>
