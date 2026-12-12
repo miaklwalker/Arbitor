@@ -612,7 +612,7 @@ export function App() {
     const openSavedIdeas = () => {
         if (view.modal?.kind === "idea") {
             // Carry over whatever is typed in the intent box, so leaving for the list keeps it.
-            const draft = modalCardRef.current?.querySelector<HTMLInputElement>('input[type="text"]')?.value ?? view.modal.prompt;
+            const draft = modalCardRef.current?.querySelector<HTMLTextAreaElement>("textarea")?.value ?? view.modal.prompt;
             act({ type: "savedIdeas.open", draft });
         }
         setPeeking(false);
@@ -1042,7 +1042,7 @@ export function App() {
                     if (e.target === e.currentTarget) togglePeek();
                 }}
             >
-                <div ref={modalCardRef} data-expanded={expanded} className={`group modal-card rounded-2xl w-full ${expanded ? "max-w-none max-h-[94dvh]" : `${isWide(view.modal, interrupt) ? "max-w-5xl" : "max-w-xl"} max-h-[88dvh]`} p-5 sm:p-6 overflow-y-auto`}>
+                <div ref={modalCardRef} data-expanded={expanded} className={`group modal-card rounded-2xl w-full ${expanded ? "max-w-none max-h-[94dvh]" : `${isWide(view.modal, interrupt) ? "max-w-5xl" : view.modal?.kind === "idea" && !interrupt ? "max-w-3xl" : "max-w-xl"} max-h-[88dvh]`} p-5 sm:p-6 overflow-y-auto`}>
                     {canExpand && <div className="mb-3 flex justify-end">
                         <button type="button" aria-pressed={expanded} className="rounded-full quiet-box px-3 py-1 text-xs font-mono" onClick={() => setExpandedPanel(expanded ? undefined : modalKey)}>
                             {expanded ? "Restore panel size" : "Expand panel"}
@@ -1050,7 +1050,7 @@ export function App() {
                     </div>}
                     {view.modal?.kind === "savedIdeas" && !interrupt
                         ? <SavedIdeasCard modal={view.modal} act={act} query={searchQuery} setQuery={setSearchQuery} />
-                        : <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} workflowSteps={view.workflowSteps} selectedFlow={selectedFlow} act={act} />}
+                        : <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} workflowSteps={view.workflowSteps} selectedFlow={selectedFlow} flows={view.flows} act={act} />}
                 </div>
             </div>
 
