@@ -753,7 +753,7 @@ describe("IdeaCard (01 · INTENT modal)", () => {
             expect(h.getText()).toContain("01 · INTENT · 0 words · 0 paragraphs");
 
             const textarea = h.findTextarea();
-            expect(textarea.props?.rows).toBeGreaterThanOrEqual(4);
+            expect(textarea.props?.rows).toBe(3);
             expect(h.queryButton("Clear idea")).toBeUndefined();
             expect(h.queryButton("Undo change")).toBeUndefined();
             expect(h.findButton("Save for later").props?.disabled).toBe(true);

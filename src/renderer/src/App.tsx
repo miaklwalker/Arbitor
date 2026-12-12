@@ -559,6 +559,8 @@ export function App() {
 
     // Permission and spec-gap prompts take the screen back; the draft survives underneath.
     const flowEdit = flowEditOpen && !interrupt && !onboarding ? (flowDraft?.state ?? null) : null;
+    const modalCovered = (flowEditOpen && !interrupt && !onboarding) || lovedOpen || quotaOpen;
+    const isIntent = view.modal?.kind === "idea" && !interrupt;
     // The flow on the canvas, whose editor "Edit flow" opens.
     const canvasFlowOption = view.flows?.find(({ id }) => id === (view.featureId ? (view.flowId ?? "feature-ui") : (selectedFlow?.id ?? "feature-ui")));
     const openFlowEdit = () => {
@@ -802,7 +804,7 @@ export function App() {
     };
 
     return (
-        <>
+        <div className="grid h-dvh grid-cols-1 grid-rows-[auto_minmax(0,1fr)]">
             {/* v9 Constellation Logo & Two-Tier Live Run Rail Header */}
             <header className={HEADER_CLASS}>
                 <div className={TOP_TIER_CLASS}>
@@ -950,7 +952,7 @@ export function App() {
             </header>
 
             {/* Full-Viewport Neural Stage Canvas */}
-            <div ref={hostRef} className="relative flex-1 w-full min-h-[480px]">
+            <div ref={hostRef} className="relative col-start-1 row-start-2 w-full min-h-[480px]">
                 {/* Filling the host absolutely: an in-flow canvas sized to its own 2:1 default, so on wide
                     windows the network ran taller than the screen and sat low (or high on narrow ones). */}
                 <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block"
@@ -1036,16 +1038,19 @@ export function App() {
                 ) : null}
             </div>
 
-            {/* Gently Darkened Full-Screen Centered Modal Overlay */}
-            {/* biome-ignore lint/a11y/useKeyWithClickEvents: v16 backdrop click peeks at the canvas */}
+            {/* Keep the backdrop below the header so its controls stay reachable. */}
+            {/* biome-ignore lint/a11y/useKeyWithClickEvents: the header provides the keyboard-accessible View flow action */}
             <div
-                inert={flowEdit !== null || lovedOpen || quotaOpen}
-                className={`fixed inset-0 z-20 modal-scrim flex items-center justify-center p-4 sm:p-6 overflow-y-auto ${overlayHidden ? "scrim-hidden" : ""}`}
-                onClick={(e) => {
-                    if (e.target === e.currentTarget) togglePeek();
-                }}
+                aria-hidden="true"
+                inert={modalCovered}
+                className={`fixed inset-0 z-20 modal-scrim ${overlayHidden ? "scrim-hidden" : ""}`}
+                onClick={togglePeek}
+            />
+            <div
+                inert={modalCovered}
+                className={`pointer-events-none z-20 flex items-center justify-center p-4 sm:p-6 overflow-y-auto ${isIntent ? "relative col-start-1 row-start-2 min-h-0 pb-16 sm:pb-16" : "fixed inset-0"} ${overlayHidden ? "scrim-hidden" : ""}`}
             >
-                <div ref={modalCardRef} data-expanded={expanded} className={`group modal-card rounded-2xl w-full ${expanded ? "max-w-none max-h-[94dvh]" : `${isWide(view.modal, interrupt) ? "max-w-5xl" : view.modal?.kind === "idea" && !interrupt ? "max-w-3xl" : "max-w-xl"} max-h-[88dvh]`} p-5 sm:p-6 overflow-y-auto`}>
+                <div ref={modalCardRef} data-expanded={expanded} className={`group modal-card rounded-2xl w-full ${expanded ? "max-w-none max-h-[94dvh]" : isIntent ? "max-w-3xl max-h-full" : `${isWide(view.modal, interrupt) ? "max-w-5xl" : "max-w-xl"} max-h-[88dvh]`} p-5 sm:p-6 overflow-y-auto ${overlayHidden ? "" : "pointer-events-auto"}`}>
                     {canExpand && <div className="mb-3 flex justify-end">
                         <button type="button" aria-pressed={expanded} className="rounded-full quiet-box px-3 py-1 text-xs font-mono" onClick={() => setExpandedPanel(expanded ? undefined : modalKey)}>
                             {expanded ? "Restore panel size" : "Expand panel"}
@@ -1056,7 +1061,6 @@ export function App() {
                         : <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} workflowSteps={view.workflowSteps} selectedFlow={selectedFlow} flows={view.flows} act={act} />}
                 </div>
             </div>
-
             <AgentStreams runs={view.agentRuns} />
             {!onboarding && !lovedOpen ? (
                 <BackgroundBar
@@ -1088,7 +1092,7 @@ export function App() {
                 onApproved={() => setCreatingFlow(false)}
             />}
             {capturing && !interrupt && <CaptureIdea flowLabel={selectedFlow?.label} prompt={ideaNote} setPrompt={setIdeaNote} close={() => setCapturing(false)} />}
-        </>
+        </div>
     );
 }
 

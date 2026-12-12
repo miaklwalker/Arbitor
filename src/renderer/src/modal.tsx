@@ -114,7 +114,7 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow, flows }: { selected
         const box = composer.current;
         if (!box) return;
         box.style.height = "auto";
-        box.style.height = `${Math.min(Math.max(box.scrollHeight, 112), 360)}px`;
+        box.style.height = `${box.scrollHeight}px`;
     };
     // biome-ignore lint/correctness/useExhaustiveDependencies: measure again whenever the text changes
     useLayoutEffect(resize, [prompt]);
@@ -188,7 +188,7 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow, flows }: { selected
             <div className="intent-composer quiet-box rounded-2xl px-4 pt-4 pb-3">
                 <textarea
                     ref={composer}
-                    rows={4}
+                    rows={3}
                     autoComplete="off"
                     spellCheck={false}
                     aria-label="Intent"
@@ -200,7 +200,7 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow, flows }: { selected
                         start();
                     }}
                     placeholder="What would you like to do?"
-                    className="block w-full min-h-[112px] max-h-[360px] resize-none overflow-y-auto bg-transparent text-base leading-relaxed focus:outline-none placeholder:text-[var(--muted-foreground)]"
+                    className="block w-full min-h-[84px] max-h-[360px] resize-none overflow-y-auto bg-transparent text-base leading-relaxed focus:outline-none placeholder:text-[var(--muted-foreground)]"
                 />
                 <div className="mt-3 pt-2.5 hairline-t flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[var(--muted-foreground)]">
                     <span>Enter adds newline · ⌘Enter starts run</span>
