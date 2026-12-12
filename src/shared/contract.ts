@@ -235,7 +235,7 @@ export interface BehaviorAnswer {
 /** What the centered v16 modal is showing. `null` hides it (work is in flight). */
 export type ModalView =
     | OnboardingView
-    | { kind: "idea"; prompt: string; project: string | null; followUpIdea?: string; completedReview?: boolean; reviewHasProposal?: boolean; savedCount?: number; saved?: boolean; saveError?: string }
+    | { kind: "idea"; prompt: string; project: string | null; followUpIdea?: string; completedReview?: boolean; reviewHasProposal?: boolean; savedCount?: number; saved?: boolean; saveError?: string; savedIdeas?: SavedIdeaView[]; reviewProposal?: string }
     | { kind: "savedIdeas"; ideas: SavedIdeaView[]; projects: { id: string; name: string }[]; flows: FlowOption[]; error?: string }
     /** What a flow without the code pipeline produced: its last stage's output, for you to read and finish. */
     | { kind: "result"; title: string; markdown: string }
