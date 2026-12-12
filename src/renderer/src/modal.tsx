@@ -309,7 +309,6 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
             ...(note ? { note } : {}),
             ...(hiddenIds.length ? { rejected: hiddenIds } : {}),
         });
-        stage();
     }
 
     function requestNone() {
@@ -320,7 +319,6 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
             mode: "none",
             ...(hiddenIds.length ? { rejected: hiddenIds } : {}),
         });
-        stage();
     }
 
     function saveLove(prototype: Prototype, loved: boolean) {
@@ -492,6 +490,8 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                     </h2>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                    <span>{`${visible.length} of ${activeRound.prototypes.length} prototypes`}</span>
+                    <span aria-hidden="true">·</span>
                     <span>Pin any past card to compare side-by-side</span>
                     <span aria-hidden="true">·</span>
                     <span>L loves hovered</span>
@@ -710,9 +710,17 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
                 </div>
             </div>
             <footer className="design-arena-bar hairline-t">
-                <span>
-                    {`Round ${liveRound} (Live) · Click any round in the filmstrip to preview or pin an earlier candidate.`}
-                </span>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span>
+                        {`Round ${liveRound} (Live) · Click any round in the filmstrip to preview or pin an earlier candidate.`}
+                    </span>
+                    {picked && (
+                        <>
+                            <span aria-hidden="true">·</span>
+                            <p role="status" className="text-[var(--foreground)]">{`Building from ${picked.name}.`}</p>
+                        </>
+                    )}
+                </div>
                 <div className="flex items-center gap-2">
                     {hiddenIds.length > 0 && (
                         <button
