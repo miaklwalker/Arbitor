@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { MetaRoleKey } from "#shared/contract.ts";
 import type { BackgroundUsage, FeatureHistoryEntry, FeatureRunSummary, HistoryOverview, ModelOutcomeStats, RunReplay } from "#shared/history.ts";
 import type { Db } from "./db/client.ts";
+import { createTasteTestStore } from "./taste-test/store.ts";
 import * as t from "./db/schema.ts";
 
 const outcomeLimit = 20_000;
@@ -103,6 +104,7 @@ export function loadHistoryOverview(db: Db, days?: unknown): HistoryOverview {
     return {
         projects, modelOutcomes: [...stats.values()], usage, backgroundUsage, findings,
         summaries: summaries.map(entry), replays: replays.map(entry), outcomesTruncated: outcomes.length > outcomeLimit,
+        tasteTests: createTasteTestStore(db).history(new Date(since ?? 0)),
     };
 }
 

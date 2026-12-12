@@ -166,6 +166,8 @@ function resolveWaitingInfo(
             return { waitingDetail: "Review final implementation", waitingCount };
         case "verifyFailed":
             return { waitingDetail: "Choose where to send findings", waitingCount };
+        case "tasteTest":
+            return { waitingDetail: "Grade the Taste Test", waitingCount };
         default:
             return { waitingCount };
     }
@@ -692,7 +694,8 @@ export function App() {
         currentElapsedMs,
         totalElapsedMs,
         round: view.iteration,
-        activity: view.status,
+        // A Taste Test runs the same stages; the rail says whose choices they are.
+        activity: view.tasteTest && !view.status.startsWith("taste test") ? `taste test · ${view.status}` : view.status,
         ...waitingInfo,
         draftedChanges,
         hasBranch: Boolean(branch),

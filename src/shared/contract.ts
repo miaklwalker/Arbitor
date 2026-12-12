@@ -31,14 +31,14 @@ export const LOOP_BACK_LABELS: Record<LoopBackTarget, string> = {
  * the taste review and review chips, taste distillation, workflow suggestions, the
  * prompt gardener, and custom advisory steps that name no model pool.
  */
-export const META_ROLES = ["workType", "tasteReview", "reviewChoices", "distillTaste", "suggestion", "promptGardener", "advisory"] as const;
+export const META_ROLES = ["workType", "tasteReview", "reviewChoices", "distillTaste", "suggestion", "promptGardener", "advisory", "tasteProxy"] as const;
 export type MetaRoleKey = (typeof META_ROLES)[number];
 /** A model key per background job. `tasteReview` may also be "auto": the top-ranked Behavior model. */
 export type MetaModelConfigs = Record<MetaRoleKey, string>;
 export const AUTO_META_MODEL = "auto";
 export const DEFAULT_META_MODELS: MetaModelConfigs = {
     workType: "Opus", tasteReview: AUTO_META_MODEL, reviewChoices: "Opus", distillTaste: "Opus",
-    suggestion: "Opus", promptGardener: "Opus", advisory: "Opus",
+    suggestion: "Opus", promptGardener: "Opus", advisory: "Opus", tasteProxy: "Opus",
 };
 export const META_ROLE_LABELS: Record<MetaRoleKey, string> = {
     workType: "Classify work",
@@ -48,7 +48,57 @@ export const META_ROLE_LABELS: Record<MetaRoleKey, string> = {
     suggestion: "Workflow suggestions",
     promptGardener: "Prompt gardener",
     advisory: "Advisory steps",
+    tasteProxy: "Taste Test proxy",
 };
+
+/**
+ * How a run decides. `tasteTest`: the Taste Proxy makes every decision a modal
+ * would ask you, from your learned preferences only; permission prompts still
+ * come to you, nothing merges, and you grade its choices at the end.
+ */
+export type RunMode = "normal" | "tasteTest";
+
+/** Where in a run the Taste Proxy decided. */
+export type TasteTestSite = "design" | "behavior" | "interaction" | "question" | "review" | "return";
+
+export type TasteTestVerdict = "agree" | "disagree" | "unsure";
+
+/** One decision the Taste Proxy made, as the scorecard shows it. */
+export interface TasteTestDecisionView {
+    id: string;
+    site: TasteTestSite;
+    /** What was being decided, in a line or a short paragraph. */
+    prompt: string;
+    /** What was on offer. `html` is a prototype's mockup. */
+    options: { id: string; label: string; detail?: string; html?: string }[];
+    /** The option ids the proxy chose (several for behavior triage). */
+    chosen: string[];
+    /** The proxy's answer in words. */
+    answer: string;
+    /** The preferences it named, as they read when it decided. */
+    cited: string[];
+    confidence: number;
+    rationale: string;
+    /** Nothing it knew applied, so it took the fixed default. */
+    uncovered: boolean;
+    /** False for procedural picks (where findings went): shown, not graded. */
+    scored: boolean;
+    verdict: TasteTestVerdict | null;
+    /** Your pick (an option id) or your answer, when you'd have chosen otherwise. */
+    myAnswer: string | null;
+    note: string | null;
+}
+
+export interface TasteTestScores {
+    /** Share of graded decisions you agreed with; null until one is graded. */
+    agreement: number | null;
+    /** Share of scored decisions a preference covered. */
+    coverage: number | null;
+    /** 1 minus the mean squared gap between confidence and your verdict; null until graded. */
+    calibration: number | null;
+    graded: number;
+    total: number;
+}
 
 /** The feature branch running so you can see the real result at Review. */
 export interface PreviewView {
@@ -300,6 +350,23 @@ export type ModalView =
           targets: LoopBackTarget[];
           suggested?: { target: LoopBackTarget; nodes: string[]; label: string };
       }
+    /** A Taste Test finished: grade each choice the proxy made, rate the result, keep or discard it. */
+    | {
+          kind: "tasteTest";
+          title: string;
+          request: string;
+          decisions: TasteTestDecisionView[];
+          scores: TasteTestScores;
+          overall: number | null;
+          /** Code flows: the branch, the diff and the chosen concept. */
+          branch?: string;
+          diff?: ReviewDiff;
+          protoName?: string;
+          protoHtml?: string;
+          /** Flows without the code pipeline: what the last stage produced. */
+          result?: string;
+          preview?: PreviewView;
+      }
     | { kind: "error"; message: string; canRetry: boolean };
 
 export interface WorkflowStepView {
@@ -354,6 +421,8 @@ export interface ViewState {
     specGap: SpecGapPrompt | null;
     /** Agent runs whose streams the renderer joins through useChat. */
     agentRuns: AgentRunRef[];
+    /** Set while the run on the canvas is a Taste Test. */
+    tasteTest?: { deciding: string | null; decided: number };
     /** The model each background job uses. */
     metaModels: MetaModelConfigs;
 }
@@ -387,7 +456,7 @@ export type FlowEvent =
 
 /** Everything the renderer can ask the orchestrator to do. */
 export type Action =
-    | { type: "start"; prompt: string }
+    | { type: "start"; prompt: string; mode?: RunMode }
     | { type: "selectFlow"; flowId: string }
     /** You have read a flow's result: the run is done. */
     | { type: "flow.finish" }
@@ -443,6 +512,10 @@ export type Action =
     | { type: "onboarding.skipCalibration" }
     | { type: "onboarding.finish" }
     | { type: "onboarding.restart" }
+    | { type: "tasteTest.grade"; decisionId: string; verdict: TasteTestVerdict; myAnswer?: string; note?: string }
+    | { type: "tasteTest.rate"; overall: number }
+    /** Ends a graded Taste Test: keep its branch for a manual merge, or discard it. */
+    | { type: "tasteTest.finish"; keep: boolean }
     | { type: "permission"; id: string; allow: boolean }
     | { type: "specGap"; id: string; answer: string };
 

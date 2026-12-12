@@ -266,3 +266,50 @@ export const customFlowRuns = sqliteTable(
     },
     (table) => [index("custom_flow_runs_flow_idx").on(table.flowId, table.createdAt)],
 );
+
+/** One Taste Test run: the feature it ran, and its scores once graded. */
+export const tasteTests = sqliteTable(
+    "taste_tests",
+    {
+        id: id(),
+        featureId: text("feature_id").notNull().unique(),
+        projectId: text("project_id").notNull(),
+        status: text("status", { enum: ["running", "grading", "kept", "discarded"] }).notNull(),
+        /** Your 1–5 rating of the finished result. */
+        overall: integer("overall"),
+        agreement: real("agreement"),
+        coverage: real("coverage"),
+        calibration: real("calibration"),
+        createdAt: createdAt(),
+        finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
+    },
+    (table) => [index("taste_tests_project_idx").on(table.projectId, table.createdAt)],
+);
+
+/**
+ * A decision the Taste Proxy made in your place, and your verdict on it. Kept
+ * apart from `decisions` on purpose: nothing that learns from your choices reads
+ * this table, so the proxy never teaches itself.
+ */
+export const tasteTestDecisions = sqliteTable(
+    "taste_test_decisions",
+    {
+        id: id(),
+        testId: text("test_id").notNull().references(() => tasteTests.id),
+        /** Identifies the decision within the run, so a resume replays the answer. */
+        requestKey: text("request_key").notNull(),
+        site: text("site").notNull(),
+        request: json<unknown>("request").notNull(),
+        answer: json<unknown>("answer").notNull(),
+        cited: json<string[]>("cited").notNull(),
+        confidence: real("confidence").notNull(),
+        uncovered: integer("uncovered", { mode: "boolean" }).notNull(),
+        /** Procedural picks (where findings go) are shown but not graded. */
+        scored: integer("scored", { mode: "boolean" }).notNull(),
+        verdict: text("verdict", { enum: ["agree", "disagree", "unsure"] }),
+        myAnswer: text("my_answer"),
+        note: text("note"),
+        createdAt: createdAt(),
+    },
+    (table) => [uniqueIndex("taste_test_decisions_key_uidx").on(table.testId, table.requestKey)],
+);

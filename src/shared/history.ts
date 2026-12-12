@@ -56,6 +56,19 @@ export interface FeatureRunSummary {
     advisories: { title: string; summary: string }[];
 }
 
+/** One finished Taste Test: how well Arbiter knew your taste on that run. */
+export interface TasteTestHistoryEntry {
+    featureId: string;
+    projectId: string;
+    label: string;
+    at: number;
+    status: "running" | "grading" | "kept" | "discarded";
+    overall: number | null;
+    agreement: number | null;
+    coverage: number | null;
+    calibration: number | null;
+}
+
 export interface HistoryOverview {
     projects: { id: string; name: string }[];
     modelOutcomes: ModelOutcomeStats[];
@@ -65,6 +78,8 @@ export interface HistoryOverview {
     summaries: FeatureHistoryEntry[];
     replays: FeatureHistoryEntry[];
     outcomesTruncated: boolean;
+    /** Finished Taste Tests in the period, newest first. */
+    tasteTests: TasteTestHistoryEntry[];
 }
 
 export interface ReplaySnapshot {

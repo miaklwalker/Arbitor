@@ -1,7 +1,8 @@
 import type { FlowOption } from "#shared/flows.ts";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { LOOP_BACK_LABELS, LOOP_BACK_TARGETS, type Action, type DesignRound, type LoopBackTarget, type ModalView, type OnboardingView, type PermissionPrompt, type Prototype, type SpecGapPrompt, type WorkflowStepView } from "#shared/contract.ts";
-import { questionPreviewDocument } from "./question-preview.ts";
+import { Mockup } from "./mockup.tsx";
+import { TasteTestCard } from "./taste-test-card.tsx";
 import { type ExpandedPreview, ReviewHeader, SendBackComposer, Triptych, VerificationDrawer } from "./final-review.tsx";
 import { escapeTarget } from "./final-review-state.ts";
 import { SavedIdeasCard } from "./saved-ideas.tsx";
@@ -19,44 +20,6 @@ import { arenaDock, roundBatchLabel, roundHeading, shouldToggleLove, tileState }
  */
 
 type Act = (action: Action) => void | Promise<void>;
-
-/** A model's HTML mockup, isolated: scripts run, but it can't reach Arbiter. */
-function Mockup({ html, className, title = "Prototype", staticPreview = false }: {
-    html: string; className: string; title?: string; staticPreview?: boolean;
-}) {
-    const srcDoc = useMemo(() => staticPreview ? questionPreviewDocument(html) : html, [staticPreview, html]);
-    const sandbox = staticPreview ? "" : "allow-scripts";
-    const [open, setOpen] = useState(false);
-    const dialog = useRef<HTMLDialogElement>(null);
-    const expand = useRef<HTMLButtonElement>(null);
-    useEffect(() => {
-        if (open) dialog.current?.showModal();
-    }, [open]);
-    const close = () => {
-        dialog.current?.close();
-        setOpen(false);
-        expand.current?.focus();
-    };
-    const frame = "block w-full border-0 rounded-md bg-transparent";
-    return (
-        <div className="space-y-2">
-            <button ref={expand} type="button" onClick={() => setOpen(true)} className="rounded-full quiet-box px-3 py-1 text-xs font-mono">
-                Expand preview<span className="sr-only"> · {title}</span>
-            </button>
-            <iframe title={title} sandbox={sandbox} srcDoc={srcDoc} className={`${className} ${frame}`} />
-            {open && (
-                <dialog ref={dialog} aria-label={`${title} expanded preview`} onCancel={(event) => { event.preventDefault(); close(); }}
-                    className="modal-card m-auto max-h-[94dvh] w-[min(94vw,88rem)] max-w-none rounded-2xl p-4 text-[var(--foreground)] backdrop:bg-black/55">
-                    <div className="mb-3 flex items-center justify-between gap-3">
-                        <h3 className="font-medium">{title}</h3>
-                        <button type="button" onClick={close} className="rounded-full quiet-box px-3 py-1 text-xs font-mono">Close preview</button>
-                    </div>
-                    <iframe title={`${title} large preview`} sandbox={sandbox} srcDoc={srcDoc} className={`h-[min(78dvh,60rem)] ${frame}`} />
-                </dialog>
-            )}
-        </div>
-    );
-}
 
 export function ModalBody(props: {
     modal: ModalView | null;
@@ -97,13 +60,15 @@ export function ModalBody(props: {
                     <LoopBackForm targets={modal.targets} {...(modal.suggested ? { suggested: modal.suggested } : {})} act={act} />
                 </div>
             );
+        case "tasteTest":
+            return <TasteTestCard modal={modal} act={act} />;
         case "error":
             return <ErrorCard modal={modal} act={act} />;
     }
 }
 
 export function isWide(modal: ModalView | null, interrupt: boolean): boolean {
-    return !interrupt && (modal?.kind === "design" || modal?.kind === "spec" || modal?.kind === "behaviorAnswers" || modal?.kind === "review" || modal?.kind === "savedIdeas" || modal?.kind === "result");
+    return !interrupt && (modal?.kind === "design" || modal?.kind === "spec" || modal?.kind === "behaviorAnswers" || modal?.kind === "review" || modal?.kind === "savedIdeas" || modal?.kind === "result" || modal?.kind === "tasteTest");
 }
 
 function MarkdownReview({ title, markdown, done }: { title: string; markdown: string; done: () => void }) {
@@ -174,6 +139,8 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow, flows }: { selected
 
     const empty = !prompt.trim();
     const start = () => !empty && act({ type: "start", prompt });
+    // The same run, but the Taste Proxy makes your choices; you grade them at the end.
+    const tasteTest = () => !empty && act({ type: "start", prompt, mode: "tasteTest" });
     const change = (next: string) => {
         setSnapshot(prompt);
         setPrompt(next);
@@ -260,6 +227,10 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow, flows }: { selected
                 <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                     <button type="button" disabled={empty} onClick={save} className="rounded-full quiet-box px-4 py-2 disabled:opacity-40">
                         Save for later
+                    </button>
+                    <button type="button" disabled={empty} onClick={tasteTest} title="Run it with Arbiter making every choice from what it has learned about your taste, then grade its choices"
+                        className="rounded-full quiet-box px-4 py-2 disabled:opacity-40">
+                        Taste test
                     </button>
                     <button type="button" disabled={empty} onClick={start} className="px-5 py-2 rounded-full selected-fill font-medium hover:opacity-90 transition disabled:opacity-40">
                         Start ↵

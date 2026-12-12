@@ -129,11 +129,13 @@ export function HistoryPanel({
     )), selectedType);
     const faults = (overview?.findings ?? []).filter((row) => inProject(row) && matchesQuery([row.fault, nameOf(row.projectId)], query))
         .sort((a, b) => b.count - a.count || a.fault.localeCompare(b.fault));
+    const tasteTests = (overview?.tasteTests ?? []).filter((row) => inProject(row) && matchesQuery([row.label, nameOf(row.projectId)], query));
+    const graded = tasteTests.flatMap(({ agreement }) => agreement === null ? [] : [agreement]);
 
     const views: { key: View; label: string; badge: string }[] = [
         { key: "usage", label: "Usage", badge: formatTokens(allTokens) },
         { key: "runs", label: "Run Replays", badge: String(runs.length) },
-        { key: "fit", label: "Fit & Findings", badge: String(fits.length + faults.length) },
+        { key: "fit", label: "Fit & Findings", badge: String(fits.length + faults.length + tasteTests.length) },
     ];
     const context = `${days === undefined ? "All recorded time" : `Last ${days} days`} · ${project ? nameOf(project) : "All projects"}`;
 
@@ -228,12 +230,28 @@ export function HistoryPanel({
                                         cells: [<Hi text={row.fault} query={query} />, <Hi text={nameOf(row.projectId)} query={query} />, number.format(row.count)],
                                     }))} /> : <Quiet inset>No verifier findings match these filters.</Quiet>}
                                 </Section>
+                                <Section title="Taste Tests: how well Arbiter knows your taste" aside={<span className={`font-mono text-[11px] ${muted}`}>
+                                    {graded.length ? `${percentOf(graded.reduce((sum, value) => sum + value, 0) / graded.length)} mean agreement` : `${tasteTests.length} tests`}
+                                </span>}>
+                                    {tasteTests.length ? <Table headings={["Run", "Project", "Agreement", "Coverage", "Calibration", "Rating", "Branch"]} rows={tasteTests.map((row) => ({
+                                        key: row.featureId,
+                                        cells: [
+                                            <Hi text={row.label} query={query} />, <Hi text={nameOf(row.projectId)} query={query} />,
+                                            percentOf(row.agreement), percentOf(row.coverage), percentOf(row.calibration),
+                                            row.overall === null ? "—" : `${row.overall}/5`, row.status === "kept" ? "kept" : "discarded",
+                                        ],
+                                    }))} /> : <Quiet inset>No Taste Tests in this selection. Start one from the intent card.</Quiet>}
+                                </Section>
                             </div>
                         </>}
                 </main>
             </div>
         </dialog>
     );
+}
+
+function percentOf(value: number | null): string {
+    return value === null ? "—" : `${Math.round(value * 100)}%`;
 }
 
 /**

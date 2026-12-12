@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import { and, asc, count, desc, eq, inArray, isNull, like, sql } from "drizzle-orm";
 import { AUTO_META_MODEL, DEFAULT_META_MODELS, LOOP_BACK_LABELS, LOOP_BACK_TARGETS, META_ROLES, type LoopBackTarget, type MetaModelConfigs, type MetaRoleKey } from "#shared/contract.ts";
-import type { AccountStatus, Action, DesignRound, FlowEvent, ModalView, PreviewView, Prototype, ReviewDiff, ScanState, StageKey, TrackNode, VerifyRound, VerifyState, ViewState, WorkflowStepView } from "#shared/contract.ts";
+import type { AccountStatus, Action, DesignRound, FlowEvent, ModalView, PreviewView, Prototype, ReviewDiff, RunMode, ScanState, StageKey, TasteTestDecisionView, TasteTestVerdict, TrackNode, VerifyRound, VerifyState, ViewState, WorkflowStepView } from "#shared/contract.ts";
 import { DEFAULT_STAGE_CONFIGS, DEFAULT_TRACKS, knownPools, MODELS, modelByKey, PROVIDER_LABELS, resolveModelKey, type Provider, type StageConfigs, type WorkerTrack } from "#shared/models.ts";
 import type { PermissionBroker } from "../agents/broker.ts";
 import { SPLIT_NODE, workflowNodeId } from "../agents/nodes.ts";
@@ -35,7 +35,7 @@ import { assignPrompt, baselinePrompt, evaluateExperiment, gardenerDue, tunableS
 import * as P from "./prompts.ts";
 import { BUILTIN_STAGES, type BuiltinStageId, builtinColumn, buildsCode, insertedStages, isBuiltinStageId, MAIN_FLOW_DRAFT, MAIN_FLOW_ID, type StageGroup } from "#shared/main-flow.ts";
 import { flowStageNodeId, type FlowCanvasStage, type FlowCanvasView, type FlowOption } from "#shared/flows.ts";
-import type { FlowDraft, StageOutput, FlowStage, FlowVersion, FlowArchitectReply, FlowEditSource } from "#shared/custom-flows.ts";
+import type { FlowDraft, StageOutput, FlowStage, FlowVersion, FlowArchitectReply, FlowEditSource, FlowQuestionCard } from "#shared/custom-flows.ts";
 import {
     createFlowStore, flowDraftSchema, FLOW_LIMITS, DEFAULT_FLOWS, flowQuestionCardSchema, outputDone, outputText, runStageSequence, type StageCall, type KnownOutput,
     requireText, validateFlowDraft, type FlowStore,
@@ -71,6 +71,23 @@ const customAuthoringSchema = z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("revise"), draft: z.unknown(), feedback: z.string() }),
 ]);
 import { featureBranch, taskBranches } from "./branches.ts";
+import {
+    blind, createTasteTestStore, proxyAnswerSchema, proxyPrompt, resolveProxyAnswer, scoreTasteTest,
+    type ProxyDecision, type ProxyEvidence, type ProxyRequest, type TasteTestDecisionRow, type TasteTestStore,
+} from "../taste-test/index.ts";
+
+/** The Taste Proxy's sites that stand in for a modal, and what the status line says while it decides. */
+type ProxySite = "design" | "behavior" | "interaction" | "review";
+const PROXY_STATUS: Record<ProxySite | "question", string> = {
+    design: "taste test · proxy choosing a prototype",
+    behavior: "taste test · proxy triaging behaviors",
+    interaction: "taste test · proxy locking the interaction rule",
+    review: "taste test · proxy reviewing the result",
+    question: "taste test · proxy answering a question",
+};
+/** Review send-backs the proxy may make per test, and automatic returns before one comes to you. */
+const PROXY_SEND_BACKS = 1;
+const PROXY_RETURNS = 2;
 import { extractRequirements, reviewDurations } from "./review-brief.ts";
 import { resolveTargetNode, routeVerifyFindings, upstreamTargets } from "./return-targets.ts";
 
@@ -270,6 +287,13 @@ interface Checkpoint {
     fixingNodes?: string[];
     passed?: boolean;
     merged?: string;
+    /** `tasteTest`: the Taste Proxy decides in your place (see taste-test/proxy.ts). Absent means normal. */
+    mode?: RunMode;
+    /** Taste Test: Review send-backs and automatic returns the proxy has made. */
+    proxySendBacks?: number;
+    proxyReturns?: number;
+    /** Taste Test: the run is over and its scorecard is up. */
+    tasteTestDone?: boolean;
 }
 
 export interface OrchestratorDeps {
@@ -329,6 +353,9 @@ export class Orchestrator {
     private activeAdvisory?: { featureId: string; stepId: string };
     private readonly savedIdeas: SavedIdeasStore;
     private readonly flowStore: FlowStore;
+    private readonly tasteTests: TasteTestStore;
+    /** Taste Test decisions the proxy is making now, by request key → status line. */
+    private readonly proxyDeciding = new Map<string, string>();
     /** The model each running flow stage is on, by `${featureId}:${role}`. */
     private readonly runningFlowModels = new Map<string, string>();
     /** The flow's own stage running now. */
@@ -349,6 +376,7 @@ export class Orchestrator {
     constructor(private readonly d: OrchestratorDeps) {
         this.savedIdeas = createSavedIdeasStore(d.db);
         this.flowStore = createFlowStore(d.db);
+        this.tasteTests = createTasteTestStore(d.db);
         // The flows Arbiter ships with are stored like yours, from the start.
         for (const { flowId, draft } of DEFAULT_FLOWS) {
             try {
@@ -471,7 +499,7 @@ export class Orchestrator {
             status: this.status,
             iteration: f?.iteration ?? 1,
             moving: this.moving,
-            modal: this.modal?.kind === "review" ? { ...this.modal, ...this.previewView() } : this.modal,
+            modal: this.modal?.kind === "review" || this.modal?.kind === "tasteTest" ? { ...this.modal, ...this.previewView() } : this.modal,
             stageConfigs,
             workerModels: {
                 build: this.workerModels.build ?? [DEFAULT_TRACKS.build, ...fallbacksFor(DEFAULT_TRACKS.build)],
@@ -494,6 +522,7 @@ export class Orchestrator {
             specGap: this.clarifications.current(),
             agentRuns: this.d.hub.refs(),
             metaModels: this.metaModels,
+            ...(f && isTasteTest(f) ? { tasteTest: this.tasteTestProgress(f) } : {}),
         };
     }
 
@@ -658,7 +687,13 @@ export class Orchestrator {
                 this.selectedFlowId = action.flowId;
                 return this.push();
             case "start":
-                return this.start(action.prompt);
+                return this.start(action.prompt, undefined, action.mode === "tasteTest" ? "tasteTest" : "normal");
+            case "tasteTest.grade":
+                return this.gradeTasteTest(action.decisionId, action.verdict, action.myAnswer, action.note);
+            case "tasteTest.rate":
+                return this.rateTasteTest(action.overall);
+            case "tasteTest.finish":
+                return this.finishTasteTest(action.keep);
             case "chooseProject":
                 await this.chooseProject();
                 return this.showIdea();
@@ -1021,17 +1056,17 @@ export class Orchestrator {
         return project;
     }
 
-    private async start(prompt: string, savedIdea?: SavedIdeaRecord): Promise<void> {
+    private async start(prompt: string, savedIdea?: SavedIdeaRecord, mode: RunMode = "normal"): Promise<void> {
         if (this.moving || this.startingFeature || !prompt.trim()) return;
         this.startingFeature = true;
         try {
-            await this.startFeature(prompt.trim(), savedIdea);
+            await this.startFeature(prompt.trim(), savedIdea, mode);
         } finally {
             this.startingFeature = false;
         }
     }
 
-    private async startFeature(prompt: string, savedIdea?: SavedIdeaRecord): Promise<void> {
+    private async startFeature(prompt: string, savedIdea?: SavedIdeaRecord, mode: RunMode = "normal"): Promise<void> {
         const flowId = savedIdea ? savedIdea.flowId ?? MAIN_FLOW_ID : this.selectedFlowId;
         const version = this.flowStore.latestVersion(flowId);
         if (!version) {
@@ -1087,6 +1122,7 @@ export class Orchestrator {
             revisionFeedback: "",
             tasks: [],
             lit: ["idea"],
+            ...(mode === "tasteTest" ? { mode } : {}),
         };
         const activeVersionId = this.getSetting(`activeWorkflow:${project.id}`);
         this.d.db.transaction((tx) => {
@@ -1103,6 +1139,7 @@ export class Orchestrator {
                 status: "running", stage: "idea", iteration: 1, checkpoint: feature,
             }).run();
             if (savedIdea) this.savedIdeas.linkFeature(tx, savedIdea.id, id);
+            if (mode === "tasteTest") this.tasteTests.start(id, project.id);
             if (previous && !previous.passed) {
                 tx.update(t.features).set({ status: "abandoned", updatedAt: new Date() }).where(eq(t.features.id, previous.id)).run();
             }
@@ -1408,7 +1445,7 @@ export class Orchestrator {
 
     /** After any flow's run finishes: its picks, returns and outputs, for the Architect to look back at. */
     private async reviewFlowRun(f: Checkpoint): Promise<void> {
-        if (f.flowReviewed) return;
+        if (f.flowReviewed || isTasteTest(f)) return;
         f.flowReviewed = true;
         this.checkpoint(f.passed ? "running" : "waiting");
         const decisions = this.d.db.select({ stage: t.decisions.stage, kind: t.decisions.kind, data: t.decisions.data }).from(t.decisions)
@@ -1512,7 +1549,7 @@ export class Orchestrator {
                 stages, all: draft.stages, request: f.idea, known,
                 saved: Object.fromEntries(stages.flatMap(({ id }) => outputs[id] ? [[id, outputs[id]]] : [])),
                 execute: (call) => this.flowCall(f, flowId, call),
-                ask: (question, card, inputs, stage) => this.clarifications.ask(question, signal, stage.title, card, inputs.map(({ label, text }) => ({ label, text }))),
+                ask: (question, card, inputs, stage) => this.ask(f, question, signal, stage.title, card, inputs.map(({ label, text }) => ({ label, text }))),
                 signal,
                 onStage: (id) => {
                     const stage = stages.find((item) => item.id === id);
@@ -1564,6 +1601,7 @@ export class Orchestrator {
     }
 
     private showResult(f: Checkpoint): void {
+        if (isTasteTest(f)) return this.endTasteRun(f);
         this.moving = false;
         this.status = `${this.runDraft(f).name} · ready for review`;
         this.modal = { kind: "result", title: this.runDraft(f).name, markdown: f.result ?? "" };
@@ -1864,6 +1902,7 @@ export class Orchestrator {
         steering?: Pick<Extract<ModalView, { kind: "design" }>, "busy" | "steerError">,
     ): void {
         const f = this.need();
+        if (isTasteTest(f) && !steering && !loveError) return this.autoDecide(f, "design");
         const rounds = this.roundsFor(f).map((r) => ({
             ...r,
             prototypes: [...r.prototypes],
@@ -2076,6 +2115,7 @@ export class Orchestrator {
 
     private showBehaviorAnswers(items: BehaviorAnswersView["items"]): void {
         const f = this.need();
+        if (isTasteTest(f)) return this.autoDecide(f, "behavior");
         this.waiting("behavior · review behaviors");
         this.modal = { kind: "behaviorAnswers", specModel: f.specModel ?? "", protoName: this.picked(f).name, items };
         this.push();
@@ -2131,6 +2171,7 @@ export class Orchestrator {
     private showSpec(): void {
         const f = this.need();
         if (!f.decision) return;
+        if (isTasteTest(f)) return this.autoDecide(f, "interaction");
         this.modal = { kind: "spec", specModel: f.specModel ?? "", protoName: this.picked(f).name, decision: f.decision };
         this.push();
     }
@@ -2464,8 +2505,9 @@ export class Orchestrator {
     private observe(f: Checkpoint, stage: LearningStage, event: string, outcomes: {
         modelKey: string;
         outcome: "win" | "loss";
-    }[]): void {
-        if (!this.d.modelRouter || !outcomes.length) return;
+    }[], fromVerdict = false): void {
+        // In a Taste Test the proxy's choices teach routing nothing; only your verdicts on them do.
+        if (!this.d.modelRouter || !outcomes.length || (isTasteTest(f) && !fromVerdict)) return;
         this.weightCache.clear();
         const context = this.routingContext(f, stage);
         const at = Date.now();
@@ -2926,7 +2968,7 @@ export class Orchestrator {
             if (!question) return result;
             const asked = this.now();
             const parsedCard = call.role.startsWith("custom-flow:") ? flowQuestionCardSchema.safeParse(data?.card) : null;
-            const answer = (await this.clarifications.ask(question, signal, call.label, parsedCard?.success ? parsedCard.data : undefined)).trim();
+            const answer = (await this.ask(f, question, signal, call.label, parsedCard?.success ? parsedCard.data : undefined)).trim();
             this.questionWaits.set(call.label, (this.questionWaits.get(call.label) ?? 0) + (this.now() - asked));
             if (signal.aborted || !answer) break;
             answers.push({ question, answer });
@@ -2955,7 +2997,8 @@ export class Orchestrator {
         const run = (input: AgentCall<S>) => stage === "design"
             ? this.d.runtime.run(input)
             : this.runWithClarifications(f, input);
-        if (!this.d.enableEvolution) return run(call);
+        // A Taste Test's runs say nothing about your reactions, so they try no prompt variants.
+        if (!this.d.enableEvolution || isTasteTest(f)) return run(call);
         const trials = f.promptTrials ??= {};
         let trial = trials[stage];
         if (!trial) {
@@ -3001,7 +3044,7 @@ export class Orchestrator {
     }
 
     private async tendPrompts(f: Checkpoint): Promise<void> {
-        if (!this.d.enableEvolution || this.feature !== f) return;
+        if (!this.d.enableEvolution || this.feature !== f || isTasteTest(f)) return;
         const key = `promptExperiments:${f.projectId}`;
         try {
             const rows = this.d.db.select({ checkpoint: t.features.checkpoint, status: t.features.status, updatedAt: t.features.updatedAt })
@@ -3208,11 +3251,12 @@ export class Orchestrator {
 
     private async distillTaste(f: Checkpoint, event: string): Promise<void> {
         const store = this.d.tasteStore;
-        if (!store) return;
+        // A Taste Test learns only from your verdicts on the proxy, once you've graded it.
+        if (!store || (isTasteTest(f) && event !== "taste-test")) return;
         const evidence = [
             ...this.d.db.select({ id: t.decisions.id, stage: t.decisions.stage, kind: t.decisions.kind, data: t.decisions.data })
                 .from(t.decisions).where(and(eq(t.decisions.featureId, f.id),
-                    inArray(t.decisions.kind, ["pick-prototype", "lock-behavior", "send-back", "pass", "reflection"]),
+                    inArray(t.decisions.kind, ["pick-prototype", "lock-behavior", "send-back", "pass", "reflection", "taste-test-verdict"]),
                 )).orderBy(desc(t.decisions.createdAt)).limit(24).all(),
             ...this.lovedPrototypeEvidence(f),
         ];
@@ -3249,6 +3293,7 @@ export class Orchestrator {
 
     private showVerifyFailure(): void {
         const f = this.need();
+        if (isTasteTest(f) && (f.proxyReturns ?? 0) < PROXY_RETURNS) return this.autoReturn(f);
         const request = f.returnRequest;
         const suggested = request?.suggested;
         this.modal = {
@@ -3274,6 +3319,7 @@ export class Orchestrator {
 
     private showReview(): void {
         const f = this.need();
+        if (isTasteTest(f)) return f.tasteTestDone ? this.showTasteTest(f) : this.autoDecide(f, "review");
         // The real result runs beside the concept from the moment Review opens.
         if (!f.passed && this.previewFeature !== f.id) void this.startPreview(f);
         const proto = this.picked(f);
@@ -3363,7 +3409,7 @@ export class Orchestrator {
     }
 
     private async proposeEvolution(f: Checkpoint): Promise<void> {
-        if (!this.d.enableEvolution || !f.evolutionPending || this.feature !== f) return;
+        if (!this.d.enableEvolution || !f.evolutionPending || this.feature !== f || isTasteTest(f)) return;
         try {
             if (!f.workflowVersionId) return;
             const versionId = persistentWorkflowId(this.d.db, f.projectId, f.workflowVersionId);
@@ -3599,6 +3645,311 @@ export class Orchestrator {
         this.d.emitFlow({ kind: "reset" });
         if (f?.passed) this.lastPrompt = "";
         this.showIdea(undefined, f?.passed ? f : undefined);
+    }
+
+    // ── Taste Test ───────────────────────────────────────────────────────────
+    //
+    // The run is the same run: these methods only change where an answer comes
+    // from. Each modal a Taste Test would show hands its decision to the proxy,
+    // and the proxy's answer goes through the handler your click would.
+
+    private tasteTestProgress(f: Checkpoint): NonNullable<ViewState["tasteTest"]> {
+        const test = this.tasteTests.byFeature(f.id);
+        return { deciding: [...this.proxyDeciding.values()].at(-1) ?? null, decided: test ? this.tasteTests.count(test.id) : 0 };
+    }
+
+    /** Stands in for a decision modal: the proxy decides, then the usual handler runs. */
+    private autoDecide(f: Checkpoint, site: ProxySite): void {
+        const signal = this.abort.signal;
+        void this.guard(async () => {
+            const request = this.proxyRequest(f, site);
+            if (!request) throw new Error(`Taste Test: there was nothing to decide at ${site}.`);
+            this.moving = true;
+            this.status = PROXY_STATUS[site];
+            this.modal = null;
+            this.push();
+            const decision = await this.proxyDecide(f, `${f.iteration}:${site}`, request, signal);
+            if (!decision || signal.aborted || this.feature !== f) return;
+            this.moving = false;
+            await this.applyProxyDecision(f, decision);
+        }, signal);
+    }
+
+    /** What the proxy is asked at a site, model-blind. Undefined when there is nothing to decide. */
+    private proxyRequest(f: Checkpoint, site: ProxySite): ProxyRequest | undefined {
+        const request = this.requestFor(f);
+        switch (site) {
+            case "design": {
+                const prototypes = f.prototypes.map(({ id, name, pitch, html }) => ({ id, name, pitch, html }));
+                return prototypes.length ? { site, request, prototypes } : undefined;
+            }
+            case "behavior":
+                return f.pendingBehaviors?.length ? {
+                    site, request, protoName: this.picked(f).name,
+                    items: f.pendingBehaviors.map(({ id, title, description, summary }) => ({ id, title, description, ...(summary ? { summary } : {}) })),
+                } : undefined;
+            case "interaction":
+                return f.decision ? { site, request, question: f.decision.question, options: f.decision.options.map(({ id, label, summary }) => ({ id, label, summary })) } : undefined;
+            case "review":
+                return {
+                    site, request, spec: f.spec ?? "", summary: [f.summary, f.diffStat].filter(Boolean).join("\n\n"),
+                    diff: this.reviewDiff(f).patch, protoName: this.findPickedPrototype(f)?.name ?? "", chips: f.reviewChoices?.chips ?? [],
+                    ...(f.tasteReview ? { tasteReview: f.tasteReview.summary } : {}),
+                    sendBackAllowed: (f.proxySendBacks ?? 0) < PROXY_SEND_BACKS,
+                };
+        }
+    }
+
+    /** Your preferences and nothing else: learned notes, loved prototypes, your own past decisions of this kind. */
+    private proxyEvidence(f: Checkpoint, site: ProxyRequest["site"]): ProxyEvidence {
+        const kinds: Record<ProxyRequest["site"], string[]> = {
+            design: ["pick-prototype"], behavior: ["behavior-answers"], interaction: ["lock-behavior"],
+            question: ["clarification"], review: ["send-back", "pass"],
+        };
+        const past = this.d.db.select({ kind: t.decisions.kind, data: t.decisions.data }).from(t.decisions)
+            .innerJoin(t.features, eq(t.decisions.featureId, t.features.id))
+            .where(and(eq(t.features.projectId, f.projectId), inArray(t.decisions.kind, [...kinds[site], "taste-test-verdict"])))
+            .orderBy(desc(t.decisions.createdAt)).limit(40).all()
+            // Your verdicts on earlier tests are the sharpest evidence there is, for the same kind of decision.
+            .filter(({ kind, data }) => kind !== "taste-test-verdict" || (data as { site?: unknown } | null)?.site === site)
+            .slice(0, 12)
+            .map(({ kind, data }) => ({ kind, data: blind(data) }));
+        const loved: ProxyEvidence["loved"][number][] = [];
+        if (site === "design" || site === "review") {
+            const seen = new Set<string>();
+            const rows = this.d.db.select({ data: t.decisions.data }).from(t.decisions).where(eq(t.decisions.kind, "love-prototype"))
+                .orderBy(desc(sql`rowid`)).limit(60).all();
+            for (const { data } of rows) {
+                const love = data as { protoId?: string; name?: string; pitch?: string; loved?: boolean; note?: string | null } | null;
+                if (!love?.protoId || seen.has(love.protoId)) continue;
+                seen.add(love.protoId);
+                if (love.loved && love.name) loved.push({ name: love.name, pitch: love.pitch ?? "", note: love.note ?? null });
+            }
+            loved.push(...(f.seededLoves ?? []));
+        }
+        return { notes: this.tasteNotes(f), loved: loved.slice(0, 8), past };
+    }
+
+    /**
+     * The proxy's answer to one decision. An answer already recorded under `key`
+     * is replayed, so a resumed run never asks twice; a new one is recorded
+     * before it is acted on.
+     */
+    private async proxyDecide(f: Checkpoint, key: string, request: ProxyRequest, signal: AbortSignal): Promise<ProxyDecision | undefined> {
+        const test = this.tasteTests.byFeature(f.id) ?? this.tasteTests.start(f.id, f.projectId);
+        const saved = this.tasteTests.find(test.id, key);
+        if (saved) return saved.answer as ProxyDecision;
+        const evidence = this.proxyEvidence(f, request.site);
+        this.proxyDeciding.set(key, PROXY_STATUS[request.site]);
+        this.push();
+        try {
+            // Its own scratch folder per decision: questions from parallel tasks can be in flight together.
+            const role = `taste-proxy-${createHash("sha1").update(key).digest("hex").slice(0, 8)}`;
+            const raw = await this.runMeta(f, role, proxyPrompt(request, evidence), proxyAnswerSchema, "tasteProxy");
+            if (signal.aborted || this.feature !== f) return undefined;
+            const decision = resolveProxyAnswer(request, evidence, raw);
+            this.tasteTests.record(test.id, key, {
+                site: request.site, request, answer: decision, cited: decision.cited,
+                confidence: decision.confidence, uncovered: decision.uncovered, scored: true,
+            });
+            return decision;
+        } finally {
+            this.proxyDeciding.delete(key);
+            this.push();
+        }
+    }
+
+    /** The proxy's answer, through the same handler as your click. */
+    private async applyProxyDecision(f: Checkpoint, decision: ProxyDecision): Promise<void> {
+        switch (decision.site) {
+            case "design":
+                return this.pickPrototype(decision.choice, decision.rejected);
+            case "behavior":
+                return this.submitBehaviorAnswers(decision.verdicts.map(({ id, verdict, note }) => ({ id, verdict, ...(note ? { note } : {}) })));
+            case "interaction":
+                return this.lockBehavior(decision.choice);
+            case "review":
+                if (decision.choice === "sendBack") {
+                    f.proxySendBacks = (f.proxySendBacks ?? 0) + 1;
+                    return this.sendBack("design", decision.chips, "");
+                }
+                return this.endTasteRun(f);
+            case "question":
+                return;
+        }
+    }
+
+    /**
+     * Where findings go is process, not taste: the agent's own suggestion, or
+     * the first stage it may go to. Logged on the scorecard, never graded.
+     */
+    private autoReturn(f: Checkpoint): void {
+        const signal = this.abort.signal;
+        void this.guard(async () => {
+            const request = f.returnRequest;
+            const targets = request?.targets ?? [...LOOP_BACK_TARGETS.verify];
+            const target = request?.suggested?.target ?? targets[0];
+            if (!target) throw new Error("Taste Test: the findings name no stage to go back to.");
+            const test = this.tasteTests.byFeature(f.id) ?? this.tasteTests.start(f.id, f.projectId);
+            this.tasteTests.record(test.id, `${f.iteration}:return`, {
+                site: "return", request: { site: "return", findings: (f.verificationFailure ?? "").slice(0, 4_000), targets },
+                answer: { choice: target, rationale: request?.suggested ? "The agent's own suggestion." : "The first stage the findings may go to." },
+                cited: [], confidence: 0, uncovered: false, scored: false,
+            });
+            f.proxyReturns = (f.proxyReturns ?? 0) + 1;
+            this.moving = false;
+            await this.sendBack(target, [], "", request?.suggested?.nodes ?? []);
+        }, signal);
+    }
+
+    /** The run is over: nothing merges; the scorecard opens. */
+    private endTasteRun(f: Checkpoint): void {
+        f.tasteTestDone = true;
+        const test = this.tasteTests.byFeature(f.id) ?? this.tasteTests.start(f.id, f.projectId);
+        if (test.status === "running") this.tasteTests.setStatus(test.id, "grading");
+        this.waiting("taste test · grade the proxy");
+        this.showTasteTest(f);
+    }
+
+    private showTasteTest(f: Checkpoint): void {
+        const test = this.tasteTests.byFeature(f.id) ?? this.tasteTests.start(f.id, f.projectId);
+        if (test.status === "running") this.tasteTests.setStatus(test.id, "grading");
+        const rows = this.tasteTests.list(test.id);
+        const code = buildsCode(this.runDraft(f));
+        const proto = code ? this.findPickedPrototype(f) : undefined;
+        const firstLine = f.idea.trim().split(/\r?\n/, 1)[0]!.trim();
+        this.moving = false;
+        this.status = "taste test · grade the proxy";
+        this.modal = {
+            kind: "tasteTest",
+            title: firstLine.length > 80 ? `${firstLine.slice(0, 79).trimEnd()}…` : firstLine,
+            request: f.idea,
+            decisions: rows.map((row) => this.tasteDecisionView(row)),
+            scores: scoreTasteTest(rows),
+            overall: test.overall ?? null,
+            ...(code
+                ? { ...(f.featureBranch ? { branch: f.featureBranch, diff: this.reviewDiff(f) } : {}), ...(proto ? { protoName: proto.name, protoHtml: proto.html } : {}) }
+                : { result: f.result ?? "" }),
+        };
+        this.push();
+        if (code && f.featureBranch && this.previewFeature !== f.id) void this.startPreview(f);
+    }
+
+    /** One recorded decision as the scorecard shows it. */
+    private tasteDecisionView(row: TasteTestDecisionRow): TasteTestDecisionView {
+        const request = row.request as ProxyRequest | { site: "return"; findings: string; targets: LoopBackTarget[] };
+        const answer = row.answer as Partial<ProxyDecision> & { choice: string };
+        const base = {
+            id: row.id, cited: row.cited, confidence: row.confidence, rationale: answer.rationale ?? "", uncovered: row.uncovered,
+            scored: row.scored, verdict: row.verdict ?? null, myAnswer: row.myAnswer ?? null, note: row.note ?? null,
+        };
+        switch (request.site) {
+            case "design": {
+                const name = (id: string) => request.prototypes.find((p) => p.id === id)?.name ?? id;
+                const rejected = (answer.rejected ?? []).map(name);
+                return {
+                    ...base, site: "design", prompt: "Which prototype goes on to Behavior?",
+                    options: request.prototypes.map((p) => ({ id: p.id, label: p.name, detail: p.pitch, html: p.html })),
+                    chosen: [answer.choice], answer: `${name(answer.choice)}${rejected.length ? ` · said No to ${rejected.join(", ")}` : ""}`,
+                };
+            }
+            case "behavior": {
+                const title = new Map(request.items.map(({ id, title }) => [id, title]));
+                const label = { agree: "agree", important: "important", notNeeded: "not needed", wrong: "wrong" } as const;
+                return {
+                    ...base, site: "behavior", prompt: `Triage the behaviors for "${request.protoName}"`, options: [], chosen: [],
+                    answer: (answer.verdicts ?? []).map(({ id, verdict, note }) => `${title.get(id) ?? id}: ${label[verdict]}${note ? ` (${note})` : ""}`).join("\n"),
+                };
+            }
+            case "interaction":
+                return {
+                    ...base, site: "interaction", prompt: request.question,
+                    options: request.options.map(({ id, label, summary }) => ({ id, label, detail: summary })),
+                    chosen: [answer.choice], answer: request.options.find(({ id }) => id === answer.choice)?.label ?? answer.choice,
+                };
+            case "question":
+                return {
+                    ...base, site: "question", prompt: request.source ? `${request.source} asks: ${request.question}` : request.question,
+                    options: (request.choices ?? []).map((choice) => ({ id: choice, label: choice })),
+                    chosen: request.choices?.length ? [answer.choice] : [], answer: answer.choice,
+                };
+            case "review":
+                return {
+                    ...base, site: "review", prompt: "Pass the finished work, or send it back to the Design Arena?",
+                    options: [{ id: "pass", label: "Pass it as built" }, { id: "sendBack", label: "Send it back to the Design Arena" }],
+                    chosen: [answer.choice], answer: answer.choice === "sendBack" ? `Send back: ${(answer.chips ?? []).join("; ")}` : "Pass",
+                };
+            case "return":
+                return {
+                    ...base, site: "return", prompt: request.findings,
+                    options: request.targets.map((target) => ({ id: target, label: LOOP_BACK_LABELS[target] })),
+                    chosen: [answer.choice], answer: LOOP_BACK_LABELS[answer.choice as LoopBackTarget] ?? answer.choice,
+                };
+        }
+    }
+
+    private gradeTasteTest(decisionId: string, verdict: TasteTestVerdict, myAnswer?: string, note?: string): void {
+        const f = this.feature;
+        if (!f || !isTasteTest(f) || !f.tasteTestDone || !["agree", "disagree", "unsure"].includes(verdict)) return;
+        const test = this.tasteTests.byFeature(f.id);
+        if (test?.status !== "grading") return;
+        const answer = verdict === "disagree" ? myAnswer?.trim().slice(0, 2_000) || null : null;
+        if (this.tasteTests.grade(test.id, decisionId, verdict, answer, note?.trim().slice(0, 1_000) || null)) this.showTasteTest(f);
+    }
+
+    private rateTasteTest(overall: number): void {
+        const f = this.feature;
+        if (!f || !isTasteTest(f) || !f.tasteTestDone || !Number.isInteger(overall) || overall < 1 || overall > 5) return;
+        const test = this.tasteTests.byFeature(f.id);
+        if (test?.status !== "grading") return;
+        this.tasteTests.rate(test.id, overall);
+        this.showTasteTest(f);
+    }
+
+    /**
+     * Ends a graded test. Your verdicts become your own decisions: they teach
+     * taste, and a prototype you'd pick teaches routing, as a pick in the Arena does.
+     */
+    private async finishTasteTest(keep: boolean): Promise<void> {
+        const f = this.feature;
+        if (!f || !isTasteTest(f) || !f.tasteTestDone || this.moving) return;
+        const test = this.tasteTests.byFeature(f.id);
+        if (test?.status !== "grading") return;
+        this.moving = true;
+        await this.stopPreview();
+        const rows = this.tasteTests.list(test.id);
+        for (const row of rows) if (row.scored && row.verdict) this.recordVerdict(f, row);
+        this.tasteTests.finish(test.id, keep ? "kept" : "discarded", scoreTasteTest(rows));
+        if (!keep) {
+            const branches = [f.featureBranch, ...f.tasks.flatMap((task) => [task.buildBranch, task.testBranch, task.verifyBranch])];
+            for (const branch of branches) if (branch) await gitOps.git(f.repo, ["branch", "-D", branch]).catch(() => undefined);
+        }
+        this.d.db.update(t.features).set({ status: keep ? "ready" : "abandoned", checkpoint: f, updatedAt: new Date() }).where(eq(t.features.id, f.id)).run();
+        this.lastPrompt = "";
+        this.d.emitFlow({ kind: "reset" });
+        this.showIdea();
+        if (rows.some((row) => row.scored && (row.verdict === "agree" || row.verdict === "disagree"))) await this.distillTaste(f, "taste-test");
+    }
+
+    private recordVerdict(f: Checkpoint, row: TasteTestDecisionRow): void {
+        const view = this.tasteDecisionView(row);
+        const label = (id: string) => view.options.find((option) => option.id === id)?.label ?? id;
+        const stage = { design: "design", behavior: "spec", interaction: "spec", question: "taste-test", review: "review", return: "taste-test" }[view.site];
+        this.d.db.insert(t.decisions).values({
+            id: randomUUID(), featureId: f.id, stage, kind: "taste-test-verdict",
+            data: {
+                site: view.site, decision: view.prompt.slice(0, 600),
+                offered: view.options.map(({ label: name, detail }) => detail ? `${name}: ${detail.slice(0, 200)}` : name),
+                proxyChose: view.answer.slice(0, 1_200), proxyReason: view.rationale, proxyCited: row.cited, verdict: row.verdict,
+                ...(row.myAnswer ? { developerWouldChoose: label(row.myAnswer) } : {}), ...(row.note ? { note: row.note } : {}),
+            },
+        }).run();
+        const request = row.request as ProxyRequest;
+        if (request.site !== "design" || row.verdict === "unsure") return;
+        const pickId = row.verdict === "agree" ? (row.answer as ProxyDecision).choice : row.myAnswer;
+        const picked = pickId ? this.findPrototype(f, pickId)?.prototype : undefined;
+        const offered = new Set(request.prototypes.flatMap(({ id }) => this.findPrototype(f, id)?.prototype.modelKey ?? []));
+        if (picked && offered.size > 1) this.observe(f, "design", `taste-test-verdict:${row.id}`, [{ modelKey: picked.modelKey, outcome: "win" }], true);
     }
 
     // ── preview at Review ────────────────────────────────────────────────────
@@ -3925,6 +4276,8 @@ export class Orchestrator {
     }
 
     private decision(f: Checkpoint, stage: string, kind: string, data: unknown): void {
+        // In a Taste Test every decision is the proxy's: it lives in taste_test_decisions, never here.
+        if (isTasteTest(f)) return;
         this.d.db.insert(t.decisions).values({ id: randomUUID(), featureId: f.id, stage, kind, data }).run();
     }
 
@@ -3971,7 +4324,19 @@ export class Orchestrator {
     }
 
     private askSpecGap(question: string, signal: AbortSignal = this.abort.signal): Promise<string> {
-        return this.clarifications.ask(question, signal);
+        return this.feature ? this.ask(this.feature, question, signal) : this.clarifications.ask(question, signal);
+    }
+
+    /** Every question for you goes through here: in a Taste Test the proxy answers it instead. */
+    private async ask(f: Checkpoint, question: string, signal: AbortSignal, source?: string, card?: FlowQuestionCard, context?: { label: string; text: string }[]): Promise<string> {
+        if (!isTasteTest(f)) return this.clarifications.ask(question, signal, source, card, context);
+        const request: ProxyRequest = {
+            site: "question", request: this.requestFor(f), question,
+            ...(source ? { source } : {}), ...(card?.choices?.length ? { choices: card.choices } : {}), ...(context?.length ? { context } : {}),
+        };
+        const key = `${f.iteration}:question:${createHash("sha1").update(JSON.stringify([source ?? "", question, card?.choices ?? []])).digest("hex").slice(0, 16)}`;
+        const decision = await this.proxyDecide(f, key, request, signal);
+        return !decision || signal.aborted ? "" : decision.choice;
     }
 
     private requireEnabled(key: string): void {
@@ -4115,6 +4480,11 @@ function normalizeMetaModels(saved: unknown): MetaModelConfigs {
         if (MODELS.some((m) => m.key === key)) out[role] = key;
     }
     return out;
+}
+
+/** True when the Taste Proxy decides this run's choices. */
+function isTasteTest(f: { mode?: RunMode | undefined }): boolean {
+    return f.mode === "tasteTest";
 }
 
 /** The routing arm set of one stage of a flow, learned separately for each flow and stage. */
