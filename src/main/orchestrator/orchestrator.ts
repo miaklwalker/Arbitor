@@ -124,6 +124,22 @@ function overlaps(a: string, b: string): boolean {
     return a === b || matches(a, b);
 }
 
+/** Text of the first markdown heading outside fenced code blocks, or an empty string. */
+function firstHeading(markdown: string): string {
+    let fenced = false;
+    for (const line of markdown.split(/\r?\n/)) {
+        if (/^\s*(?:```|~~~)/.test(line)) {
+            fenced = !fenced;
+            continue;
+        }
+        if (fenced) continue;
+        const match = /^ {0,3}#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(line);
+        const text = match?.[1]?.trim();
+        if (text) return text;
+    }
+    return "";
+}
+
 /** A path reserved for Build by one part and for Test by another (or the same), if any. */
 function scopeClash(parts: ReadonlyArray<{ files: readonly string[]; testFiles: readonly string[] }>): string | undefined {
     const build = parts.flatMap((p) => p.files);
@@ -2652,7 +2668,8 @@ export class Orchestrator {
             ? `Task "${task.title}": ${task.description}\n\nThis is the last of ${f.tasks.length} parts, stacked on the verified earlier parts. Run the full test suite: every part must still pass.`
             : `Task "${task.title}": ${task.description}`;
         const changedFiles = lastOfMany ? f.tasks.flatMap((x) => [...x.files, ...x.testFiles]) : [...task.files, ...task.testFiles];
-        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope, targets, changedFiles, ...this.designRef(f) });
+        const behaviors = extractRequirements(f.spec).map((r) => r.text);
+        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope, targets, changedFiles, behaviors, ...this.designRef(f) });
         this.requireEnabled(verifier);
         this.spendVerify(f);
         const verifyCall = { featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal };
@@ -2694,8 +2711,18 @@ export class Orchestrator {
         if (dropped.length) this.d.log(`[orchestrator] ${task.title}: dropped test-track edits outside test files: ${dropped.join(", ")}`);
     }
 
-    private round(taskId: string, taskTitle: string, round: number, data: { verdict: "pass" | "fail"; summary: string; findings: VerifyRound["findings"] }): VerifyRound {
-        return { taskId, taskTitle, round, verifier: this.need().verifier ?? this.verifierModel(), verdict: data.verdict, summary: data.summary, findings: data.findings, at: Date.now() };
+    private round(taskId: string, taskTitle: string, round: number, data: { verdict: "pass" | "fail"; summary: string; findings: VerifyRound["findings"]; behaviors?: VerifyRound["behaviors"] }): VerifyRound {
+        return {
+            taskId,
+            taskTitle,
+            round,
+            verifier: this.need().verifier ?? this.verifierModel(),
+            verdict: data.verdict,
+            summary: data.summary,
+            findings: data.findings,
+            ...(data.behaviors !== undefined ? { behaviors: data.behaviors } : {}),
+            at: Date.now(),
+        };
     }
 
     private verifyState(f: Checkpoint): VerifyState {
@@ -2709,6 +2736,7 @@ export class Orchestrator {
                 fixing: task.fixing ?? [],
             })),
             rounds: [...f.tasks.flatMap((task) => task.rounds ?? []), ...(f.featureRounds ?? [])].sort((a, b) => a.at - b.at),
+            ...(f.spec ? { spec: { title: firstHeading(f.spec), text: f.spec, behaviors: extractRequirements(f.spec).map((r) => r.text) } } : {}),
         };
     }
 
@@ -2739,7 +2767,8 @@ export class Orchestrator {
         if (needsVerification) {
             this.working("verifying the merged feature · full suite");
             const targets = upstreamTargets(this.targetInput(f), "verify");
-            const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets, ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}), ...this.designRef(f) });
+            const behaviors = extractRequirements(f.spec).map((r) => r.text);
+            const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets, behaviors, ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}), ...this.designRef(f) });
             this.requireEnabled(verifier);
             this.spendVerify(f);
             const verifyCall = { featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal };
