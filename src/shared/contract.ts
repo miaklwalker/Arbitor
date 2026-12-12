@@ -76,6 +76,21 @@ export interface Prototype {
     loveNote?: string;
 }
 
+/** One Design Arena round, kept in creation order from 1. */
+export interface DesignRound {
+    /** 1-based, in creation order. */
+    round: number;
+    /** "Initial batch" | `Remixed "<name>"[ · <note>]` | `After "None of these"[ · <note>]` */
+    reason: string;
+    prototypes: Prototype[];
+    /** Ids of prototypes (in any round) used as a "More like this" source. Only present on the round that contains the source. */
+    sourceIds?: string[];
+    /** True while this round is still generating (prototypes may be empty). */
+    pending?: boolean;
+    /** Models that failed in this round. */
+    failedModels?: string[];
+}
+
 /** One interaction rule the Behavior stage asks you to pick, like v16's Escape rule. */
 export interface BehaviorDecision {
     id: string;
@@ -234,6 +249,8 @@ export type ModalView =
         /** Models that failed and have no prototypes here. */
         failedModels?: string[];
         round?: number;
+        rounds?: DesignRound[];
+        liveRound?: number;
         designModels?: string[];
         busy?: { mode: "more" | "none"; protoName?: string; note: string };
         steerError?: string;
