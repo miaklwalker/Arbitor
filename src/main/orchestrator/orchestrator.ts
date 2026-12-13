@@ -1,3 +1,4 @@
+import { DEFAULT_EFFORT_CONFIG, normalizeEffortConfig, resolveStageEffort, type EffortConfig } from "../../shared/effort.ts";
 import { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -211,6 +212,7 @@ interface TaskState {
 
 /** Everything needed to resume a feature after a restart (PLAN §8). */
 interface Checkpoint {
+    effortConfig?: EffortConfig;
     id: string;
     projectId: string;
     repo: string;
@@ -350,6 +352,7 @@ export const nodeId = {
 export class Orchestrator {
     private feature: Checkpoint | null = null;
     private designModelLimit: number | null = null;
+    private effortConfig = normalizeEffortConfig(undefined);
     private stageConfigs: StageConfigs = structuredClone(DEFAULT_STAGE_CONFIGS);
     private workerModels: Partial<Record<WorkerTrack, string[]>> = {};
     private metaModels: MetaModelConfigs = { ...DEFAULT_META_MODELS };
@@ -422,6 +425,7 @@ export class Orchestrator {
     private weightCache = new Map<string, ViewState["routeWeights"]>();
 
     async init(): Promise<void> {
+        this.effortConfig = normalizeEffortConfig(this.getSetting("effortConfig"));
         this.seedCalibrationTaste();
         const selected = this.getSetting("selectedFlow");
         if (this.flows.some(({ id }) => id === selected) && typeof selected === "string") this.selectedFlowId = selected;
@@ -517,6 +521,7 @@ export class Orchestrator {
             moving: this.moving,
             modal: this.modal?.kind === "review" || this.modal?.kind === "tasteTest" ? { ...this.modal, ...this.previewView() } : this.modal,
             stageConfigs,
+            effortConfig: structuredClone(this.effortConfig),
             workerModels: {
                 build: this.workerModels.build ?? [DEFAULT_TRACKS.build, ...fallbacksFor(DEFAULT_TRACKS.build)],
                 test: this.workerModels.test ?? [DEFAULT_TRACKS.test, ...fallbacksFor(DEFAULT_TRACKS.test)],
@@ -755,6 +760,12 @@ export class Orchestrator {
                 return this.push();
             case "setArenaSize":
                 return this.setArenaSize(action.flowId, action.stageId, action.size);
+            case "setEffortConfig": {
+                const config = normalizeEffortConfig(action.config);
+                this.setSetting("effortConfig", config);
+                this.effortConfig = config;
+                return this.push();
+            }
             case "setStageModels":
                 return this.setStageModels(action.flowId, action.stageId, action.models);
             case "preview.configure":
@@ -1118,6 +1129,7 @@ export class Orchestrator {
         const workflowRouting = structuredClone({ stageConfigs, workerModels: this.workerModels });
         const pool = workflowRouting.stageConfigs.design;
         const feature: Checkpoint = {
+            effortConfig: structuredClone(this.effortConfig),
             workflowRouting,
             id,
             projectId: project.id,
@@ -2714,7 +2726,7 @@ export class Orchestrator {
         const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope, targets, changedFiles, behaviors, ...this.designRef(f) });
         this.requireEnabled(verifier);
         this.spendVerify(f);
-        const verifyCall = { featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal };
+        const verifyCall = { featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, effort: resolveStageEffort(f.effortConfig ?? DEFAULT_EFFORT_CONFIG, "verify", verifier), cwd: dir, system, prompt, schema: P.verdictSchema, signal };
         const verifyStarted = this.now();
         const waitedBefore = this.waitedOn(verifyCall.label);
         const result = await this.runWithClarifications(f, verifyCall);
@@ -2813,7 +2825,7 @@ export class Orchestrator {
             const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets, behaviors, ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}), ...this.designRef(f) });
             this.requireEnabled(verifier);
             this.spendVerify(f);
-            const verifyCall = { featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal };
+            const verifyCall = { featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, effort: resolveStageEffort(f.effortConfig ?? DEFAULT_EFFORT_CONFIG, "verify", verifier), cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal };
             const verifyStarted = this.now();
             const waitedBefore = this.waitedOn(verifyCall.label);
             const result = await this.runWithClarifications(f, verifyCall);
@@ -2955,6 +2967,7 @@ export class Orchestrator {
                 this.working(`${STAGE_NAMES[step.stage]} · ${step.title}`);
                 const result = await this.d.runtime.run({
                     featureId: f.id, role: `workflow-advisory:${step.id}`, label: `${modelKey} · ${step.title}`, modelKey, cwd,
+                    ...(step.stage === "review" ? { effort: this.reviewEffort(f, modelKey) } : {}),
                     system: "Perform the configured advisory review using only the supplied material. Keep findings within the given focus. Do not use tools, explore the repo, modify files, run tests, or issue a correctness verdict.",
                     prompt: `Review focus: ${step.instructions}\n\nSpec:\n${f.spec ?? ""}\n\nPatch:\n${patch.slice(0, 30_000)}`,
                     writeScope: { patterns: [], outside: "deny" }, textOnly: true, signal,
@@ -3023,9 +3036,11 @@ export class Orchestrator {
     }
 
     private async runHandoff<S extends z.ZodType | undefined = undefined>(f: Checkpoint, stage: TunableStage, call: AgentCall<S>) {
+        const modelLane = stage === "design" || stage === "spec";
+        const effort = resolveStageEffort(f.effortConfig ?? DEFAULT_EFFORT_CONFIG, modelLane ? stage : "build", modelLane ? call.modelKey : stage);
         const run = (input: AgentCall<S>) => stage === "design"
-            ? this.d.runtime.run(input)
-            : this.runWithClarifications(f, input);
+            ? this.d.runtime.run({ ...input, effort })
+            : this.runWithClarifications(f, { ...input, effort });
         // A Taste Test's runs say nothing about your reactions, so they try no prompt variants.
         if (!this.d.enableEvolution || isTasteTest(f)) return run(call);
         const trials = f.promptTrials ??= {};
@@ -3181,6 +3196,12 @@ export class Orchestrator {
         }
     }
 
+    private reviewEffort(f: Checkpoint, modelKey: string) {
+        const config = f.effortConfig ?? DEFAULT_EFFORT_CONFIG;
+        const lane = Object.hasOwn(config.stages.review, modelKey) ? modelKey : "Opus";
+        return resolveStageEffort(config, "review", lane);
+    }
+
     private async runMeta<S extends z.ZodType>(
         f: Checkpoint, role: string, prompt: { system: string; prompt: string }, schema: S, metaRole: MetaRoleKey, model?: string,
     ): Promise<z.output<S> | undefined> {
@@ -3191,6 +3212,9 @@ export class Orchestrator {
             this.requireEnabled(modelKey);
             if ((this.limited.get(modelKey) ?? 0) > Date.now()) return undefined;
             const result = await this.d.runtime.run({
+                ...(metaRole === "tasteReview" || metaRole === "reviewChoices"
+                    ? { effort: this.reviewEffort(f, modelKey) }
+                    : {}),
                 featureId: f.id, role, label: `${modelKey} · ${role}`, modelKey,
                 cwd: await this.scratch(f, role), ...prompt, schema, signal,
                 textOnly: true, writeScope: { patterns: [], outside: "deny" },

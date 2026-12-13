@@ -1,3 +1,4 @@
+import { CanvasEffortView } from "./canvas-effort.tsx";
 import { QuotaWorkspace } from "./quota-workspace.tsx";
 import { Fragment, type PointerEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { CustomFlowAuthoring } from "#shared/custom-flows.ts";
@@ -304,6 +305,7 @@ export function App() {
     /** Set when inspecting a background job of a feature the view has already left (after Pass). */
     const [inspectFeature, setInspectFeature] = useState<string | null>(null);
     const [modelsOpen, setModelsOpen] = useState(false);
+    const [effortOpen, setEffortOpen] = useState(false);
     const [flowEditOpen, setFlowEditOpen] = useState(false);
     /** Kept while closed so reopening resumes the draft; `key` names the flow it was seeded from. */
     const [flowDraft, setFlowDraft] = useState<{ key: string; state: FlowEditorState } | null>(null);
@@ -541,12 +543,14 @@ export function App() {
             setHistoryOpen(false);
             setLovedOpen(false);
             setCapturing(false);
+            setEffortOpen(false);
         }
     }, [interrupt]);
     if (!view) return null;
     const selectedFlow = view.flows?.find(({ id }) => id === view.selectedFlowId);
     const hasModal = Boolean(view.modal || interrupt);
-    const overlayHidden = !hasModal || peeking;
+    const effortVisible = effortOpen && !interrupt && view.modal?.kind !== "onboarding";
+    const overlayHidden = !hasModal || peeking || effortVisible;
     const canExpand = !interrupt && (view.modal?.kind === "design" || view.modal?.kind === "spec" || view.modal?.kind === "review" || view.modal?.kind === "result");
     const expanded = canExpand && expandedPanel === modalKey;
 
@@ -559,11 +563,12 @@ export function App() {
 
     // Permission and spec-gap prompts take the screen back; the draft survives underneath.
     const flowEdit = flowEditOpen && !interrupt && !onboarding ? (flowDraft?.state ?? null) : null;
-    const modalCovered = (flowEditOpen && !interrupt && !onboarding) || lovedOpen || quotaOpen;
+    const modalCovered = (flowEditOpen && !interrupt && !onboarding) || lovedOpen || quotaOpen || effortVisible;
     const isIntent = view.modal?.kind === "idea" && !interrupt;
     // The flow on the canvas, whose editor "Edit flow" opens.
     const canvasFlowOption = view.flows?.find(({ id }) => id === (view.featureId ? (view.flowId ?? "feature-ui") : (selectedFlow?.id ?? "feature-ui")));
     const openFlowEdit = () => {
+        setEffortOpen(false);
         // The flow on the canvas: the loaded run's, else the selected one.
         const key = view.featureId ? (view.flowId ?? "feature-ui") : (selectedFlow?.id ?? "feature-ui");
         // An unsaved draft of the same flow is kept across closing and reopening,
@@ -614,6 +619,7 @@ export function App() {
     // The orchestrator opens saved ideas from the intent step only.
     const savedIdeasReachable = view.modal?.kind === "savedIdeas" || (view.modal?.kind === "idea" && !view.moving);
     const openSavedIdeas = () => {
+        setEffortOpen(false);
         if (view.modal?.kind === "idea") {
             // Carry over whatever is typed in the intent box, so leaving for the list keeps it.
             const draft = modalCardRef.current?.querySelector<HTMLTextAreaElement>("textarea")?.value ?? view.modal.prompt;
@@ -625,6 +631,7 @@ export function App() {
         setHistoryOpen(false);
     };
     const toggleLoved = () => {
+        setEffortOpen(false);
         setHistoryOpen(false);
         setModelsOpen(false);
         setFlowEditOpen(false);
@@ -632,6 +639,7 @@ export function App() {
         setLovedOpen((open) => !open);
     };
     const openHistory = () => {
+        setEffortOpen(false);
         setLovedOpen(false);
         setModelsOpen(false);
         setHistoryFocus(null);
@@ -642,6 +650,30 @@ export function App() {
         setModelsOpen(false);
         setHistoryFocus({ view: "runs", days: undefined, runId });
         setHistoryOpen(true);
+    };
+    const toggleEffort = () => {
+        if (!effortVisible) {
+            setQuotaOpen(false);
+            setHistoryOpen(false);
+            setLovedOpen(false);
+            setModelsOpen(false);
+            setFlowEditOpen(false);
+            setEditingStageKey(null);
+            setInspecting(null);
+        }
+        setEffortOpen(!effortVisible);
+    };
+    const applyEffort = () => {
+        setEffortOpen(false);
+        const current = latest.current.view;
+        if (current?.modal?.kind !== "idea" || current.moving || current.permission || current.specGap) return;
+        const composer = modalCardRef.current?.querySelector<HTMLTextAreaElement>("textarea");
+        const prompt = composer?.value ?? current.modal.prompt;
+        if (prompt.trim()) act({ type: "start", prompt });
+        else {
+            setPeeking(false);
+            requestAnimationFrame(() => composer?.focus());
+        }
     };
     // Only a flow with the code pipeline works on a branch.
     const buildsCode = view.flowGraph?.stages.some(({ kind }) => kind === "builtin") ?? true;
@@ -704,7 +736,7 @@ export function App() {
         canRetry: view.modal?.kind === "error" ? view.modal.canRetry : false,
     });
 
-    const hasOverlay = historyOpen || lovedOpen || capturing || flowEditOpen || modelsOpen;
+    const hasOverlay = historyOpen || lovedOpen || capturing || flowEditOpen || modelsOpen || effortVisible;
     const canPeek = hasModal && backdropPeeks(view, interrupt);
     const canViewFlow = canPeek || hasOverlay;
 
@@ -722,12 +754,13 @@ export function App() {
     };
 
     const viewFlow = () => {
+        setEffortOpen(false);
         setHistoryOpen(false);
         setLovedOpen(false);
         setCapturing(false);
         setFlowEditOpen(false);
         setModelsOpen(false);
-        if (canPeek) togglePeek();
+        if (canPeek && !effortVisible) togglePeek();
     };
 
     const visibleActions: RailAction[] =
@@ -873,6 +906,8 @@ export function App() {
                                 ) : null}
                                 {!interrupt ? (
                                     <>
+                                        <button type="button" onClick={toggleEffort} aria-pressed={effortVisible}
+                                            className={`${TOOL_CLASS} ${effortVisible ? TOOL_ACTIVE_CLASS : ""}`}>Canvas Effort</button>
                                         <button type="button" onClick={openFlowEdit} className={`${TOOL_CLASS} ${flowEdit ? TOOL_ACTIVE_CLASS : ""}`}
                                             title={canvasFlowOption?.suggested ? "The Flow Architect suggests a change from your last run" : undefined}>
                                             Edit flow{canvasFlowOption?.suggested ? <span className="ml-1.5 inline-block size-1.5 rounded-full bg-emerald-300 align-middle" aria-label="suggestion waiting" /> : null}
@@ -888,7 +923,7 @@ export function App() {
                         <div className={LIBRARY_ZONE_CLASS}>
                             <div className={ZONE_LABEL_CLASS}>Library</div>
                             <div className={CLUSTER_CLASS}>
-                                <button type="button" aria-pressed={quotaOpen} onClick={() => setQuotaOpen(open => !open)} className={`${TOOL_CLASS} ${quotaOpen ? TOOL_ACTIVE_CLASS : ""}`}>Usage &amp; quota</button>
+                                <button type="button" aria-pressed={quotaOpen} onClick={() => { setEffortOpen(false); setQuotaOpen(open => !open); }} className={`${TOOL_CLASS} ${quotaOpen ? TOOL_ACTIVE_CLASS : ""}`}>Usage &amp; quota</button>
                                 <button type="button" onClick={() => { setLovedOpen(false); setCapturing(true); }} className={TOOL_CLASS}>Save idea</button>
                                 <button
                                     type="button"
@@ -952,7 +987,8 @@ export function App() {
             </header>
 
             {/* Full-Viewport Neural Stage Canvas */}
-            <div ref={hostRef} className="relative col-start-1 row-start-2 w-full min-h-[480px]">
+            <div ref={hostRef} inert={effortVisible}
+                className={`relative col-start-1 row-start-2 w-full ${effortVisible ? "invisible min-h-0" : "min-h-[480px]"}`}>
                 {/* Filling the host absolutely: an in-flow canvas sized to its own 2:1 default, so on wide
                     windows the network ran taller than the screen and sat low (or high on narrow ones). */}
                 <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block"
@@ -1038,6 +1074,8 @@ export function App() {
                 ) : null}
             </div>
 
+            {effortVisible && <CanvasEffortView view={view} act={(action) => window.arbiter.act(action)} close={applyEffort} />}
+
             {/* Keep the backdrop below the header so its controls stay reachable. */}
             {/* biome-ignore lint/a11y/useKeyWithClickEvents: the header provides the keyboard-accessible View flow action */}
             <div
@@ -1062,7 +1100,7 @@ export function App() {
                 </div>
             </div>
             <AgentStreams runs={view.agentRuns} />
-            {!onboarding && !lovedOpen ? (
+            {!onboarding && !lovedOpen && !effortVisible ? (
                 <BackgroundBar
                     jobs={backgroundJobs}
                     open={(job) => {

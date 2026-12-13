@@ -1,3 +1,4 @@
+import type { EffortLevel } from "../../shared/effort.ts";
 import { randomUUID } from "node:crypto";
 import { ndJsonStream } from "@agentclientprotocol/sdk";
 import { chat, type ModelMessage } from "@tanstack/ai";
@@ -52,6 +53,7 @@ export interface AgentCall<S extends z.ZodType | undefined = undefined> {
     /** The label shown on the canvas and in devtools, e.g. "Opus · test". */
     label: string;
     modelKey: string;
+    effort?: EffortLevel;
     /** The agent's working directory: a worktree or a scratch folder. */
     cwd: string;
     system: string;
@@ -137,6 +139,7 @@ export class AgentRuntime {
                     threadId,
                     runId,
                     stream: true,
+                    ...(call.effort ? { reasoning: call.effort === "med" ? "medium" : call.effort } : {}),
                     ...(output ? { outputSchema: output.json } : {}),
                     ...(sessionId ? { modelOptions: { sessionId } } : {}),
                     abortController: stop,
@@ -260,6 +263,7 @@ export class AgentRuntime {
                 sandboxMode: isReadOnly(call) ? "read-only" : "workspace-write",
                 approvalPolicy: "never",
                 skipGitRepoCheck: true,
+                ...(call.effort ? { modelReasoningEffort: call.effort === "med" ? "medium" : call.effort === "max" ? "high" : call.effort } : {}),
             });
         }
         if (model.provider === "claude-code") {
