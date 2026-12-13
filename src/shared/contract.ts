@@ -1,3 +1,4 @@
+import type { EffortConfig } from "./effort.ts";
 import type { ProviderQuota } from "./quota.ts";
 import type { FlowCanvasView, FlowOption } from "./flows.ts";
 import type { CustomFlowAuthoring, FlowDraft, FlowVersion, FlowArchitectReply, FlowArchitectTurn, FlowEditSource, FlowQuestionCard } from "./custom-flows.ts";
@@ -389,6 +390,7 @@ export interface WorkflowStepView {
 }
 
 export interface ViewState {
+    effortConfig?: EffortConfig;
     flows: FlowOption[];
     /** Selection for the next idea. An active run keeps its pinned flow. */
     selectedFlowId: string;
@@ -466,6 +468,7 @@ export type FlowEvent =
 
 /** Everything the renderer can ask the orchestrator to do. */
 export type Action =
+    | { type: "setEffortConfig"; config: EffortConfig }
     | { type: "start"; prompt: string; mode?: RunMode }
     | { type: "selectFlow"; flowId: string }
     /** You have read a flow's result: the run is done. */
