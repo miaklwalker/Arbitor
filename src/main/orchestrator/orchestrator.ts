@@ -35,7 +35,7 @@ import { createChallengerPromptCandidate, gardenerPrompt, gardenerProposalSchema
 import { assignPrompt, baselinePrompt, evaluateExperiment, gardenerDue, tunableStages, withPromptExperiment, type PromptExperiments, type TunableStage } from "./prompt-experiments.ts";
 import * as P from "./prompts.ts";
 import { BUILTIN_STAGES, type BuiltinStageId, builtinColumn, buildsCode, insertedStages, isBuiltinStageId, MAIN_FLOW_DRAFT, MAIN_FLOW_ID, type StageGroup } from "#shared/main-flow.ts";
-import { flowStageNodeId, type FlowCanvasStage, type FlowCanvasView, type FlowOption } from "#shared/flows.ts";
+import { flowStageNodeId, flowCanvasStages, type FlowCanvasView, type FlowOption } from "#shared/flows.ts";
 import type { FlowDraft, StageOutput, FlowStage, FlowVersion, FlowArchitectReply, FlowEditSource, FlowQuestionCard } from "#shared/custom-flows.ts";
 import {
     createFlowStore, flowDraftSchema, FLOW_LIMITS, DEFAULT_FLOWS, flowQuestionCardSchema, outputDone, outputText, runStageSequence, type StageCall, type KnownOutput,
@@ -562,7 +562,7 @@ export class Orchestrator {
         const draft = f ? this.runDraft(f) : this.flowStore.latestVersion(flowId)?.draft;
         if (!draft) return undefined;
         const pools = (f ? f.stagePools ?? f.customStageModels : undefined) ?? this.stagePools(flowId, f?.projectId ?? this.currentProject()?.id);
-        const graph: FlowCanvasView = { key: flowId, title: draft.name, stages: this.flowCanvasStages(draft.stages, pools), completedIds: [] };
+        const graph: FlowCanvasView = { key: flowId, title: draft.name, stages: flowCanvasStages(draft.stages, pools), completedIds: [] };
         if (!f) return graph;
         const outputs = this.addedOutputs(f);
         const active = this.activeAddedStage?.featureId === f.id ? this.activeAddedStage.stageId : undefined;
@@ -619,30 +619,6 @@ export class Orchestrator {
             if (models.some(Boolean)) slotModels[id] = models.map((m, i) => m || slotModels[id]?.[i] || "");
         }
         return { stageModels, slotModels, chosen };
-    }
-
-    private flowCanvasStages(stages: readonly FlowStage[], pools: Record<string, readonly string[]> = {}): FlowCanvasStage[] {
-        return stages.map((stage) => {
-            const { id, title, kind } = stage;
-            const models = kind === "user" || kind === "builtin" ? undefined : pools[id];
-            const detail = stage.kind === "builtin" ? BUILTIN_STAGES.find((item) => item.id === stage.id)?.about ?? ""
-                : stage.kind === "user" ? stage.question
-                : stage.kind === "split" ? stage.lanes.map((lane) => `${lane.title} (${lane.role}): ${lane.instructions}`).join("\n")
-                : stage.kind === "arena" ? `${stage.contestants} × ${stage.role}: ${stage.instructions}\nPicked by ${stage.pick === "user" ? "you" : "a judge"}.`
-                : stage.kind === "check" ? `${stage.role}: ${stage.instructions}\nSends work back to ${stages.find((item) => item.id === stage.sendBackTo)?.title ?? stage.sendBackTo}, at most ${stage.maxRounds}×.`
-                : `${stage.role}: ${stage.instructions}`;
-            return {
-                id: (kind === "builtin" ? builtinColumn(id) : undefined) ?? flowStageNodeId(id), title, kind, detail: detail.length > 600 ? `${detail.slice(0, 599)}…` : detail,
-                ...(models?.length ? { models: [...models] } : {}),
-                ...(stage.kind === "arena" ? { contestants: stage.contestants } : {}),
-                ...(stage.kind === "split" ? {
-                    lanes: stage.lanes.map((lane) => {
-                        const laneModels = pools[`${id}:${lane.id}`];
-                        return { id: lane.id, title: lane.title, ...(laneModels?.length ? { models: [...laneModels] } : {}) };
-                    }),
-                } : {}),
-            };
-        });
     }
 
     /**
@@ -1283,7 +1259,7 @@ export class Orchestrator {
             const version = this.flowStore.latestVersion(flow.id);
             if (!version) return flow;
             const pools = this.stagePools(flow.id, projectId);
-            return { ...flow, stageModelPools: pools, stages: this.flowCanvasStages(version.draft.stages, pools) };
+            return { ...flow, stageModelPools: pools, stages: flowCanvasStages(version.draft.stages, pools) };
         });
     }
 

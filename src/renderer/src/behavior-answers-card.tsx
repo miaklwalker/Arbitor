@@ -206,7 +206,7 @@ export function BehaviorAnswersCard({ modal, act }: {
 
     const onShortcut = useEffectEvent((event: KeyboardEvent) => {
         if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey
-            || !item || sent || submissionPending.current || card.current?.closest(".scrim-hidden")) return;
+            || !item || sent || submissionPending.current || card.current?.closest("[inert], .scrim-hidden")) return;
         const target = event.target;
         if (target instanceof HTMLElement && target.closest("input, textarea, select, [contenteditable]")) return;
 

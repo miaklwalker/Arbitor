@@ -83,6 +83,7 @@ export function OnboardingCard({ modal, act }: { modal: OnboardingView; act: Act
     // §6: Escape does nothing; Enter is the primary button; A/1 and B/2 pick.
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => {
+            if (root.current?.closest("[inert]")) return;
             const { modal: m, act: a } = latest.current;
             const result = onboardingKey(m, e.key, { onButton: Boolean((e.target as HTMLElement | null)?.closest?.("button")), modifier: e.metaKey || e.ctrlKey || e.altKey });
             if (result === null) return;

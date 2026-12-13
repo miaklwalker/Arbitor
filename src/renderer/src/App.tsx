@@ -1,9 +1,9 @@
 import { CanvasEffortView } from "./canvas-effort.tsx";
 import { QuotaWorkspace } from "./quota-workspace.tsx";
-import { Fragment, type PointerEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { Activity, Fragment, type PointerEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { CustomFlowAuthoring } from "#shared/custom-flows.ts";
 import type { HistoryWindow } from "#shared/history.ts";
-import type { Action, StageKey, ViewState } from "#shared/contract.ts";
+import type { ArbiterBridge, Action, StageKey, ViewState } from "#shared/contract.ts";
 import { PROVIDER_LABELS, type Provider } from "#shared/models.ts";
 import { AgentStreams } from "./agent-streams.tsx";
 import { type CanvasNodeTarget, StageCanvas } from "./canvas.ts";
@@ -288,8 +288,14 @@ function railHeadlineClass(mode: RailMode): string {
     }
 }
 
-export function App() {
-    const [view, setView] = useState<ViewState | null>(null);
+export type SessionBridge = Pick<ArbiterBridge, "act" | "flowEditSource" | "flowSave" | "flowConverse" | "listRuns">;
+
+export function App({ session = null }: { session?: { view: ViewState; bridge: SessionBridge } | null }) {
+    const [liveView, setView] = useState<ViewState | null>(null);
+    const view = session?.view ?? liveView;
+    const bridge = session?.bridge ?? window.arbiter;
+    const simulating = useRef(false);
+    simulating.current = Boolean(session);
     // A pipeline stage key, or a custom flow stage's column id (custom-flow:<id>).
     const [editingStageKey, setEditingStageKey] = useState<string | null>(null);
     const [peeking, setPeeking] = useState(false);
@@ -309,7 +315,11 @@ export function App() {
     const [effortOpen, setEffortOpen] = useState(false);
     const [flowEditOpen, setFlowEditOpen] = useState(false);
     /** Kept while closed so reopening resumes the draft; `key` names the flow it was seeded from. */
-    const [flowDraft, setFlowDraft] = useState<{ key: string; state: FlowEditorState } | null>(null);
+    type Draft = { key: string; state: FlowEditorState } | null;
+    const liveDraft = useState<Draft>(null);
+    const localDraft = useState<Draft>(null);
+    const [, setLocalDraft] = localDraft;
+    const [flowDraft, setFlowDraft] = session ? localDraft : liveDraft;
     const modalCardRef = useRef<HTMLDivElement>(null);
     const providersRef = useRef<HTMLDetailsElement>(null);
     const [now, setNow] = useState(() => Date.now());
@@ -366,14 +376,14 @@ export function App() {
     latest.current = { view, editing: editingStageKey, inspecting, nodeElapsed };
 
     const act = useCallback((action: Action) => {
-        void window.arbiter.act(action);
-    }, []);
+        void bridge.act(action);
+    }, [bridge]);
 
     // State from the orchestrator. Update `latest.current.view` synchronously so
     // `onFlow` events arriving in the same IPC tick never see stale `parallelNodes`.
     useEffect(() => {
         const applyState = (next: ViewState) => {
-            latest.current.view = next;
+            if (!simulating.current) latest.current.view = next;
             setView(next);
         };
         void window.arbiter.getState().then(applyState);
@@ -414,6 +424,7 @@ export function App() {
         );
         stageCanvas.current = sc;
         const offFlow = window.arbiter.onFlow((event) => {
+            if (simulating.current) return;
             const v = latest.current.view;
             if (event.kind === "light") {
                 if (v) syncCanvas(sc, v);
@@ -471,7 +482,7 @@ export function App() {
             const fetchKey = `${view.featureId}:${id}:${entry.runSignature}`;
             if (fetchedRunsRef.current.has(fetchKey)) continue;
             fetchedRunsRef.current.add(fetchKey);
-            void window.arbiter.listRuns(id).then((runs) => {
+            void bridge.listRuns(id).then((runs) => {
                 if (latest.current.view?.featureId !== view.featureId) return;
                 const activeStarts = runs
                     .filter((run) => run.nodeId === id && run.active)
@@ -487,7 +498,7 @@ export function App() {
                 }
             });
         }
-    }, [view]);
+    }, [view, bridge]);
 
     useEffect(() => {
         const onClick = (event: MouseEvent) => {
@@ -524,10 +535,34 @@ export function App() {
         return () => window.removeEventListener("keydown", onKeyDown);
     }, [inspecting, capturing, historyOpen, lovedOpen, creatingFlow, flowEditOpen]);
 
+    // Reset transient controls on replay without remounting the canvas or discarding the live editor draft.
+    const [revision, setRevision] = useState(0);
+    const [previousSession, setPreviousSession] = useState(session);
+    if (session !== previousSession) {
+        setPreviousSession(session);
+        setRevision(revision + 1);
+        setLocalDraft(null);
+        setFlowEditOpen(false);
+        setEditingStageKey(null);
+        setInspecting(null);
+        setExpandedPanel(undefined);
+        setModelsOpen(false);
+        setLovedOpen(false);
+        setHistoryOpen(false);
+        setQuotaOpen(false);
+        setCapturing(false);
+        setCreatingFlow(false);
+        setEffortOpen(false);
+    }
+
     // A new modal always shows itself (v16 showCenteredModal resets peeking).
-    const modalKey = view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}` : "";
+    const keyForModal = (view: ViewState | null) => view ? `${view.modal?.kind ?? "none"}:${view.permission?.id ?? ""}:${view.specGap?.id ?? ""}:${view.stage}:${view.iteration}` : "";
+    const modalKey = keyForModal(view);
+
     // biome-ignore lint/correctness/useExhaustiveDependencies: reset peeking whenever a different modal appears
     useEffect(() => setPeeking(false), [modalKey]);
+    // Opening a canvas scenario starts with the Intent card tucked away.
+    useEffect(() => setPeeking(session?.view.stage === "idea"), [session]);
     // A new feature has no runs behind the old selection.
     const featureId = view?.featureId ?? null;
     // biome-ignore lint/correctness/useExhaustiveDependencies: clear the inspector when the feature changes
@@ -568,6 +603,7 @@ export function App() {
     const isIntent = view.modal?.kind === "idea" && !interrupt;
     // The flow on the canvas, whose editor "Edit flow" opens.
     const canvasFlowOption = view.flows?.find(({ id }) => id === (view.featureId ? (view.flowId ?? "feature-ui") : (selectedFlow?.id ?? "feature-ui")));
+    const editRequest = session ? <T,>(call: () => Promise<T>) => call() : withFlowBridge;
     const openFlowEdit = () => {
         setEffortOpen(false);
         // The flow on the canvas: the loaded run's, else the selected one.
@@ -577,7 +613,7 @@ export function App() {
         const stale = flowDraft?.key === key && canvasFlowOption?.suggested && !flowDraft.state.suggested && changeCount(flowDraft.state) === 0;
         if (flowDraft?.key !== key || stale) {
             setFlowDraft(null);
-            void withFlowBridge(() => window.arbiter.flowEditSource(key)).then(
+            void editRequest(() => bridge.flowEditSource(key)).then(
                 (source) => setFlowDraft((draft) => (draft?.key === key ? draft : { key, state: openFlowEditor(source) })),
                 (error: unknown) => setFlowDraft({ key, state: { ...openFlowEditor({ flowId: null, draft: null }), error: ipcMessage(error) } }),
             );
@@ -590,7 +626,7 @@ export function App() {
         setFlowEditOpen(true);
     };
     const suggestion = canvasFlowOption?.suggested && !interrupt && !onboarding && !modalCovered && !historyOpen && !capturing && !inspecting && !editingStageKey
-        ? <FlowSuggestion key={canvasFlowOption.id} flowId={canvasFlowOption.id} pinned={Boolean(view.featureId)}
+        ? <FlowSuggestion bridge={bridge} key={canvasFlowOption.id + revision} flowId={canvasFlowOption.id} pinned={Boolean(view.featureId)}
             editing={flowDraft?.key === canvasFlowOption.id && Boolean(flowDraft.state.pending || changeCount(flowDraft.state))}
             review={openFlowEdit}
             resolved={(accepted) => {
@@ -608,7 +644,7 @@ export function App() {
         if (!sent) return;
         const { key } = flowDraft;
         setFlowDraft({ key, state: sent.state });
-        void withFlowBridge(() => window.arbiter.flowConverse(sent.turn)).then(
+        void editRequest(() => bridge.flowConverse(sent.turn)).then(
             (reply) => setFlowDraft((draft) => (draft?.key === key ? { key, state: receiveReply(draft.state, reply) } : draft)),
             (error: unknown) => setFlowDraft((draft) => (draft?.key === key ? { key, state: architectFailed(draft.state, ipcMessage(error)) } : draft)),
         );
@@ -618,7 +654,7 @@ export function App() {
         if (!flowDraft || !draft || !canSave(flowDraft.state)) return;
         const { key, state } = flowDraft;
         setFlowDraft({ key, state: saving(state) });
-        void withFlowBridge(() => window.arbiter.flowSave(draft, state.flowId)).then(
+        void editRequest(() => bridge.flowSave(draft, state.flowId)).then(
             (version) => {
                 // Saved: the canvas now shows the new version, so the editor steps aside.
                 setFlowDraft({ key: version.flowId, state: saved({ ...state, draft: version.draft }, version.flowId) });
@@ -779,6 +815,11 @@ export function App() {
             ? ["viewFlow", ...rail.actions]
             : rail.actions;
 
+    const renderCard = (state: ViewState, id: number) => state.modal?.kind === "savedIdeas" && !state.permission && !state.specGap
+        ? <SavedIdeasCard modal={state.modal} act={act} query={searchQuery} setQuery={setSearchQuery} />
+        : <ModalBody key={id + keyForModal(state)} modal={state.modal} permission={state.permission} specGap={state.specGap}
+            workflowSteps={state.workflowSteps} selectedFlow={state.flows?.find(f => f.id === state.selectedFlowId)} flows={state.flows} act={act} />;
+
     const renderRailAction = (action: RailAction) => {
         switch (action) {
             case "answer":
@@ -923,7 +964,7 @@ export function App() {
                                             title={canvasFlowOption?.suggested ? "The Flow Architect suggests a change from your last run" : undefined}>
                                             Edit flow{canvasFlowOption?.suggested ? <span className="ml-1.5 inline-block size-1.5 rounded-full bg-emerald-300 align-middle" aria-label="suggestion waiting" /> : null}
                                         </button>
-                                        <button type="button" onClick={() => { setLovedOpen(false); setCreatingFlow(true); }} className={TOOL_CLASS}>＋ Create a flow</button>
+                                        <button type="button" disabled={!!session} onClick={() => { setLovedOpen(false); setCreatingFlow(true); }} className={TOOL_CLASS}>＋ Create a flow</button>
                                     </>
                                 ) : null}
                             </div>
@@ -931,7 +972,7 @@ export function App() {
                     ) : null}
 
                     {!onboarding && !interrupt ? (
-                        <div className={LIBRARY_ZONE_CLASS}>
+                        <div className={LIBRARY_ZONE_CLASS} inert={!!session}>
                             <div className={ZONE_LABEL_CLASS}>Library</div>
                             <div className={CLUSTER_CLASS}>
                                 <button type="button" aria-pressed={quotaOpen} onClick={() => { setEffortOpen(false); setQuotaOpen(open => !open); }} className={`${TOOL_CLASS} ${quotaOpen ? TOOL_ACTIVE_CLASS : ""}`}>Usage &amp; quota</button>
@@ -1056,6 +1097,7 @@ export function App() {
                 </div>
                 {inspecting && (view.featureId || inspectFeature) ? (
                     <RunInspector
+                        listRuns={bridge.listRuns}
                         nodeId={inspecting}
                         {...(inspectFeature ? { featureId: inspectFeature } : {})}
                         liveRuns={view.agentRuns}
@@ -1067,7 +1109,7 @@ export function App() {
                 ) : null}
                 {(() => {
                     const card = editingStageKey ? stageCard(view, editingStageKey) : null;
-                    return card ? <StageDetailsCard key={editingStageKey} card={card} act={(action) => window.arbiter.act(action)} close={() => setEditingStageKey(null)} /> : null;
+                    return card ? <StageDetailsCard key={editingStageKey} card={card} act={(action) => bridge.act(action)} close={() => setEditingStageKey(null)} /> : null;
                 })()}
                 {flowEditOpen && !interrupt && !onboarding ? (
                     flowEdit ? <FlowEditor state={flowEdit} update={updateFlowEdit} ask={askFlowArchitect}
@@ -1086,7 +1128,7 @@ export function App() {
                 ) : null}
             </div>
 
-            {effortVisible && <CanvasEffortView view={view} act={(action) => window.arbiter.act(action)} close={applyEffort} />}
+            {effortVisible && <CanvasEffortView view={view} act={(action) => bridge.act(action)} close={applyEffort} />}
 
             {/* Keep the backdrop below the header so its controls stay reachable. */}
             {/* biome-ignore lint/a11y/useKeyWithClickEvents: the header provides the keyboard-accessible View flow action */}
@@ -1107,9 +1149,10 @@ export function App() {
                             {expanded ? "Restore panel size" : "Expand panel"}
                         </button>
                     </div>}
-                    {view.modal?.kind === "savedIdeas" && !interrupt
-                        ? <SavedIdeasCard modal={view.modal} act={act} query={searchQuery} setQuery={setSearchQuery} />
-                        : <ModalBody key={modalKey} modal={view.modal} permission={view.permission} specGap={view.specGap} workflowSteps={view.workflowSteps} selectedFlow={selectedFlow} flows={view.flows} act={act} />}
+                    {session && renderCard(view, revision)}
+                    <Activity mode={session ? "hidden" : "visible"}>
+                        {liveView && renderCard(liveView, 0)}
+                    </Activity>
                 </div>
             </div>
             <AgentStreams runs={view.agentRuns} />

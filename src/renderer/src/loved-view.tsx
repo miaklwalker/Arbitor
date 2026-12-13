@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { LovedPrototype, LovedRun } from "#shared/loved.ts";
 import { filterLovedRuns, lovedEmptyMessage, lovedProtoKey, shouldUndoUnlove } from "./loved-state.ts";
 import { highlightMatches } from "./saved-ideas-filter.ts";
@@ -32,6 +32,7 @@ export function LovedView({ query, setQuery, onOpenRun, onNewRun, close }: {
     onNewRun?: () => void;
     close: () => void;
 }) {
+    const root = useRef<HTMLElement>(null);
     const [runs, setRuns] = useState<LovedRun[] | null>(null);
     const [failed, setFailed] = useState(false);
     const [unlovedKeys, setUnlovedKeys] = useState<Set<string>>(() => new Set());
@@ -152,6 +153,7 @@ export function LovedView({ query, setQuery, onOpenRun, onNewRun, close }: {
 
     useEffect(() => {
         const onKeyDown = (event: KeyboardEvent) => {
+            if (root.current?.closest("[inert]")) return;
             if (event.key === "Escape") {
                 event.preventDefault();
                 if (zoomed) setZoomed(null);
@@ -182,7 +184,7 @@ export function LovedView({ query, setQuery, onOpenRun, onNewRun, close }: {
     const selectedCount = selectedItems.length;
 
     return (
-        <main aria-label="Loved, not built" className="dot-field absolute inset-0 z-[25] overflow-y-auto bg-[var(--background)]">
+        <main ref={root} aria-label="Loved, not built" className="dot-field absolute inset-0 z-[25] overflow-y-auto bg-[var(--background)]">
             <div className="mx-auto max-w-[1180px] px-[22px] pt-7 pb-28">
                 <div className="mb-[22px] flex flex-wrap items-end gap-3">
                     <div className="mr-auto">

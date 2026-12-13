@@ -317,6 +317,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
     const [dismissed, setDismissed] = useState<string[]>([]);
     const [drafts, setDrafts] = useState<Record<string, string>>({});
     const [lastEditedId, setLastEditedId] = useState<string>();
+    const arena = useRef<HTMLElement>(null);
     const hoveredId = useRef<string | null>(null);
     const pendingJumpFromRound = useRef<number | null>(null);
 
@@ -433,6 +434,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
         }
 
         function onKeyDown(event: KeyboardEvent) {
+            if (arena.current?.closest("[inert]")) return;
             const targetIsTextField = isTextField(event.target) || isTextField(document.activeElement);
             if (event.defaultPrevented || event.repeat || event.isComposing ||
                 !shouldToggleLove({
@@ -567,7 +569,7 @@ function DesignCard({ modal, act }: { modal: Extract<ModalView, { kind: "design"
     }
 
     return (
-        <section className="design-arena" aria-label="Design Arena">
+        <section ref={arena} className="design-arena" aria-label="Design Arena">
             <header className="design-arena-bar hairline-b">
                 <div className="flex flex-wrap items-center gap-2.5">
                     <button
