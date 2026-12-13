@@ -2967,6 +2967,7 @@ export class Orchestrator {
                 this.working(`${STAGE_NAMES[step.stage]} · ${step.title}`);
                 const result = await this.d.runtime.run({
                     featureId: f.id, role: `workflow-advisory:${step.id}`, label: `${modelKey} · ${step.title}`, modelKey, cwd,
+                    ...(step.stage === "review" ? { effort: this.reviewEffort(f, modelKey) } : {}),
                     system: "Perform the configured advisory review using only the supplied material. Keep findings within the given focus. Do not use tools, explore the repo, modify files, run tests, or issue a correctness verdict.",
                     prompt: `Review focus: ${step.instructions}\n\nSpec:\n${f.spec ?? ""}\n\nPatch:\n${patch.slice(0, 30_000)}`,
                     writeScope: { patterns: [], outside: "deny" }, textOnly: true, signal,
@@ -3195,6 +3196,12 @@ export class Orchestrator {
         }
     }
 
+    private reviewEffort(f: Checkpoint, modelKey: string) {
+        const config = f.effortConfig ?? DEFAULT_EFFORT_CONFIG;
+        const lane = Object.hasOwn(config.stages.review, modelKey) ? modelKey : "Opus";
+        return resolveStageEffort(config, "review", lane);
+    }
+
     private async runMeta<S extends z.ZodType>(
         f: Checkpoint, role: string, prompt: { system: string; prompt: string }, schema: S, metaRole: MetaRoleKey, model?: string,
     ): Promise<z.output<S> | undefined> {
@@ -3204,11 +3211,9 @@ export class Orchestrator {
             if (!modelKey) return undefined;
             this.requireEnabled(modelKey);
             if ((this.limited.get(modelKey) ?? 0) > Date.now()) return undefined;
-            const effortConfig = f.effortConfig ?? DEFAULT_EFFORT_CONFIG;
-            const reviewLane = Object.hasOwn(effortConfig.stages.review, modelKey) ? modelKey : "Opus";
             const result = await this.d.runtime.run({
                 ...(metaRole === "tasteReview" || metaRole === "reviewChoices"
-                    ? { effort: resolveStageEffort(effortConfig, "review", reviewLane) }
+                    ? { effort: this.reviewEffort(f, modelKey) }
                     : {}),
                 featureId: f.id, role, label: `${modelKey} · ${role}`, modelKey,
                 cwd: await this.scratch(f, role), ...prompt, schema, signal,
