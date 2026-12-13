@@ -103,6 +103,18 @@ it("lets the Architect suggest evolving UI Build after a run, and refuses a sugg
     await suggest(f, "feature-ui", {});
     expect(orch.flowEditSource("feature-ui").suggestion).toBeUndefined();
 
+    // A component review is proposed against the current version, then explicitly saved.
+    const copy = { kind: "agent", id: "copy", title: "Component copy", role: "Editor", instructions: "Check component wording.", output: "Findings", inputs: [{ kind: "stage", stageId: "build" }] };
+    reply = { change: true, reason: "You corrected the button labels twice.", draft: { ...main, stages: [...main.stages.slice(0, 3), copy, ...main.stages.slice(3)] } };
+    await suggest(f, "feature-ui", { request: "Rewrite button labels" });
+    const source = orch.flowEditSource("feature-ui");
+    expect(source.draft).toEqual(main);
+    expect(source.suggestion?.draft.stages[3]).toEqual(copy);
+    orch.saveFlowVersion(source.suggestion!.draft, "feature-ui");
+    expect(orch.flowEditSource("feature-ui").suggestion).toBeUndefined();
+    expect(orch.flowEditSource("feature-ui").draft?.stages[3]).toEqual(copy);
+    orch.saveFlowVersion(main, "feature-ui");
+
     // An arena of user-story drafts before Design is offered for the next edit.
     const stories = { kind: "arena" as const, id: "stories", title: "User stories", role: "Product writer", instructions: "Write the user stories.", output: "Stories", inputs: [{ kind: "request" as const }], contestants: 2, pick: "user" as const, question: "Which stories fit?" };
     reply = { change: true, reason: "You rewrote the idea three times; compare stories first.", draft: { ...main, stages: [stories, ...main.stages] } };

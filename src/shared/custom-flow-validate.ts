@@ -156,8 +156,6 @@ export function validateFlowDraft(value: unknown): FlowDraft {
             issues.push(`stages: a flow that builds code keeps the built-in stages ${BUILTIN_STAGES.map(({ title }) => title).join(", ")}, once each and in that order`);
         }
         if (draft.stages.at(-1)?.kind !== "builtin") issues.push("stages: nothing can come after Review");
-        const build = draft.stages.findIndex(({ id, kind }) => kind === "builtin" && id === "build");
-        if (build >= 0 && draft.stages[build + 1]?.kind !== "builtin") issues.push("stages: Build & Test and Verify run as one loop; nothing can go between them");
         if (draft.stages.length - builtins.length > FLOW_LIMITS.stages) issues.push(`stages: at most ${FLOW_LIMITS.stages} added stages`);
         // A check sends work back only within its own run of added stages, never into the code pipeline.
         draft.stages.forEach((stage, index) => {

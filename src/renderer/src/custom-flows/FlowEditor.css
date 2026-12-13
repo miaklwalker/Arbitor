@@ -1,0 +1,30 @@
+/* Animated reveal for an Architect proposal that inserts a stage.
+   Neighbour slide is driven from FlowEditor.tsx with the Web Animations API
+   (FLIP), so it can start from the exact pre-proposal positions. The entering
+   card's overshoot lives here so it runs once when its stable-key node mounts
+   and does not restart on ordinary re-renders. */
+
+@keyframes flow-editor-stage-in {
+    0% { transform: scale(0.72); opacity: 0; }
+    55% { transform: scale(1.07); opacity: 1; }
+    78% { transform: scale(0.98); }
+    100% { transform: scale(1); opacity: 1; }
+}
+
+.flow-editor-stage[data-entering="true"] {
+    animation: flow-editor-stage-in 620ms cubic-bezier(0.22, 1.4, 0.36, 1) both;
+    transform-origin: center center;
+}
+
+.flow-editor-strip {
+    scroll-padding-inline: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .flow-editor-stage[data-entering="true"] {
+        animation: none;
+    }
+    .flow-editor-strip {
+        scroll-behavior: auto;
+    }
+}

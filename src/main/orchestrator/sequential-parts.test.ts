@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FlowEvent, ViewState } from "#shared/contract.ts";
+import { MAIN_FLOW_DRAFT } from "#shared/main-flow.ts";
 import { DEFAULT_TRACKS } from "#shared/models.ts";
 import { PermissionBroker } from "../agents/broker.ts";
 import { RunHub } from "../agents/run-hub.ts";
@@ -279,11 +280,53 @@ describe("Build & Test runs the plan's parts through one Build and one Test work
     });
 });
 
+const copyReview = {
+    kind: "agent" as const, id: "copy", title: "Component copy", role: "Reviewer",
+    instructions: "Review the wording.", output: "Findings", inputs: [{ kind: "stage" as const, stageId: "build" }],
+};
+const withCopy = { ...MAIN_FLOW_DRAFT, stages: [...MAIN_FLOW_DRAFT.stages.slice(0, 3), copyReview, ...MAIN_FLOW_DRAFT.stages.slice(3)] };
+
+it("reviews assembled changes before each Verify and replaces findings after a targeted fix", async () => {
+    const calls: Array<{ role: string; prompt: string }> = [];
+    let reviews = 0;
+    let interrupt = true;
+    const { orch } = harness(async ({ role, prompt }) => {
+        if (role === "custom-flow:copy" || role.startsWith("verify:")) calls.push({ role, prompt });
+        if (role === "custom-flow:copy") return ok({ markdown: `Copy finding ${++reviews}` });
+        if (role === "verify:t1" && interrupt) throw new Error("offline");
+        if (role === "verify:t1" && reviews === 1) {
+            return ok({ verdict: "fail", findings: [{ fault: "code", nodeId: "p_code_t1", note: "Improve wording" }], summary: "fix" });
+        }
+        return undefined;
+    });
+    await orch.init();
+    orch.saveFlowVersion(withCopy, "feature-ui");
+    await orch.act({ type: "start", prompt: "Add API and UI" });
+    orch.saveFlowVersion(MAIN_FLOW_DRAFT, "feature-ui");
+    const proto = (orch.view().modal as Extract<ViewState["modal"], { kind: "design" }>).prototypes[0]!;
+    await orch.act({ type: "pickPrototype", id: proto.id });
+    await orch.act({ type: "lockBehavior", optionId: "opt0" });
+    expect(reviews).toBe(1);
+    expect(calls.at(-1)?.role).toBe("verify:t1");
+    interrupt = false;
+    calls.splice(1);
+    await orch.act({ type: "retry" });
+    expect(calls.map(c => c.role)).toEqual(["custom-flow:copy", "verify:t1", "custom-flow:copy", "verify:t1", "custom-flow:copy", "verify:t2"]);
+    expect(calls[0]?.prompt).toContain("+// build:t1 #1");
+    expect(calls[0]?.prompt).toContain("+// test:t1 #1");
+    expect(calls[1]?.prompt).toContain("Copy finding 1");
+    expect(calls[2]?.prompt).toContain("+// build:t1 #2");
+    expect(calls[3]?.prompt).toContain("Copy finding 2");
+    expect(calls[3]?.prompt).not.toContain("Copy finding 1");
+    expect(calls[4]?.prompt).toContain("+// build:t2 #1");
+    expect(orch.view().modal).toMatchObject({ kind: "review", summary: expect.stringMatching(/Copy finding 2[\s\S]*Copy finding 3/) });
+});
+
 describe("resuming a checkpoint from before sequential parts", () => {
-    function seedLegacy(tasks: Array<Record<string, unknown>>) {
+    function seedLegacy(tasks: Array<Record<string, unknown>>, mainFlow?: typeof withCopy) {
         const baseCommit = gitSync(repoDir, ["rev-parse", "HEAD"]);
         const checkpoint = {
-            id: "f1", projectId: "p1", repo: repoDir, baseBranch: "main", baseCommit, idea: "Add API and UI",
+            mainFlow, id: "f1", projectId: "p1", repo: repoDir, baseBranch: "main", baseCommit, idea: "Add API and UI",
             iteration: 1, stage: "parallel", step: "working", designModels: ["Opus"], prototypes: [{ id: "proto1", tag: "A", modelKey: "Opus", name: "P1", pitch: "p", html: "<div/>" }], pickedProtoId: "proto1", revisionFeedback: "",
             spec: "Build API and UI", specModel: "Hydrogen", testCommand: "npm test", lit: ["idea"],
             tasks: TWO_PARTS.map((p, i) => ({
@@ -293,6 +336,33 @@ describe("resuming a checkpoint from before sequential parts", () => {
         };
         db.insert(t.features).values({ id: "f1", projectId: "p1", idea: "Add API and UI", status: "paused", stage: "parallel", checkpoint }).run();
     }
+
+    it("keeps parallel task inputs separate and reuses both reviews on merged verification retry", async () => {
+        seedLegacy([{ buildSession: "started" }, {}], withCopy);
+        const prompts: string[] = [];
+        let merged = "";
+        let offline = true;
+        const { orch, jobs } = harness(async ({ role, prompt }) => {
+            if (role === "custom-flow:copy") {
+                prompts.push(prompt);
+                return ok({ markdown: prompt.includes("build:t1") ? "API finding" : "UI finding" });
+            }
+            if (role === "verify:feature") {
+                merged = prompt;
+                if (offline) throw new Error("offline");
+            }
+            return undefined;
+        });
+        await orch.init();
+        await orch.act({ type: "retry" });
+        expect(merged).toContain("API finding");
+        expect(merged).toContain("UI finding");
+        offline = false;
+        await orch.act({ type: "retry" });
+        expect(orch.view().modal).toMatchObject({ kind: "review" });
+        expect(prompts).toHaveLength(2);
+        expect(jobs).toHaveLength(4);
+    });
 
     it("runs untouched legacy tasks as sequential parts", async () => {
         seedLegacy([{}, {}]);

@@ -44,9 +44,9 @@ import {
 
 /** Where older versions ran flows without the code pipeline; never a project you chose. */
 const LEGACY_TEXT_PROJECT = "local-custom-flows";
-const FLOW_ARCHITECT_RULES = `Design a sequential workflow for the requested deliverable. Arbiter already starts every run with a single Intent field. The first proposed stage must do useful work with that text, or ask a specific decision question the work genuinely needs. Never add a generic intake, initial prompt, seed idea, or restatement stage. Declare the original request as an input wherever it is needed. Stage kinds: "agent" (one model does text work), "user" (the developer decides or gives feedback), "arena" (2 to 4 models each produce a full candidate from the same brief in parallel; the developer picks with pick "user", or a judge model picks by criteria with pick "judge"; later stages get the chosen candidate, or every candidate with the chosen one marked when their input sets take "all"), "split" (2 to 4 lanes, each with its own title, role and instructions, run in parallel by different models; later stages get every lane's work under its title), and "check" (a model checks earlier work; on FAIL it sends the work back to the earlier non-user stage named in sendBackTo, which reruns with the findings, at most maxRounds times, then the run goes on with the findings attached). Use an arena where exploring alternatives beats a single answer, a split where distinct perspectives or parts should be worked independently, and a check where quality gates matter. For a user stage, optionally supply card.choices for meaningful alternatives or card.html for a compact visual comparison using static HTML with inline styles. Keep the written question understandable on its own. Each stage receives only its declared inputs. Preserve IDs for unchanged stages when revising, and refer only to stages earlier in the sequence. End with an agent stage that produces the requested artifact. Stages of these kinds work in text only. When the flow should change code in the developer's project, end it with the code pipeline instead of a final agent stage: five stages of kind "builtin" with ids design, spec, build, verify and review (titles Design, Behavior, Build & Test, Verify, Review, empty inputs), in that order and last. Other external connections are unavailable; if a request depends on them, describe the deliverable and its limits clearly.`;
+const FLOW_ARCHITECT_RULES = `Design a sequential workflow for the requested deliverable. Arbiter already starts every run with a single Intent field. The first proposed stage must do useful work with that text, or ask a specific decision question the work genuinely needs. Never add a generic intake, initial prompt, seed idea, or restatement stage. Declare the original request as an input wherever it is needed. Stage kinds: "agent" (one model does text work), "user" (the developer decides or gives feedback), "arena" (2 to 4 models each produce a full candidate from the same brief in parallel; the developer picks with pick "user", or a judge model picks by criteria with pick "judge"; later stages get the chosen candidate, or every candidate with the chosen one marked when their input sets take "all"), "split" (2 to 4 lanes, each with its own title, role and instructions, run in parallel by different models; later stages get every lane's work under its title), and "check" (a model checks earlier work; on FAIL it sends the work back to the earlier non-user stage named in sendBackTo, which reruns with the findings, at most maxRounds times, then the run goes on with the findings attached). Use an arena where exploring alternatives beats a single answer, a split where distinct perspectives or parts should be worked independently, and a check where quality gates matter. For a user stage, optionally supply card.choices for meaningful alternatives or card.html for a compact visual comparison using static HTML with inline styles. Keep the written question understandable on its own. Each stage receives only its declared inputs. Preserve IDs for unchanged stages when revising, and refer only to stages earlier in the sequence. End with an agent stage that produces the requested artifact. Stages of these kinds work in text only. When the flow should change code in the developer's project, end it with the code pipeline instead of a final agent stage: five stages of kind "builtin" with ids design, spec, build, verify and review (titles Design, Behavior, Build & Test, Verify, Review, empty inputs), in that order with Review last. Text stages can precede or separate any of these stages, including Build & Test and Verify. Other external connections are unavailable; if a request depends on them, describe the deliverable and its limits clearly.`;
 /** Extra rules when the draft is the UI Build flow. */
-const MAIN_FLOW_RULES = "This draft includes the code pipeline, which writes, tests and merges code. Its stages of kind \"builtin\" (Design, Behavior, Build & Test, Verify, Review) are that pipeline: keep each exactly as it is (same id, title and empty inputs), all five, in that order, and nothing after Review. Add or change other stages before or between them; an added stage runs when the pipeline reaches it, can read built-in stages before it as inputs (design is the chosen prototype, spec the behavior spec, build the build summary), and everything added stages produce is given to the built-in stages after them. Nothing can go between Build & Test and Verify. A check may only send work back to an added stage after the last built-in stage before it. The last-stage-is-an-agent rule does not apply to a flow with these stages.";
+const MAIN_FLOW_RULES = "This draft includes the code pipeline, which writes, tests and merges code. Its stages of kind \"builtin\" (Design, Behavior, Build & Test, Verify, Review) are that pipeline: keep each exactly as it is (same id, title and empty inputs), all five, in that order, and nothing after Review. Add or change other stages before or between them; an added stage runs when the pipeline reaches it, can read built-in stages before it as inputs (design is the chosen prototype, spec the behavior spec, build the build summary), and everything added stages produce is given to the built-in stages after them. Between Build & Test and Verify, stages run on each assembled task before verification and again after fixes. Declare build as a stage input to read its bounded code and test diff. When run evidence warrants it, propose a targeted insertion even for the default pipeline, for example an agent reviewing component copy against the spec and build when wording needed correction. A check may only send work back to an added stage after the last built-in stage before it. The last-stage-is-an-agent rule does not apply to a flow with these stages.";
 const FLOW_EDITOR_RULES = `You are the Flow Architect, editing an existing flow together with the developer. The developer's latest message says what to change; earlier messages are context. Change only what the message asks for and keep every other stage, field and ID exactly as it is. If the message is only a question, answer it and return the draft unchanged. Stage IDs listed in focus are the stages the message points at. In reply, say in one or two plain sentences what you changed and why, or answer the question. ${FLOW_ARCHITECT_RULES}`;
 const flowSuggestionSchema = z.object({
     change: z.boolean(),
@@ -199,6 +199,8 @@ interface TaskState {
     buildSession?: string | undefined;
     testSession?: string | undefined;
     status: "queued" | "running" | "verifying" | "done" | "failed";
+    /** The assembled tree and resumable stages immediately before task verification. */
+    buildReview?: { tree: string; outputs: Record<string, StageOutput> };
     /** The verifier's passes over this task (shown in the Verify UI). */
     rounds?: VerifyRound[];
     /** Rounds used in the current budget (resets after you clarify). */
@@ -378,6 +380,8 @@ export class Orchestrator {
     /** The model each running flow stage is on, by `${featureId}:${role}`. */
     private readonly runningFlowModels = new Map<string, string>();
     /** The flow's own stage running now. */
+    // Parallel tasks share one interactive stage surface.
+    private reviewQueue = Promise.resolve();
     private activeAddedStage: { featureId: string; stageId: string } | undefined;
     private flows: FlowOption[] = [];
     private selectedFlowId = MAIN_FLOW_ID;
@@ -1216,7 +1220,7 @@ export class Orchestrator {
         return {
             flowId: version.flowId, draft: version.draft, ...(suggestion ? { suggestion } : {}),
             ...(buildsCode(version.draft) ? {
-                note: "The five code stages (Design through Review) keep their order. Add any kind of stage before or between them; it runs when the pipeline gets there, and what it produces goes on to the next built-in stage. Build & Test and Verify run as one loop, so nothing goes between those two.",
+                note: "The five code stages (Design through Review) keep their order. Add any kind of stage before or between them; it runs when the pipeline gets there, and what it produces goes on to the next built-in stage. Stages between Build & Test and Verify run per task and after fixes. Select Build & Test as an input to read the changes.",
             } : {}),
         };
     }
@@ -1246,6 +1250,7 @@ export class Orchestrator {
         if (this.onboarding) throw new Error("Finish onboarding before saving a flow.");
         const id = z.string().nullable().parse(flowId);
         if (id !== null && !this.flowStore.latestVersion(id)) throw new Error("This flow no longer exists.");
+        if (id === MAIN_FLOW_ID && !buildsCode(validateFlowDraft(draft))) throw new Error("UI Build must keep its built-in stages.");
         const version = this.flowStore.approve(draft, id === null ? {} : { flowId: id });
         // A saved version answers any suggestion made for the one before it.
         if (id !== null) this.deleteSetting(`flowSuggestion:${id}`);
@@ -1482,7 +1487,14 @@ export class Orchestrator {
         const draft = this.runDraft(f);
         const added = this.addedOutputs(f);
         const outputs = draft.stages.flatMap((stage) => added[stage.id] ? [{ stage: stage.title, kind: stage.kind, ...this.outputEvidence(added[stage.id]!, stage) }] : []);
-        await this.suggestFlowRevision(f, this.runFlowId(f), { iterations: f.iteration, decisions, outputs });
+        await this.suggestFlowRevision(f, this.runFlowId(f), {
+            request: f.idea, iterations: f.iteration, decisions, outputs,
+            ...(buildsCode(draft) ? {
+                behavior: f.spec?.slice(0, 4000), summary: f.summary?.slice(0, 2000),
+                findings: [...f.tasks.flatMap(task => task.rounds ?? []), ...(f.featureRounds ?? [])]
+                    .flatMap(round => round.findings).slice(-20),
+            } : {}),
+        });
     }
 
     /**
@@ -1494,6 +1506,8 @@ export class Orchestrator {
         if (!this.d.enableEvolution) return;
         const version = this.flowStore.latestVersion(flowId);
         if (!version || this.flowSuggestion(flowId)) return;
+        // Evidence from a pinned run describes that draft, not a newer edit.
+        if ((f.flow || f.mainFlow) && JSON.stringify(this.runDraft(f)) !== JSON.stringify(version.draft)) return;
         const main = buildsCode(version.draft);
         try {
             const result = await this.runFlowText({
@@ -1504,7 +1518,7 @@ export class Orchestrator {
             });
             if (!result.data.change || this.flowStore.latestVersion(flowId)?.versionId !== version.versionId) return;
             const draft = validateFlowDraft(result.data.draft);
-            if (JSON.stringify(draft) === JSON.stringify(version.draft)) return;
+            if ((main && !buildsCode(draft)) || JSON.stringify(draft) === JSON.stringify(version.draft)) return;
             this.setSetting(`flowSuggestion:${flowId}`, { versionId: version.versionId, reason: result.data.reason, draft });
             this.refreshFlows();
             this.push();
@@ -1523,10 +1537,21 @@ export class Orchestrator {
     }
 
     /** Outputs of the flow's own stages in this iteration, by stage id. */
-    private addedOutputs(f: Checkpoint): Record<string, StageOutput> {
+    private addedOutputs(f: Checkpoint, task?: TaskState): Record<string, StageOutput> {
         const prefix = `${f.iteration}:`;
-        return Object.fromEntries(Object.entries(f.addedOutputs ?? {})
+        const outputs = Object.fromEntries(Object.entries(f.addedOutputs ?? {})
             .filter(([key]) => key.startsWith(prefix)).map(([key, output]) => [key.slice(prefix.length), output]));
+        if (task) return { ...outputs, ...task.buildReview?.outputs };
+        for (const stage of insertedStages(this.runDraft(f)).verify) {
+            const parts = f.tasks.flatMap(part => {
+                const output = part.buildReview?.outputs[stage.id];
+                return output && outputDone(output) ? [`## ${part.title}\n\n${outputText(output, stage)}`] : [];
+            });
+            if (parts.length && parts.length === f.tasks.length) {
+                outputs[stage.id] = { kind: "agent", markdown: parts.join("\n\n"), modelKey: "Arbiter" };
+            }
+        }
+        return outputs;
     }
 
     /** What the built-in stages have produced so far, for the flow's stages that read them. */
@@ -1544,13 +1569,18 @@ export class Orchestrator {
 
     /** The request as built-in stages see it: with what the flow's stages before them produced. */
     private requestFor(f: Checkpoint): string {
+        const notes = this.stageNotes(f);
+        return notes ? `${f.idea}\n\n${notes}` : f.idea;
+    }
+
+    private stageNotes(f: Checkpoint, task?: TaskState): string {
         const draft = this.runDraft(f);
-        const outputs = this.addedOutputs(f);
+        const outputs = this.addedOutputs(f, task);
         const notes = draft.stages.flatMap((stage) => {
             const output = outputs[stage.id];
             return output && outputDone(output) ? [`### ${stage.title}\n\n${outputText(output, stage)}`] : [];
         });
-        return notes.length ? `${f.idea}\n\nFrom the flow's added stages (take these into account):\n\n${notes.join("\n\n")}` : f.idea;
+        return notes.length ? `From the flow's added stages (take these into account):\n\n${notes.join("\n\n")}` : "";
     }
 
     /**
@@ -1559,13 +1589,23 @@ export class Orchestrator {
      * False when it stopped before they finished; the run then waits, and a
      * retry picks up from the last finished stage.
      */
-    private async runAddedStages(f: Checkpoint, before: StageGroup): Promise<boolean> {
+    private async runAddedStages(f: Checkpoint, before: StageGroup, context?: { task: TaskState; patch: string; signal: AbortSignal }): Promise<boolean> {
         const draft = this.runDraft(f);
         const stages = insertedStages(draft)[before];
         if (!stages.length) return true;
-        const signal = this.abort.signal;
-        const outputs = this.addedOutputs(f);
+        const signal = context?.signal ?? this.abort.signal;
+        const outputs = this.addedOutputs(f, context?.task);
         const known: Record<string, KnownOutput> = { ...this.builtinOutputs(f) };
+        if (before === "review" && known.build?.output.kind === "agent") {
+            known.build.output.markdown += "\n\n" + reviewPatch(this.reviewDiff(f).patch);
+        }
+        if (context) {
+            const { task, patch } = context;
+            known.build = { title: "Build & Test", output: {
+                kind: "agent", modelKey: "Arbiter",
+                markdown: `${task.title}: ${task.description}\n\n${patch}`,
+            } };
+        }
         for (const stage of draft.stages) {
             const output = outputs[stage.id];
             if (output && !stages.includes(stage)) known[stage.id] = { title: stage.title, output, stage };
@@ -1589,11 +1629,13 @@ export class Orchestrator {
                 },
                 onOutput: (id, output) => {
                     if (output) this.learnFromStage(f, flowId, draft.stages.find((stage) => stage.id === id), output);
-                    const key = `${f.iteration}:${id}`;
-                    const next = { ...f.addedOutputs };
+                    const review = context?.task.buildReview;
+                    const key = review ? id : `${f.iteration}:${id}`;
+                    const next = { ...(review ? review.outputs : f.addedOutputs) };
                     if (output) next[key] = output;
                     else delete next[key];
-                    f.addedOutputs = next;
+                    if (review) review.outputs = next;
+                    else f.addedOutputs = next;
                     this.checkpoint();
                     this.push();
                 },
@@ -2341,6 +2383,10 @@ export class Orchestrator {
                 }
                 if (f.verificationFailure) break;
             }
+        } catch (error) {
+            taskAbort.abort();
+            await Promise.allSettled(running.values());
+            throw error;
         } finally {
             this.abort.signal.removeEventListener("abort", onParentAbort);
         }
@@ -2363,6 +2409,7 @@ export class Orchestrator {
         const base = this.taskBase(f, task);
         const buildDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-build`, task.buildBranch, base);
         const testDir = await gitOps.addWorktree(f.repo, `${f.id}-${task.id}-test`, task.testBranch, base);
+        if (task.buildReview && !task.fixFeedback) return this.verifyLoop(f, task, buildDir, testDir, signal);
         if (task.fixFeedback && (task.fixFeedback.code || task.fixFeedback.test)) {
             const { code, test } = task.fixFeedback;
             const unchanged = await this.runTargetedTracks(f, task, buildDir, testDir, code, test, signal);
@@ -2421,6 +2468,7 @@ export class Orchestrator {
         testFeedback: string | undefined,
         signal: AbortSignal,
     ): Promise<boolean> {
+        delete task.buildReview;
         const before = await Promise.all([gitOps.git(buildDir, ["rev-parse", "HEAD"]), gitOps.git(testDir, ["rev-parse", "HEAD"])]);
         await Promise.all([
             codeFeedback ? this.runBuild(f, task, buildDir, codeFeedback, signal) : Promise.resolve(),
@@ -2711,6 +2759,18 @@ export class Orchestrator {
         if (intrusions.length) await gitOps.commitAll(dir, `Drop build-track edits to reserved test files: ${intrusions.join(", ")}`);
         await this.takeTestFiles(f, task, dir);
 
+        if (insertedStages(this.runDraft(f)).verify.length) {
+            // A retry recreates merge commits, but the tree stays identical unless a track changed.
+            const tree = await gitOps.git(dir, ["rev-parse", "HEAD^{tree}"]);
+            if (task.buildReview?.tree !== tree) task.buildReview = { tree, outputs: {} };
+            this.checkpoint();
+            const patch = await gitOps.git(dir, ["diff", "--no-color", "--no-ext-diff", base, "HEAD"]);
+            const bounded = reviewPatch(patch);
+            const run = this.reviewQueue.then(() => this.runAddedStages(f, "verify", { task, patch: bounded, signal }));
+            this.reviewQueue = run.then(() => {}, () => {});
+            if (!(await run) || signal.aborted) throw new Error("Build review interrupted.");
+        }
+
         this.working(`${verifier.toLowerCase()} verifying tests & feature code`);
         const parallel = this.parallelNodes(f).filter((n) => n.id.endsWith(`_${task.id}`));
         this.light(parallel.map((n) => ({ from: n.id, to: nodeId.verify(verifier) })), 820);
@@ -2723,7 +2783,7 @@ export class Orchestrator {
             : `Task "${task.title}": ${task.description}`;
         const changedFiles = lastOfMany ? f.tasks.flatMap((x) => [...x.files, ...x.testFiles]) : [...task.files, ...task.testFiles];
         const behaviors = extractRequirements(f.spec).map((r) => r.text);
-        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope, targets, changedFiles, behaviors, ...this.designRef(f) });
+        const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: [scope, this.stageNotes(f, task)].filter(Boolean).join("\n\n"), targets, changedFiles, behaviors, ...this.designRef(f) });
         this.requireEnabled(verifier);
         this.spendVerify(f);
         const verifyCall = { featureId: f.id, role: `verify:${task.id}`, label: `${verifier} · verify`, modelKey: verifier, effort: resolveStageEffort(f.effortConfig ?? DEFAULT_EFFORT_CONFIG, "verify", verifier), cwd: dir, system, prompt, schema: P.verdictSchema, signal };
@@ -2822,7 +2882,7 @@ export class Orchestrator {
             this.working("verifying the merged feature · full suite");
             const targets = upstreamTargets(this.targetInput(f), "verify");
             const behaviors = extractRequirements(f.spec).map((r) => r.text);
-            const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: "The whole feature after merging every task. Run the full test suite.", targets, behaviors, ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}), ...this.designRef(f) });
+            const { system, prompt } = P.verifyPrompt({ spec: f.spec ?? "", testCommand: f.testCommand ?? "npm test", scope: ["The whole feature after merging every task. Run the full test suite.", this.stageNotes(f)].filter(Boolean).join("\n\n"), targets, behaviors, ...(f.verifyFeedback ? { feedback: f.verifyFeedback } : {}), ...this.designRef(f) });
             this.requireEnabled(verifier);
             this.spendVerify(f);
             const verifyCall = { featureId: f.id, role: "verify:feature", label: `${verifier} · verify`, modelKey: verifier, effort: resolveStageEffort(f.effortConfig ?? DEFAULT_EFFORT_CONFIG, "verify", verifier), cwd: dir, system, prompt, schema: P.verdictSchema, signal: this.abort.signal };
@@ -2872,6 +2932,7 @@ export class Orchestrator {
                     const testFeed = testNotes || (fallbackAll && gaps.length ? "The merged feature failed verification and the spec was clarified; update the tests to match." : undefined);
                     if (!codeFeed && !testFeed) continue;
                     task.fixing = [...(codeFeed ? (["code"] as const) : []), ...(testFeed ? (["test"] as const) : [])];
+                    delete task.buildReview;
                     task.fixFeedback = { ...(codeFeed ? { code: codeFeed } : {}), ...(testFeed ? { test: testFeed } : {}) };
                     task.status = "queued";
                     for (const track of task.fixing) sentBackNodes.push(`p_${track}_${task.id}`);
@@ -3395,7 +3456,7 @@ export class Orchestrator {
             designer: proto.modelKey,
             verifier: f.verifier ?? "Opus",
             iteration: f.iteration,
-            summary: [f.summary, f.diffStat].filter(Boolean).join("\n\n"),
+            summary: [f.summary, this.stageNotes(f), f.diffStat].filter(Boolean).join("\n\n"),
             branch: f.featureBranch ?? "",
             suggestions: this.reflectionSuggestions(f),
             advisories: [...(f.tasteReview ? [f.tasteReview] : []), ...this.designAdvisory(f), ...(f.workflowAdvisories ?? [])],
@@ -4564,6 +4625,15 @@ export function resetMs(message: string): number {
     const m = /resets? in\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i.exec(message);
     const ms = m ? ((Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60 + Number(m[3] ?? 0)) * 1000 : 0;
     return ms > 0 ? ms : 60 * 60 * 1000;
+}
+
+/** Give UI source files priority when generated files or lockfiles would crowd out the changes. */
+function reviewPatch(patch: string): string {
+    const limit = 80_000;
+    if (patch.length <= limit) return patch;
+    const chunks = patch.split(/(?=^diff --git )/m);
+    const priority = (chunk: string) => /^diff --git .*\.(?:[jt]sx?|vue|svelte|html|swift|kt|dart)$/m.test(chunk) ? 0 : 1;
+    return chunks.sort((a, b) => priority(a) - priority(b)).join("").slice(0, limit) + "\n[diff truncated]";
 }
 
 /** The built-in UI Build stage a pipeline canvas node belongs to. */

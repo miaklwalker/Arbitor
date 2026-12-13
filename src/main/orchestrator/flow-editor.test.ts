@@ -104,9 +104,9 @@ it("opens Plan as a copy and UI Build as itself, its code stages built in and st
         expect(orch.flowEditSource("feature-ui").draft?.stages.map(({ id }) => id)).toEqual(["design", "spec", "risks", "build", "verify", "review"]);
         expect(orch.view().flowGraph?.stages.map(({ title }) => title)).toEqual(["Design", "Behavior", "Risk review", "Build & Test", "Verify", "Review"]);
         expect(orch.view().flows.filter(({ id }) => id === "feature-ui")).toHaveLength(1);
-        // Its code stages are kept whole, and nothing goes between Build & Test and Verify.
+        // Its code stages are kept whole.
         expect(() => orch.saveFlowVersion({ ...ui.draft, stages: stages.slice(1) }, "feature-ui")).toThrow(/built-in stages/);
-        expect(() => orch.saveFlowVersion({ ...ui.draft, stages: [...stages.slice(0, 3), risks, ...stages.slice(3)] }, "feature-ui")).toThrow(/one loop/);
+        expect(() => orch.saveFlowVersion({ ...ui.draft, stages: [...stages.slice(0, 3), risks, ...stages.slice(3)] }, "feature-ui")).not.toThrow();
 
         // Any flow can take on the code pipeline: a copy of Plan that builds what it plans.
         const copy = orch.saveFlowVersion({ ...plan.draft!, name: "Plan and build", stages: [...plan.draft!.stages, ...stages] }, null);

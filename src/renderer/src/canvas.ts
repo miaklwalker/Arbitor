@@ -107,6 +107,13 @@ export class StageCanvas {
         this.prefersReducedMotion = event.matches;
     };
     private nodes: GraphNode[] = [];
+    private insertion: { start: number; origins: Map<string, number>; added: Set<string> } | null = null;
+    private slide = 1;
+    private columnX(id: string, x: number) {
+        const origin = this.insertion?.origins.get(id) ?? x;
+        return origin + (x - origin) * this.slide;
+    }
+
     private flowKey: string | null = null;
     /** The flow's columns as laid out, left to right. */
     private columns: Array<CanvasFlowColumn & { x: number }> = [];
@@ -201,6 +208,14 @@ export class StageCanvas {
             nodes.push({ id: spec.id, column, x, y: spec.y ?? y, lit: isLit, current: prev?.current ?? false, revealAlpha, spec });
         };
 
+        const origins = new Map(this.columns.map(c => [c.id, this.columnX(c.id, c.x)]));
+        const added = new Set(flow.columns.filter(c => !origins.has(c.id)).map(c => c.id));
+        if (origins.size && added.size && flow.columns.length === origins.size + added.size && !this.prefersReducedMotion) {
+            this.insertion = { start: performance.now(), origins, added };
+            this.slide = 0;
+        } else if (flow.columns.length !== origins.size || added.size) {
+            this.insertion = null;
+        }
         this.columns = flow.columns.map((column, index) => ({ ...column, x: column.x ?? 0.06 + 0.88 * index / Math.max(1, flow.columns.length - 1) }));
         const headings: typeof this.headings = [];
         for (const column of this.columns) {
@@ -393,6 +408,7 @@ export class StageCanvas {
     }
 
     reset(): void {
+        this.insertion = null;
         this.flowKey = null;
         this.columns = [];
         this.current = null;
@@ -579,7 +595,7 @@ export class StageCanvas {
         return ids.includes(n.id) || Boolean(target && n.lit && ids.includes(target));
     }
     private findEdge(from: string, to: string) { return this.edges.find((e) => e.from === from && e.to === to); }
-    private ptOf(n: GraphNode) { return { x: n.x * this.cw, y: n.y * this.ch }; }
+    private ptOf(n: GraphNode) { return { x: this.columnX(n.column, n.x) * this.cw, y: n.y * this.ch }; }
     /** A column's anchor (e.g. a planner) has no node; arcs from it start at its point in the column. */
     private anchorNode(id: string): GraphNode | undefined {
         for (const column of this.columns) {
@@ -797,8 +813,19 @@ export class StageCanvas {
         const pal = this.getPalette();
         ctx.clearRect(0, 0, this.cw, this.ch);
 
+        const age = this.insertion ? Math.max(0, now - this.insertion.start) : 0;
+        if (this.insertion) {
+            targetsDirty = this.slide < 1 && this.nodes.some(node => this.isInspectableNode(node));
+            this.slide = 1 - (1 - Math.min(1, age / 550)) ** 3;
+            if (age >= 1250 || this.prefersReducedMotion) {
+                this.insertion = null;
+                targetsDirty = true;
+            }
+        }
+        const bloom = Math.min(1, Math.max(0, (age - 160) / 900));
+
         // 1. Stage Names across top
-        const columns = this.columns.map(({ id, title, x }) => ({ title, x, active: this.current === id || editingStageKey === id, hovered: this.hoveredStageKey === id }));
+        const columns = this.columns.map(({ id, title, x }) => ({ title, x: this.columnX(id, x), active: this.insertion?.added.has(id) || this.current === id || editingStageKey === id, hovered: this.hoveredStageKey === id }));
         for (const { title, x, active, hovered } of columns) {
             ctx.font = active ? "600 12px ui-monospace, SFMono-Regular, monospace" : "400 12px ui-monospace, SFMono-Regular, monospace";
             ctx.textAlign = "center";
@@ -814,7 +841,7 @@ export class StageCanvas {
             ctx.font = "500 10px ui-monospace, SFMono-Regular, monospace";
             ctx.textAlign = "center";
             ctx.fillStyle = rgb(pal.muted, 0.42);
-            ctx.fillText(heading.label, heading.x * this.cw, Math.max(40, topY - 22));
+            ctx.fillText(heading.label, this.columnX(group[0]!.column, heading.x) * this.cw, Math.max(40, topY - 22));
         }
 
         // 2. Resting routes carry the learned weights, like a neural network: a connection
@@ -966,7 +993,22 @@ export class StageCanvas {
         // 6. Translucent Frosted Nodes + Centered Monospace Model Labels Underneath
         this.nodes.forEach((n) => {
             const p = this.ptOf(n);
-            const r = n.lit ? 9.0 : this.isPinned(n) ? 6.0 : 4.8;
+            const fresh = this.insertion?.added.has(n.column) && !n.step;
+            const radius = n.lit ? 9.0 : this.isPinned(n) ? 6.0 : 4.8;
+            const r = fresh ? radius * Math.min(1, bloom * 5) + 6 * Math.sin(Math.PI * Math.min(1, bloom * 2)) : radius;
+            if (fresh && bloom > 0 && bloom < 1) {
+                ctx.fillStyle = rgb(pal.orb, 0.8 * (1 - bloom));
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+                ctx.fill();
+                for (let i = 0; i < 12; i++) {
+                    const angle = i * Math.PI / 6;
+                    const distance = 8 + (28 + i % 3 * 9) * (1 - (1 - bloom) ** 2);
+                    ctx.beginPath();
+                    ctx.arc(p.x + Math.cos(angle) * distance, p.y + Math.sin(angle) * distance, 1.8 * (1 - bloom), 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            }
             if (n.lit && n.revealAlpha < 1) n.revealAlpha = Math.min(1, n.revealAlpha + 0.06);
             const waiting = n.lit && this.named(n, waitingNodeIds);
             const active = n.lit && !waiting && (this.named(n, activeNodeIds) || n.step?.status === "active");
@@ -1074,7 +1116,7 @@ export class StageCanvas {
             let nearest = 44;
             const columns = this.columns.filter(({ editable }) => editable);
             for (const column of columns) {
-                const distance = Math.abs(mx - column.x * this.cw);
+                const distance = Math.abs(mx - this.columnX(column.id, column.x) * this.cw);
                 if (distance < nearest) {
                     nearest = distance;
                     stage = column.id;

@@ -172,3 +172,32 @@ it('animates the selected arena contestant into each active split lane', () => {
         expect(active.pendingLights).toHaveLength(0);
     });
 });
+
+it.each([false, true])("reroutes Build & Test through a newly saved stage before Verify (reduced motion %s)", reduced => {
+    const run = { stage: "idea" as const, stageConfigs: DEFAULT_STAGE_CONFIGS, parallelNodes: [{ id: "p_code_one", label: "Opus" }], lit: ["idea"] };
+    const flow = runCanvasFlow(run, run.lit, {
+        key: "feature-ui", title: "UI Build", completedIds: [],
+        stages: [
+            { id: "design", title: "Design", kind: "builtin" },
+            { id: "spec", title: "Behavior", kind: "builtin" },
+            { id: "parallel", title: "Build & Test", kind: "builtin" },
+            { id: "custom-flow:audit", title: "Audit", kind: "agent", models: ["Opus"] },
+            { id: "verify", title: "Verify", kind: "builtin" },
+            { id: "review", title: "Review", kind: "builtin" },
+        ],
+    });
+    withCanvas((canvas, edges) => {
+        const graph = canvas as unknown as { prefersReducedMotion: boolean; insertion: unknown; columnX(id: string, x: number): number };
+        graph.prefersReducedMotion = reduced;
+        canvas.setFlow(runCanvasFlow(run));
+        expect(edges()).toContain("p_code_one>v_opus");
+        canvas.setFlow(flow);
+        const transition = graph.insertion;
+        canvas.setFlow(flow);
+        expect(graph.insertion).toBe(transition);
+        expect(graph.columnX("parallel", 0.5)).toBe(reduced ? 0.5 : 0.6);
+        expect(edges()).toContain("p_code_one>custom-flow:audit@Opus");
+        expect(edges()).toContain("custom-flow:audit@Opus>v_opus");
+        expect(edges()).not.toContain("p_code_one>v_opus");
+    });
+});

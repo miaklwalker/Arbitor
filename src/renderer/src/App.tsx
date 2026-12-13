@@ -21,6 +21,7 @@ import { isWide, ModalBody } from "./modal.tsx";
 import { CreateFlowDialog } from "./custom-flows/index.ts";
 import { CaptureIdea, SavedIdeasCard } from "./saved-ideas.tsx";
 import { architectFailed, ask as askArchitect, canSave, changeCount, type FlowEditorState, openFlowEditor, receiveReply, saved, saveFailed, saving } from "./custom-flows/flow-editor-state.ts";
+import { FlowSuggestion } from "./custom-flows/FlowSuggestion.tsx";
 import { FlowEditor } from "./custom-flows/FlowEditor.tsx";
 import { backdropPeeks } from "./onboarding-keys.ts";
 import {
@@ -588,6 +589,16 @@ export function App() {
         setLovedOpen(false);
         setFlowEditOpen(true);
     };
+    const suggestion = canvasFlowOption?.suggested && !interrupt && !onboarding && !modalCovered && !historyOpen && !capturing && !inspecting && !editingStageKey
+        ? <FlowSuggestion key={canvasFlowOption.id} flowId={canvasFlowOption.id} pinned={Boolean(view.featureId)}
+            editing={flowDraft?.key === canvasFlowOption.id && Boolean(flowDraft.state.pending || changeCount(flowDraft.state))}
+            review={openFlowEdit}
+            resolved={(accepted) => {
+                setFlowDraft(current => current?.key === canvasFlowOption.id && !changeCount(current.state) && !current.state.pending ? null : current);
+                const next = latest.current.view;
+                if (accepted && next && !next.featureId && next.selectedFlowId === canvasFlowOption.id && !next.permission && !next.specGap) setPeeking(true);
+            }} />
+        : null;
     const updateFlowEdit = (transition: (state: FlowEditorState) => FlowEditorState) => {
         setFlowDraft((draft) => (draft ? { ...draft, state: transition(draft.state) } : draft));
     };
@@ -989,6 +1000,7 @@ export function App() {
             {/* Full-Viewport Neural Stage Canvas */}
             <div ref={hostRef} inert={effortVisible}
                 className={`relative col-start-1 row-start-2 w-full ${effortVisible ? "invisible min-h-0" : "min-h-[480px]"}`}>
+                {overlayHidden && suggestion && <div className="absolute bottom-5 left-1/2 z-10 max-h-[40%] w-[min(92%,38rem)] -translate-x-1/2 overflow-auto">{suggestion}</div>}
                 {/* Filling the host absolutely: an in-flow canvas sized to its own 2:1 default, so on wide
                     windows the network ran taller than the screen and sat low (or high on narrow ones). */}
                 <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block"
@@ -1089,6 +1101,7 @@ export function App() {
                 className={`pointer-events-none z-20 flex items-center justify-center p-4 sm:p-6 overflow-y-auto ${isIntent ? "relative col-start-1 row-start-2 min-h-0 pb-16 sm:pb-16" : "fixed inset-0"} ${overlayHidden ? "scrim-hidden" : ""}`}
             >
                 <div ref={modalCardRef} data-expanded={expanded} className={`group modal-card rounded-2xl w-full ${expanded ? "max-w-none max-h-[94dvh]" : isIntent ? "max-w-3xl max-h-full" : `${isWide(view.modal, interrupt) ? "max-w-5xl" : "max-w-xl"} max-h-[88dvh]`} p-5 sm:p-6 overflow-y-auto ${overlayHidden ? "" : "pointer-events-auto"}`}>
+                    {!overlayHidden && suggestion && (isIntent || view.modal?.kind === "savedIdeas" || view.modal?.kind === "result") && <div className="mb-4">{suggestion}</div>}
                     {canExpand && <div className="mb-3 flex justify-end">
                         <button type="button" aria-pressed={expanded} className="rounded-full quiet-box px-3 py-1 text-xs font-mono" onClick={() => setExpandedPanel(expanded ? undefined : modalKey)}>
                             {expanded ? "Restore panel size" : "Expand panel"}

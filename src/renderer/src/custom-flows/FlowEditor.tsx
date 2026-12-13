@@ -1,4 +1,5 @@
-import { Fragment, useEffect, useEffectEvent, useRef } from "react";
+import { Fragment, useEffect, useEffectEvent, useLayoutEffect, useRef } from "react";
+import "./FlowEditor.css";
 import type { FlowDraft, FlowStage } from "#shared/custom-flows.ts";
 import { BUILTIN_STAGES } from "#shared/main-flow.ts";
 import {
@@ -31,6 +32,47 @@ import {
 } from "./flow-editor-state.ts";
 
 const KINDS = Object.keys(STAGE_KIND_LABELS) as EditableStageKind[];
+
+/** Stages in `to` that were not in `from`, in their shown (actual) order. */
+export function insertedStageIds(from: FlowDraft | null, to: FlowDraft): string[] {
+    const existing = new Set((from?.stages ?? []).map((stage) => stage.id));
+    return to.stages.filter((stage) => !existing.has(stage.id)).map((stage) => stage.id);
+}
+
+/** Stable key for one proposal reveal; null when the proposal inserts nothing. */
+export function insertionRevealKey(from: FlowDraft | null, to: FlowDraft): string | null {
+    const added = insertedStageIds(from, to);
+    if (!added.length) return null;
+    return `${to.stages.map((stage) => stage.id).join(">")}#${added.join(",")}`;
+}
+
+/** Horizontal offsets (px) retained stages must start from to slide into place. */
+export function slideOffsets(previous: ReadonlyMap<string, number>, current: ReadonlyMap<string, number>): Map<string, number> {
+    const offsets = new Map<string, number>();
+    for (const [id, left] of current) {
+        const before = previous.get(id);
+        if (before !== undefined && before !== left) offsets.set(id, before - left);
+    }
+    return offsets;
+}
+
+/** scrollLeft that brings a card into the strip with nearest-edge movement; null when already visible. */
+export function stripScrollLeftFor(view: { scrollLeft: number; left: number; width: number }, card: { left: number; width: number }, pad = 12): number | null {
+    const cardRight = card.left + card.width;
+    const viewRight = view.left + view.width;
+    if (card.left >= view.left + pad && cardRight <= viewRight - pad) return null;
+    if (card.width + pad * 2 >= view.width) return view.scrollLeft + (card.left - view.left) - pad;
+    if (card.left < view.left + pad) return view.scrollLeft - (view.left + pad - card.left);
+    return view.scrollLeft + (cardRight - (viewRight - pad));
+}
+
+function prefersReducedMotion(): boolean {
+    try {
+        return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    } catch {
+        return false;
+    }
+}
 
 /** One line under a stage's title: who does it and how. */
 function stageSummary(stage: FlowStage): string {
@@ -96,6 +138,79 @@ function DraftEditor({ state, draft, update }: { state: FlowEditorState; draft: 
         .map(([id]) => (previewing ? draft : state.base)?.stages.find((stage) => stage.id === id)?.title ?? id);
     const selected = previewing ? null : draft.stages.find((stage) => stage.id === state.selectedId) ?? null;
     const issues = previewing ? [] : draftIssues(draft);
+    const enteringIds = previewing ? insertedStageIds(draft, previewing) : [];
+    const entering = new Set(enteringIds);
+    const revealKey = previewing ? insertionRevealKey(draft, previewing) : null;
+    const stripRef = useRef<HTMLDivElement>(null);
+    const cardRefs = useRef(new Map<string, HTMLElement>());
+    const positionsRef = useRef(new Map<string, number>());
+    const revealedRef = useRef<string | null>(null);
+    const setCardRef = (id: string) => (node: HTMLElement | null) => {
+        if (node) cardRefs.current.set(id, node);
+        else cardRefs.current.delete(id);
+    };
+
+    // Reveal a proposal insertion once: retained cards slide from where they were,
+    // the first inserted card is scrolled into the strip. Typing, focus changes and
+    // other re-renders keep the same revealKey, so they never replay this.
+    useLayoutEffect(() => {
+        const strip = stripRef.current;
+        const current = new Map<string, number>();
+        for (const stage of shown.stages) {
+            const el = cardRefs.current.get(stage.id);
+            if (el) current.set(stage.id, el.getBoundingClientRect().left);
+        }
+        if (!revealKey) revealedRef.current = null;
+        const firstId = enteringIds[0];
+        if (strip && revealKey && firstId && revealedRef.current !== revealKey) {
+            revealedRef.current = revealKey;
+            const reduced = prefersReducedMotion();
+            if (!reduced) {
+                const offsets = slideOffsets(positionsRef.current, current);
+                // Opened directly on a saved suggestion: no pre-proposal frame was
+                // measured, so neighbours after an insertion start one inserted
+                // slot to the left and slide into their actual places.
+                if (!positionsRef.current.size) {
+                    const gap = 6;
+                    shown.stages.forEach((stage, index) => {
+                        if (entering.has(stage.id) || offsets.has(stage.id)) return;
+                        const insertedBefore = shown.stages.slice(0, index).filter((s) => entering.has(s.id));
+                        if (!insertedBefore.length) return;
+                        let shift = 0;
+                        for (const inserted of insertedBefore) {
+                            const cardEl = cardRefs.current.get(inserted.id);
+                            const insertEl = strip.querySelector<HTMLElement>(`[data-insert-index="${shown.stages.indexOf(inserted)}"]`);
+                            shift += (cardEl?.offsetWidth ?? 192) + (insertEl?.offsetWidth ?? 0) + gap * 2;
+                        }
+                        if (shift) offsets.set(stage.id, -shift);
+                    });
+                }
+                for (const [id, dx] of offsets) {
+                    const el = cardRefs.current.get(id);
+                    if (el && typeof el.animate === "function") {
+                        el.animate(
+                            [{ transform: `translateX(${dx}px)` }, { transform: "translateX(0px)" }],
+                            { duration: 560, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+                        );
+                    }
+                }
+            }
+            const firstEl = cardRefs.current.get(firstId);
+            if (strip && firstEl) {
+                const stripRect = strip.getBoundingClientRect();
+                const cardRect = firstEl.getBoundingClientRect();
+                const target = stripScrollLeftFor(
+                    { scrollLeft: strip.scrollLeft, left: stripRect.left, width: stripRect.width },
+                    { left: cardRect.left, width: cardRect.width },
+                );
+                if (target !== null) {
+                    if (typeof strip.scrollTo === "function") strip.scrollTo({ left: Math.max(0, target), behavior: reduced ? "auto" : "smooth" });
+                    else strip.scrollLeft = Math.max(0, target);
+                }
+            }
+        }
+        positionsRef.current = current;
+    });
 
     return (
         <>
@@ -118,14 +233,14 @@ function DraftEditor({ state, draft, update }: { state: FlowEditorState; draft: 
                 </p>
             ) : null}
 
-            <div className="shrink-0 overflow-x-auto py-1" aria-label="Stages">
+            <div ref={stripRef} className="flow-editor-strip shrink-0 overflow-x-auto py-1" aria-label="Stages">
                 <ol className="flex w-max min-w-full items-stretch gap-1.5">
                     <li className="flex items-center"><Endpoint text="Request" /></li>
                     {shown.stages.map((stage, index) => (
                         <Fragment key={stage.id}>
-                            <li className="flex items-center"><Insert index={index} disabled={Boolean(previewing)} update={update} /></li>
-                            <li className="flex">
-                                <StageCard stage={stage} index={index} count={shown.stages.length} change={changes.get(stage.id)}
+                            <li className="flex items-center" data-insert-index={index}><Insert index={index} disabled={Boolean(previewing)} update={update} /></li>
+                            <li className="flex" ref={setCardRef(stage.id)}>
+                                <StageCard stage={stage} index={index} count={shown.stages.length} change={changes.get(stage.id)} entering={entering.has(stage.id)}
                                     selected={stage.id === selected?.id} focused={state.focus.includes(stage.id)} readOnly={Boolean(previewing)} update={update} />
                             </li>
                         </Fragment>
@@ -169,14 +284,14 @@ function Insert({ index, disabled, update }: { index: number; disabled: boolean;
     );
 }
 
-function StageCard({ stage, index, count, change, selected, focused, readOnly, update }: {
-    stage: FlowStage; index: number; count: number; change: StageChange | undefined;
+function StageCard({ stage, index, count, change, entering, selected, focused, readOnly, update }: {
+    stage: FlowStage; index: number; count: number; change: StageChange | undefined; entering?: boolean;
     selected: boolean; focused: boolean; readOnly: boolean; update: Update;
 }) {
     const you = stage.kind === "user";
     const builtin = stage.kind === "builtin";
     return (
-        <article className={`flex w-48 flex-col gap-2 rounded-xl border p-3 ${you ? "border-amber-300/45 bg-amber-300/5" : "border-[var(--border)] bg-[var(--card)]/95"} ${selected ? "outline-2 outline-offset-2 outline-[var(--foreground)] outline-solid" : ""}`}>
+        <article data-entering={entering ? "true" : undefined} className={`flow-editor-stage flex w-48 flex-col gap-2 rounded-xl border p-3 ${you ? "border-amber-300/45 bg-amber-300/5" : "border-[var(--border)] bg-[var(--card)]/95"} ${selected ? "outline-2 outline-offset-2 outline-[var(--foreground)] outline-solid" : ""}`}>
             <button type="button" className="min-w-0 text-left disabled:cursor-default" disabled={readOnly} aria-pressed={selected} onClick={() => update((s) => selectStage(s, stage.id))}>
                 <span className={`block font-mono text-[10px] ${muted}`}>{index + 1}</span>
                 <span className="block text-[13px] font-semibold [overflow-wrap:anywhere]">{stage.title || "Untitled"}</span>
