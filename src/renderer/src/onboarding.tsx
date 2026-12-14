@@ -143,7 +143,7 @@ function Scan({ modal, act }: { modal: OnboardingView; act: Act }) {
     const path = scan.kind === "idle" ? null : scan.path;
     return (
         <>
-            <Header title="Point it at a repo" subtitle="Optional. Arbiter reads the stack and house style." step="scan" />
+            <Header title="Point it at a repo" subtitle="Optional. Arbitor reads the stack and house style." step="scan" />
             <div className="flex items-center justify-between gap-3 rounded-xl px-4 py-3 quiet-box text-xs font-mono">
                 <span className={`truncate ${path ? "" : muted}`} title={path ?? undefined}>
                     {path ?? "No repo chosen"}
@@ -167,7 +167,7 @@ function Scan({ modal, act }: { modal: OnboardingView; act: Act }) {
                         ))}
                     </div>
                 ) : (
-                    <p className={`text-xs ${muted}`}>Nothing recognised. Arbiter will learn the style as it goes.</p>
+                    <p className={`text-xs ${muted}`}>Nothing recognised. Arbitor will learn the style as it goes.</p>
                 )
             ) : null}
             {scan.kind === "error" ? <p className="text-xs">{scan.message}</p> : null}
@@ -285,7 +285,7 @@ function Ready({ modal, act }: { modal: OnboardingView; act: Act }) {
     ];
     return (
         <>
-            <Header title="Ready" subtitle="From here Arbiter learns from what you pick. At most one suggestion per run." step="ready" />
+            <Header title="Ready" subtitle="From here Arbitor learns from what you pick. At most one suggestion per run." step="ready" />
             <div className="rounded-xl px-4 py-3 quiet-box text-xs font-mono space-y-1.5">
                 {rows.map(([label, value]) => (
                     <div key={label} className="flex justify-between">

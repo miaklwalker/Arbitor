@@ -228,7 +228,7 @@ function IdeaCard({ modal, act, workflowSteps, selectedFlow, flows }: { selected
                     <button type="button" disabled={empty} onClick={save} className="rounded-full quiet-box px-4 py-2 disabled:opacity-40">
                         Save for later
                     </button>
-                    <button type="button" disabled={empty} onClick={tasteTest} title="Run it with Arbiter making every choice from what it has learned about your taste, then grade its choices"
+                    <button type="button" disabled={empty} onClick={tasteTest} title="Run it with Arbitor making every choice from what it has learned about your taste, then grade its choices"
                         className="rounded-full quiet-box px-4 py-2 disabled:opacity-40">
                         Taste test
                     </button>

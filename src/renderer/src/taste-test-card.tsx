@@ -98,7 +98,7 @@ function DecisionRow({ decision, act }: { decision: TasteTestDecisionView; act: 
             <p className="max-h-32 overflow-y-auto text-sm whitespace-pre-wrap wrap-anywhere">{decision.prompt}</p>
 
             <div className="space-y-1">
-                <p className={`text-[11px] font-mono uppercase tracking-wider ${MUTED}`}>Arbiter chose</p>
+                <p className={`text-[11px] font-mono uppercase tracking-wider ${MUTED}`}>Arbitor chose</p>
                 <p className="text-sm font-medium whitespace-pre-wrap wrap-anywhere">{decision.answer}</p>
                 {decision.rationale && <p className={`text-xs ${MUTED}`}>{decision.rationale}</p>}
                 {decision.cited.length > 0 && (
@@ -119,7 +119,7 @@ function DecisionRow({ decision, act }: { decision: TasteTestDecisionView; act: 
                         {decision.options.map((option) => (
                             <li key={option.id} className="quiet-box rounded-lg p-2.5 space-y-1.5" data-chosen={decision.chosen.includes(option.id)}>
                                 <p className="text-[var(--foreground)]">
-                                    {option.label}{decision.chosen.includes(option.id) ? " · Arbiter's pick" : ""}{decision.myAnswer === option.id ? " · your pick" : ""}
+                                    {option.label}{decision.chosen.includes(option.id) ? " · Arbitor's pick" : ""}{decision.myAnswer === option.id ? " · your pick" : ""}
                                 </p>
                                 {option.detail && <p className="wrap-anywhere">{option.detail}</p>}
                                 {option.html && !decision.chosen.includes(option.id) && <Mockup html={option.html} title={option.label} className="h-[clamp(9rem,20vh,13rem)]" />}

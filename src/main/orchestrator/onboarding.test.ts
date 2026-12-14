@@ -941,7 +941,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
         // 5.2 scan: idle & empty-chips done
         const scanIdleHtml = renderStep({ ...connected, step: "scan", scan: { kind: "idle" } });
         expect(scanIdleHtml).toContain("Point it at a repo");
-        expect(scanIdleHtml).toContain("Optional. Arbiter reads the stack and house style.");
+        expect(scanIdleHtml).toContain("Optional. Arbitor reads the stack and house style.");
         expect(scanIdleHtml).toContain("No repo chosen");
 
         const scanEmptyChipsHtml = renderStep({
@@ -949,7 +949,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
             step: "scan",
             scan: { kind: "done", path: "/tmp/bare", name: "bare", chips: [] },
         });
-        expect(scanEmptyChipsHtml).toContain("Nothing recognised. Arbiter will learn the style as it goes.");
+        expect(scanEmptyChipsHtml).toContain("Nothing recognised. Arbitor will learn the style as it goes.");
 
         // 5.3 propose: normal & verifyBlocked
         const proposeHtml = renderStep({ ...connected, step: "propose" });
@@ -1000,7 +1000,7 @@ describe("Orchestrator onboarding integration, storage & UI (§1, §2, §5, §7,
             },
         });
         expect(readyPartialHtml).toContain("Ready");
-        expect(readyPartialHtml).toContain("From here Arbiter learns from what you pick. At most one suggestion per run.");
+        expect(readyPartialHtml).toContain("From here Arbitor learns from what you pick. At most one suggestion per run.");
         expect(readyPartialHtml).toContain("4 · 6 models");
         expect(readyPartialHtml).toContain("arbiter");
         expect(readyPartialHtml).toContain("v1 · 6 stages");

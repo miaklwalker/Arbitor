@@ -59,7 +59,7 @@ function ipcMessage(error: unknown): string {
 }
 
 async function withFlowBridge<T>(call: () => Promise<T>): Promise<T> {
-    const restart = "Finish or pause any active run, then quit and reopen Arbiter to enable custom flows.";
+    const restart = "Finish or pause any active run, then quit and reopen Arbitor to enable custom flows.";
     if (typeof window.arbiter?.flowPropose !== "function" || typeof window.arbiter?.flowApprove !== "function") {
         throw new Error(restart);
     }
@@ -903,7 +903,7 @@ export function App({ session = null }: { session?: { view: ViewState; bridge: S
                             <circle cx="10.4" cy="12.8" r="1.4" fill="currentColor" fillOpacity="0.42" />
                             <circle cx="14" cy="8" r="1.7" fill="currentColor" />
                         </svg>
-                        <span className="font-semibold tracking-[0.14em] uppercase">Arbiter</span>
+                        <span className="font-semibold tracking-[0.14em] uppercase">Arbitor</span>
                     </div>
 
                     {!onboarding ? (

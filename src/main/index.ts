@@ -54,7 +54,7 @@ function createWindow(): void {
         minWidth: 900,
         minHeight: 640,
         backgroundColor: "#0d0e12",
-        title: "Arbiter",
+        title: "Arbitor",
         show: false,
         webPreferences: {
             preload: path.join(import.meta.dirname, "../preload/index.cjs"),
@@ -96,7 +96,7 @@ async function inspectTaste(db: Db): Promise<void> {
 function buildMenu(db: Db): void {
     const template: Electron.MenuItemConstructorOptions[] = [
         {
-            label: "Arbiter",
+            label: "Arbitor",
             submenu: [
                 { role: "about" },
                 { type: "separator" },

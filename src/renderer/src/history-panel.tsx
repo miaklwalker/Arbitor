@@ -230,7 +230,7 @@ export function HistoryPanel({
                                         cells: [<Hi text={row.fault} query={query} />, <Hi text={nameOf(row.projectId)} query={query} />, number.format(row.count)],
                                     }))} /> : <Quiet inset>No verifier findings match these filters.</Quiet>}
                                 </Section>
-                                <Section title="Taste Tests: how well Arbiter knows your taste" aside={<span className={`font-mono text-[11px] ${muted}`}>
+                                <Section title="Taste Tests: how well Arbitor knows your taste" aside={<span className={`font-mono text-[11px] ${muted}`}>
                                     {graded.length ? `${percentOf(graded.reduce((sum, value) => sum + value, 0) / graded.length)} mean agreement` : `${tasteTests.length} tests`}
                                 </span>}>
                                     {tasteTests.length ? <Table headings={["Run", "Project", "Agreement", "Coverage", "Calibration", "Rating", "Branch"]} rows={tasteTests.map((row) => ({

@@ -465,7 +465,7 @@ export class Orchestrator {
                 this.d.db.update(t.features).set({ status: "abandoned", updatedAt: new Date() }).where(eq(t.features.id, open.id)).run();
                 this.lastPrompt = this.feature.idea;
                 this.feature = null;
-                this.showIdea({ saveError: "That run was started by an older version of Arbiter, which ran this flow on a separate path. Start it again: every flow now runs, records and replays the same way." });
+                this.showIdea({ saveError: "That run was started by an older version of Arbitor, which ran this flow on a separate path. Start it again: every flow now runs, records and replays the same way." });
                 return;
             }
             if (open.status === "paused") {
@@ -1050,7 +1050,7 @@ export class Orchestrator {
         const dir = await this.d.pickProject();
         if (!dir) return undefined;
         if (!(await gitOps.isRepo(dir))) {
-            this.fail(`${dir} isn't a git repository. Arbiter works in git worktrees, so the project needs \`git init\` and one commit first.`);
+            this.fail(`${dir} isn't a git repository. Arbitor works in git worktrees, so the project needs \`git init\` and one commit first.`);
             return undefined;
         }
         const repo = await gitOps.git(dir, ["rev-parse", "--show-toplevel"]);

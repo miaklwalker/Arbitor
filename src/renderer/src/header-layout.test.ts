@@ -625,7 +625,7 @@ describe("two-tier header in App.tsx", () => {
         expect(hostIndex).toBeGreaterThan(headerIndex);
     });
 
-    it("places the unconditional brand with logo svg and Arbiter text first in the top tier", () => {
+    it("places the unconditional brand with logo svg and Arbitor text first in the top tier", () => {
         const source = parseAppSource();
         const { topTier } = findHeaderAndTiers(source);
         const [brand] = nonEmptyChildren(topTier);
@@ -650,7 +650,7 @@ describe("two-tier header in App.tsx", () => {
                     cur = cur.parent;
                 }
             }
-            if ((ts.isJsxText(node) || ts.isStringLiteral(node)) && node.text.trim() === "Arbiter") {
+            if ((ts.isJsxText(node) || ts.isStringLiteral(node)) && node.text.trim() === "Arbitor") {
                 brandContent.push("name");
             }
         });

@@ -345,7 +345,7 @@ export class AgentRuntime {
             title: stray.length ? `Write outside this task's files: ${stray.join(", ")}` : command ? `Run: ${command}` : `${toolName}${target ? ` ${target}` : ""}`,
             ...(stray.length ? { detail: `The task reserved ${call.writeScope?.patterns.join(", ") || "no files"}.` } : command && target ? { detail: target } : {}),
         });
-        return allow ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "Declined in Arbiter. Continue without it." };
+        return allow ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "Declined in Arbitor. Continue without it." };
     }
 
     private async decideAcp(request: AcpPermissionRequest, call: AgentCall<z.ZodType | undefined>, model: ModelInfo): Promise<AcpPermissionOutcome> {
