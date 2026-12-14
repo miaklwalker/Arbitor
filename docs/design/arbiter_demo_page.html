@@ -1,0 +1,998 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arbitor · A team of agents, not a chat window</title>
+<meta name="description" content="Describe a job in plain words. Several AI models work on it, you pick the best result, and the app learns your taste.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#0d0e12;--card:#15161c;--ink:#f3f4f8;--mute:#9095a3;--faint:#5d6170;--line:rgba(255,255,255,.1);--ok:#6ee7a8;--hh:104px;--mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:calc(var(--hh) + 8px)}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip;-webkit-font-smoothing:antialiased;
+ background-image:radial-gradient(rgba(255,255,255,.07) 1px,transparent 1px);background-size:24px 24px}
+a{color:inherit}
+button{font:inherit;color:inherit;cursor:pointer}
+:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+h1,h2,h3{line-height:1.05;margin:0;font-weight:600;letter-spacing:-.02em}
+h2{font-size:clamp(30px,4vw,46px)}
+p{margin:0}
+.mute{color:var(--mute)}
+.mono{font-family:var(--mono)}
+.logo{display:inline-flex;align-items:center;gap:10px;font-weight:600;letter-spacing:.14em;text-decoration:none}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 20px;border-radius:999px;background:var(--ink);color:var(--bg);font-weight:500;text-decoration:none;border:0}
+.ghost{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 18px;border-radius:999px;border:1px solid var(--line);background:transparent;text-decoration:none}
+.ghost:hover{border-color:var(--mute)}
+
+/* header: before and after */
+/* header: hidden until its run, then rebuilt step by step, then kept */
+#hdr{position:fixed;inset:0 0 auto;z-index:30;background:rgba(13,14,18,.86);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+#hdr[data-s=none]{background:none;border-color:transparent;backdrop-filter:none;-webkit-backdrop-filter:none}
+#hdr>div{animation:in .45s ease both}
+.hf{max-width:1240px;margin:auto;padding:18px max(16px,4vw);opacity:.7}
+.hc{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:10px 16px;font-size:13px}
+#hdr[data-s=clutter] .hc{justify-content:center;text-align:center}
+.hc span{color:var(--mute)}
+.hc .b{border:1px solid var(--line);border-radius:6px;padding:3px 8px;color:var(--ink)}
+.hc .logo{color:var(--ink);margin-right:10px}
+.hn{max-width:1240px;margin:auto;padding:0 max(16px,4vw)}
+.t1{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 0 8px}
+.t1 div{display:flex;gap:10px;align-items:center}
+.t2{display:flex;gap:22px;overflow-x:auto;padding:0 0 10px;font-size:14px;scrollbar-width:none}
+.t2 a{color:var(--mute);text-decoration:none;flex:none;padding:4px 0}
+.t2 a:hover{color:var(--ink)}
+@keyframes in{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}
+@media(max-width:600px){.t1 .ghost{display:none}}
+
+/* chapter rail: built one argument at a time, then kept */
+#rail{position:fixed;right:max(10px,1.5vw);top:50%;transform:translateY(-50%);z-index:25;display:none;flex-direction:column;gap:6px;pointer-events:none}
+body[data-rail="1"] #rail,body[data-rail="2"] #rail,body[data-rail="3"] #rail,body[data-rail="4"] #rail{display:flex;animation:in .6s ease both}
+body[data-rail="4"] #rail{pointer-events:auto}
+#rail a{display:flex;align-items:center;justify-content:flex-end;gap:10px;min-height:28px;text-decoration:none;font-size:13px;color:var(--mute)}
+#rail a i{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none;transition:.3s}
+body[data-rail="3"] #rail a.on,body[data-rail="4"] #rail a.on{color:var(--ink)}
+body[data-rail="3"] #rail a.on i,body[data-rail="4"] #rail a.on i{background:var(--ink);box-shadow:0 0 10px rgba(255,255,255,.6)}
+#rail a span{opacity:0;transition:opacity .3s}
+body[data-rail="2"] #rail a span,body[data-rail="3"] #rail a span,body[data-rail="4"] #rail:hover a span,body[data-rail="4"] #rail a.on span{opacity:1}
+@media(max-width:900px){#rail a span{display:none}}
+
+main{padding-top:var(--hh)}
+
+/* scroll beats */
+.beat{height:280vh;position:relative}
+.stick{position:sticky;top:var(--hh);height:calc(100svh - var(--hh));max-width:1240px;margin:auto;padding:clamp(16px,3vw,40px) max(16px,4vw);display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:clamp(20px,4vw,64px);align-items:center}
+.tg{display:flex;flex-direction:column;gap:18px}
+.lead{font-size:clamp(16px,1.4vw,18px);color:var(--mute);max-width:56ch}
+.hint{font-size:14px;color:var(--mute);transition:opacity .3s}
+.hint.off{opacity:0}
+.eyebrow{font:500 13px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
+
+/* hero copy */
+#hl{font-size:clamp(34px,5.4vw,60px);max-width:16ch}
+#sub{font-size:clamp(17px,1.6vw,20px);color:var(--mute);max-width:46ch}
+#was{font-size:14px;color:var(--faint);min-height:1.5em}
+#was s{color:var(--mute)}
+.swap{animation:swap .55s ease both}
+@keyframes swap{from{opacity:0;filter:blur(6px);transform:translateY(6px)}to{opacity:1;filter:none;transform:none}}
+
+/* run panel */
+.run{background:linear-gradient(var(--card),#111217);border:1px solid var(--line);border-radius:18px;padding:16px;display:flex;flex-direction:column;gap:12px;box-shadow:0 24px 64px -20px rgba(0,0,0,.6)}
+.rq{display:flex;flex-direction:column;gap:2px}
+.rq span{font-size:13px;color:var(--mute)}
+.rq p{font-size:16px;font-weight:500}
+.run canvas{width:100%;height:clamp(120px,24vh,210px);display:block}
+.log{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:7px;min-height:7.6em;font-size:14px}
+.log li{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:10px;animation:in .35s ease both}
+.log b{font:500 13px var(--mono);color:var(--mute)}
+.log li:last-child span::after{content:"▍";margin-left:3px;opacity:.6;animation:blink 1s steps(2) infinite}
+.done .log li:last-child span::after{content:none}
+@keyframes blink{50%{opacity:0}}
+.st{display:flex;justify-content:space-between;gap:10px;font:13px var(--mono);color:var(--mute)}
+.st b{font-weight:500;color:var(--ink)}
+.done .st b{color:var(--ok)}
+.bar{height:2px;background:var(--line);border-radius:2px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--ink)}
+
+/* header sketches */
+.sk{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.sk div{border:1px solid var(--line);border-radius:12px;padding:10px;display:flex;flex-direction:column;gap:8px;font-size:13px;color:var(--mute);opacity:.35;transition:.4s}
+.sk.show div{opacity:1}
+.sk div.pick{border-color:var(--ink);color:var(--ink);box-shadow:0 0 0 1px var(--ink)}
+.sk u{display:block;height:34px;border-radius:6px;background:rgba(255,255,255,.04);position:relative;text-decoration:none}
+.sk u::before,.sk u::after{content:"";position:absolute;background:rgba(255,255,255,.35);border-radius:2px}
+.s1 u::before{left:6px;top:7px;width:30%;height:5px}.s1 u::after{left:6px;bottom:7px;width:75%;height:3px;background:rgba(255,255,255,.18)}
+.s2 u::before{left:6px;top:14px;width:30%;height:5px}.s2 u::after{right:6px;top:11px;width:12px;height:11px}
+.s3 u::before{left:20%;top:10px;width:60%;height:13px;background:rgba(255,255,255,.14)}.s3 u::after{left:6px;top:14px;width:8px;height:5px}
+.up{font-size:17px;opacity:0;transition:opacity .4s}
+.up.on{opacity:1}
+
+/* how it works */
+#feat{position:relative}
+.wall{font-size:clamp(15px,1.3vw,17px);color:var(--mute);max-width:62ch;transition:opacity .4s}
+.wall mark{background:none;color:inherit;transition:.4s}
+#feat.f0 .wall mark{background:rgba(255,255,255,.14);color:var(--ink);border-radius:3px}
+.steps{display:none;gap:12px}
+.steps div{display:flex;flex-direction:column;gap:6px;animation:in .45s ease both;border:1px solid transparent;border-radius:14px;transition:.4s}
+.steps h3{font-size:19px;letter-spacing:-.01em;display:none}
+.steps p{color:var(--mute);font-size:15px}
+#feat.f1 .wall,#feat.f2 .wall,#feat.f3 .wall{display:none}
+#feat.f1 .steps,#feat.f2 .steps{display:grid;max-width:56ch}
+#feat.f2 .steps h3,#feat.f3 .steps h3{display:block}
+#feat.f3 .steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+#feat.f3 .steps div{border-color:var(--line);padding:16px;background:var(--card)}
+
+/* FAQ that the adapting workflow writes */
+#faq{display:grid;gap:10px;max-width:60ch}
+#faq .empty{color:var(--faint);font-size:15px;border:1px dashed var(--line);border-radius:12px;padding:14px}
+#faq .q{animation:in .4s ease both}
+#faq .q b{display:block;font-weight:600;margin-bottom:2px}
+#faq .q p{color:var(--mute);font-size:15px}
+#faq ins{text-decoration:none;color:var(--ok)}
+#faq.done .q{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:var(--card)}
+.wf{display:flex;flex-wrap:wrap;gap:6px;font:13px var(--mono);color:var(--mute)}
+#workflow{height:600vh}
+/* suggestion shown after a run, in place of the log */
+.lw{position:relative}
+.sug{position:absolute;inset:0;display:flex;flex-direction:column;gap:8px;justify-content:center;border:1px solid var(--mute);border-radius:12px;padding:12px 14px;background:var(--card);opacity:0;visibility:hidden;transform:translateY(6px);transition:opacity .3s,transform .3s,visibility .3s}
+.sug.on{opacity:1;visibility:visible;transform:none}
+.lw.s .log{opacity:0;transition:opacity .2s}
+.sug small{font:500 12px var(--mono);color:var(--mute);display:flex;align-items:center;gap:6px}
+.sug small::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.sug p{font-size:14px;color:var(--mute)}
+.sug p b{color:var(--ink);font-weight:500}
+.sug i{align-self:flex-start;font:500 13px var(--mono);font-style:normal;border:1px solid var(--ink);border-radius:999px;padding:3px 12px;color:var(--ink);transition:.3s}
+.sug.ok i{border-color:var(--ok);color:var(--ok)}
+.wf span{border:1px solid var(--line);border-radius:999px;padding:2px 10px}
+.wf span:last-child{color:var(--ink);border-color:var(--mute)}
+
+/* debate */
+.deb{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.deb h3{font-size:15px;font-weight:500;color:var(--mute);margin-bottom:8px;letter-spacing:0}
+.bub{border:1px solid var(--line);border-radius:14px;padding:12px 14px;font-size:15px;margin-bottom:10px;background:var(--card);display:none}
+.bub.on{display:block;animation:in .4s ease both}
+.ver{border:1px solid var(--ink);border-radius:14px;padding:14px 16px;display:none;gap:4px;flex-direction:column}
+.ver.on{display:flex;animation:in .4s ease both}
+.ver b{font-weight:600}
+
+/* taste routes */
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:999px;padding:3px;align-self:flex-start}
+.seg button{min-height:36px;padding:0 14px;border:0;border-radius:999px;background:none;color:var(--mute);font-size:14px}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+#map{display:grid;gap:8px;max-width:60ch}
+#map .empty{color:var(--faint);font-size:15px;border:1px dashed var(--line);border-radius:12px;padding:14px}
+#map.done{border:1px solid var(--line);border-radius:14px;padding:14px 16px;background:var(--card);animation:in .4s ease both}
+#map h3{font-size:17px;letter-spacing:-.01em}
+#map p{font-size:13px;color:var(--mute)}
+.rt{display:grid;grid-template-columns:6.5em minmax(0,1fr) 3em;gap:4px 10px;align-items:baseline;font-size:14px}
+.rt b{font-weight:500}
+.rt span{color:var(--mute)}
+.rt em{font:13px var(--mono);color:var(--mute);font-style:normal;text-align:right}
+.rt i{grid-column:1/-1;height:3px;border-radius:2px;background:linear-gradient(90deg,var(--ink) var(--w),var(--line) var(--w))}
+
+/* still not convinced */
+.why{list-style:none;padding:0;margin:28px 0 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.why li{border:1px solid var(--line);border-radius:14px;padding:16px 18px;background:var(--card);display:flex;flex-direction:column;gap:6px}
+.why b{font-size:17px;font-weight:600;letter-spacing:-.01em}
+.why span{color:var(--mute);font-size:15px}
+@media(max-width:700px){.why{grid-template-columns:minmax(0,1fr)}}
+
+/* plain sections */
+.band{max-width:1240px;margin:auto;padding:clamp(56px,9vw,120px) max(16px,4vw)}
+.reqs{list-style:none;padding:0;margin:28px 0 0;display:grid;gap:10px}
+.reqs li{display:grid;grid-template-columns:7em minmax(0,1fr) auto;gap:16px;align-items:baseline;border-top:1px solid var(--line);padding-top:12px}
+.reqs time{font:13px var(--mono);color:var(--mute)}
+.reqs a{font:14px var(--mono);white-space:nowrap}
+@media(max-width:600px){.reqs li{grid-template-columns:minmax(0,1fr)}}
+
+/* arena */
+.arena{margin-top:28px;border:1px solid var(--line);border-radius:20px;padding:clamp(14px,2vw,22px);background:rgba(21,22,28,.7)}
+.ah{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px}
+#rounds{display:flex;gap:6px;flex-wrap:wrap}
+#rounds button{min-height:36px;padding:0 14px;border-radius:999px;border:1px solid var(--line);background:none;font-size:14px}
+#rounds button.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#why{font-size:14px;color:var(--mute);margin-bottom:14px}
+.pr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.pc{border:1px solid var(--line);border-radius:14px;padding:14px;display:flex;flex-direction:column;gap:10px;background:var(--bg);animation:in .4s ease both}
+.pc.picked{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}
+.pc header{display:flex;justify-content:space-between;gap:8px;font-size:15px;font-weight:500}
+.pc header span{font:13px var(--mono);color:var(--mute);font-weight:400}
+.pc>p{font-size:14px;color:var(--mute)}
+.thumb{border-radius:10px;overflow:hidden;height:150px;border:1px solid var(--line);font-size:6.5px;pointer-events:none}
+.pc .row{display:flex;gap:8px;margin-top:auto}
+.pc .row button{flex:1;min-height:44px;border-radius:10px;border:1px solid var(--line);background:none;font-size:14px}
+.pc .row button:hover{border-color:var(--mute)}
+.pc .row .pk{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#taste{margin-top:22px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px;align-items:start}
+#taste h3{font-size:19px;margin-bottom:10px;letter-spacing:-.01em}
+.tl{display:grid;gap:8px}
+.tr{display:grid;grid-template-columns:9em minmax(0,1fr) 2.5em;gap:10px;align-items:center;font-size:14px}
+.tr i{display:block;height:6px;border-radius:3px;background:var(--ink)}
+.tr.neg i{background:var(--faint)}
+.tr em{font:13px var(--mono);color:var(--mute);font-style:normal;text-align:right}
+#note{font-size:15px;min-height:1.5em}
+
+/* closing section designs (em-based so thumbnails can shrink them) */
+.cta{font-size:16px;padding:4em max(1em,4vw);display:flex;flex-direction:column;gap:1.2em;min-height:100%;background:var(--bg)}
+.cta h3{font-size:3em;max-width:16ch}
+.cta p{font-size:1.1em;color:var(--mute);max-width:44ch}
+.cta .acts{display:flex;flex-wrap:wrap;gap:.75em}
+.cta .a1,.cta .a2{display:inline-flex;align-items:center;min-height:2.75em;padding:0 1.25em;border-radius:999px;text-decoration:none;font-size:1em}
+.cta .a1{background:var(--ink);color:var(--bg);font-weight:500}
+.cta .a2{border:1px solid var(--line)}
+.cta .pf{font:1em var(--mono);color:var(--ok)}
+.c-billboard{background:var(--ink);color:var(--bg)}
+.c-billboard h3{font-size:4.6em;letter-spacing:-.04em;max-width:12ch}
+.c-billboard p{color:#3b3e48}
+.c-billboard .a1{background:var(--bg);color:var(--ink)}
+.c-billboard .a2{border-color:rgba(0,0,0,.25)}
+.c-billboard .pf{color:#0f7a45}
+.c-receipts ul{list-style:none;margin:0;padding:0;font:1em var(--mono);display:grid;gap:.5em}
+.c-receipts li::before{content:"✓ ";color:var(--ok)}
+.c-split .two{display:grid;grid-template-columns:1fr 1fr;gap:1.5em}
+.c-split .two div{border-top:1px solid var(--line);padding-top:1em}
+.c-split b{display:block;font-size:1.2em;margin-bottom:.3em}
+.c-ticker .tk{overflow:hidden;white-space:nowrap;border-block:1px solid var(--line);padding:.8em 0;font:1.1em var(--mono);color:var(--mute)}
+.c-ticker .tk span{display:inline-block;animation:tick 30s linear infinite}
+@keyframes tick{to{transform:translateX(-50%)}}
+.c-card{align-items:center;text-align:center;justify-content:center}
+.c-card .box{border:1px solid var(--line);border-radius:1.5em;padding:3em 2em;background:radial-gradient(circle at 50% 0,rgba(255,255,255,.1),transparent 70%),var(--card);display:flex;flex-direction:column;gap:1.2em;align-items:center;max-width:40em}
+.cta.m-bolder h3{font-size:4.2em}
+.c-billboard.m-bolder h3{font-size:5.8em}
+.cta.m-fewer p:not(.pf){display:none}
+.cta.m-calmer h3{font-weight:400}
+.cta.m-calmer .a1{background:transparent;color:inherit;border:1px solid currentColor}
+#end .cta{min-height:70vh;justify-content:center;padding-inline:max(16px,8vw)}
+#endnote{max-width:1240px;margin:auto;padding:14px max(16px,4vw) 0;font-size:14px;color:var(--mute)}
+
+footer{border-top:1px solid var(--line);max-width:1240px;margin:auto;padding:32px max(16px,4vw) 48px;display:flex;flex-wrap:wrap;gap:16px 40px;justify-content:space-between;font-size:14px;color:var(--mute)}
+footer p{max-width:60ch}
+
+@media(max-width:860px){
+ .beat{height:300vh}
+ .stick{grid-template-columns:minmax(0,1fr);align-content:center;gap:16px;padding-block:12px}
+ .run{padding:12px;gap:8px}
+ .run canvas{height:110px}
+ .log{min-height:4.8em;font-size:13px}
+ .log li:nth-last-child(n+4){display:none}
+ .lead{display:none}
+ .pr{grid-template-columns:minmax(0,1fr)}
+ #taste{grid-template-columns:minmax(0,1fr)}
+ #feat.f3 .steps{grid-template-columns:minmax(0,1fr);gap:8px}
+ #feat.f3 .steps div{padding:12px}
+ #faq .q p{font-size:14px}
+ .sk div{font-size:12px}
+}
+@media(max-width:600px){.cta h3{font-size:2.3em}.c-billboard h3{font-size:3em}.cta.m-bolder h3{font-size:2.9em}.c-split .two{grid-template-columns:1fr}}
+
+/* reduced motion: no pinning, every run shown finished */
+.rm .beat,.rm #workflow{height:auto}
+.rm .stick{position:static;height:auto;padding-block:56px}
+.rm *,.rm *::before,.rm *::after{animation:none!important;transition:none!important}
+</style>
+</head>
+<body>
+
+<header id="hdr" data-s="none"></header>
+
+<nav id="rail" aria-label="Chapters"></nav>
+
+<main id="top">
+
+<section class="beat" id="copy" data-f="0">
+  <div class="stick">
+    <div class="tg">
+      <p class="eyebrow">Arbitor, your arbiter of taste</p>
+      <p class="hint" id="hint0">This page gets rebuilt by agents as you scroll. Scroll to start the first run.</p>
+      <h1 id="hl">Arbitor is an AI-powered agentic workflow orchestration platform.</h1>
+      <p id="sub">Leverage multiple LLMs to streamline your processes and boost productivity.</p>
+      <p id="was"></p>
+    </div>
+    <div class="run" id="run-0"></div>
+  </div>
+</section>
+
+<section class="beat" id="header" data-f="1">
+  <div class="stick">
+    <div class="tg">
+      <h2>The header just got crowded.</h2>
+      <p class="lead">Sixteen links, three buttons, nothing on the left. Three models each designed a fix, one got picked, and a separate agent wrote the tests before checking the build.</p>
+      <div class="sk" id="sk">
+        <div class="s1"><u></u>Two tiers</div>
+        <div class="s2"><u></u>Collapsed menu</div>
+        <div class="s3"><u></u>Command bar</div>
+      </div>
+      <p class="up" id="up">↑ Look up. The header on this page just changed, and it stays that way.</p>
+    </div>
+    <div class="run" id="run-1"></div>
+  </div>
+</section>
+
+<section class="beat" id="features" data-f="2">
+  <div class="stick">
+    <div class="tg">
+      <h2>How it works</h2>
+      <div id="feat">
+        <p class="wall">Arbitor is a workflow builder in which you <mark>describe a job in plain words</mark> and it builds a workflow of stages, each handled by one or more AI agents running on models from subscriptions you already have, and at certain stages <mark>several models each produce options</mark> which are then <mark>shown to you side by side</mark> in what we call the Design Arena so that you can pick the one you like, and every time you pick, reject or ask for more like something, Arbitor records it and uses it to <mark>learn your taste</mark>, so the next run starts closer to what you want.</p>
+        <div class="steps">
+          <div><h3>Describe the job</h3><p>Say what you want in plain words. Arbitor turns it into stages.</p></div>
+          <div><h3>Watch them compete</h3><p>Several models take each stage. Their best attempts land side by side.</p></div>
+          <div><h3>Pick, and it learns</h3><p>Every pick, pass and "more like this" teaches Arbitor your taste.</p></div>
+        </div>
+      </div>
+    </div>
+    <div class="run" id="run-2"></div>
+  </div>
+</section>
+
+<section class="beat" id="workflow" data-f="3">
+  <div class="stick">
+    <div class="tg">
+      <h2>The workflow bends to the job.</h2>
+      <p class="lead">Arbitor starts with the simplest flow that could work. After each run it suggests at most one change, and once you accept, the new stage slides into place for the next run.</p>
+      <div id="faq"></div>
+    </div>
+    <div class="run" id="run-3"></div>
+  </div>
+</section>
+
+<section class="beat" id="debate" data-f="4">
+  <div class="stick">
+    <div class="tg">
+      <h2>Two agents, opposite goals.</h2>
+      <p class="lead">One chat gives you one opinion. Here one agent argues for an idea, another argues against it, and each has to answer the other. When they finish, the verdict changes the page.</p>
+      <div class="deb">
+        <div><h3>For · Opus</h3>
+          <p class="bub" id="b0">Take over the scroll and move one chapter at a time, so visitors always know where they are.</p>
+          <p class="bub" id="b2">Then light up the chapter they're in, so each change is easy to follow.</p>
+        </div>
+        <div><h3>Against · Gemini</h3>
+          <p class="bub" id="b1">Dots alone mean nothing to a screen reader or a first-time visitor. Name each chapter.</p>
+          <p class="bub" id="b3">Fine, but never take over scroll speed. Let people jump with a click instead.</p>
+        </div>
+      </div>
+      <div class="ver" id="ver"><b>Verdict</b><span>Keep normal scrolling, pin each section, and give visitors a named rail they can click.</span></div>
+    </div>
+    <div class="run" id="run-4"></div>
+  </div>
+</section>
+
+<section class="beat" id="brain" data-f="5">
+  <div class="stick">
+    <div class="tg">
+      <h2>The paths you pick get stronger.</h2>
+      <p class="lead">Arbitor's canvas works like a neural network. Every pick makes the path behind it thicker and brighter, so the next job goes to the model and prompt style you keep choosing. It works with one subscription or several.</p>
+      <div class="seg" role="group" aria-label="Show it with"><button type="button" data-m="multi" aria-pressed="true">Several providers</button><button type="button" data-m="one" aria-pressed="false">One subscription</button></div>
+      <div id="map"></div>
+    </div>
+    <div class="run" id="run-5"></div>
+  </div>
+</section>
+
+<section class="band" id="itself">
+  <h2>It builds itself, too.</h2>
+  <p class="lead" style="margin-top:16px;display:block">The runs above are staged for this page. The app is real: as of December 12, 2026, its built-in agent had made 178 of the 235 commits in its own repository. A few of the requests behind them, as typed:</p>
+  <ul class="reqs" id="reqs"></ul>
+</section>
+
+<section class="band" id="convinced" style="padding-top:0">
+  <h2>Still not convinced?</h2>
+  <ul class="why">
+    <li><b>Every run starts fresh.</b><span>Each agent is a standalone agent with only the context its step needs. No tokens go to re-sending a chat that's months old.</span></li>
+    <li><b>Work one chat can't do.</b><span>Agents argue opposite sides, compete in the arena and check each other's work before anything reaches you.</span></li>
+    <li><b>It learns your taste.</b><span>Your picks tune the prompts, the routes and the shape of the flow, so results get closer to what you want.</span></li>
+    <li><b>Use what you already pay for.</b><span>It runs on agent subscriptions you already have. One is enough, and if you have several it learns where you like each one's work.</span></li>
+  </ul>
+</section>
+
+<section class="band" id="arena" style="padding-top:0">
+  <h2>Your turn: design the ending.</h2>
+  <p class="lead" style="margin-top:16px;display:block">Three models each sent a design for the last section of this page, and Arbitor lays them out side by side. Pick one, ask for more like it, or send them all back. Every round stays in the history, and every choice teaches Arbitor a little about your taste.</p>
+  <div class="arena">
+    <div class="ah"><div id="rounds" role="group" aria-label="Rounds"></div><button class="ghost" id="none">None of these</button></div>
+    <p id="why"></p>
+    <div class="pr" id="protos"></div>
+  </div>
+  <div id="taste">
+    <div><h3>What Arbitor learned from you</h3><div class="tl" id="tl"></div></div>
+    <div><p id="note"></p><p class="mute" style="font-size:14px;margin-top:8px">Staged in your browser. Nothing you pick is sent anywhere.</p></div>
+  </div>
+</section>
+
+<section id="end"></section>
+<p id="endnote"></p>
+
+</main>
+
+<footer>
+  <div><span class="logo">ARBITOR</span><p>Your arbiter of taste.</p></div>
+  <p>Every run on this page is a staged replay that plays in your browser as you scroll. No AI calls, and nothing is sent anywhere. The example flows show the kind of work Arbitor is built for. The commits under "It builds itself, too" are real.</p>
+</footer>
+
+<script>
+{
+const R = matchMedia('(prefers-reduced-motion: reduce)').matches;
+if (R) document.documentElement.classList.add('rm');
+const $ = s => document.querySelector(s);
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const REPO = 'https://github.com/miaklwalker/Arbiter';
+const B = document.body;
+
+const swapText = (el, txt) => {
+  if (el.textContent === txt) return;
+  el.textContent = txt;
+  el.classList.remove('swap'); void el.offsetWidth; el.classList.add('swap');
+};
+
+/* ---------- header (crowded again each time its card runs) and rail (kept once built) ---------- */
+const LOGO = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="2.2" cy="8" r="1.7"/><circle cx="6.2" cy="4.2" r="1.4" opacity=".72"/><circle cx="6.2" cy="11.8" r="1.4" opacity=".42"/><circle cx="10.4" cy="3.2" r="1.4" opacity=".72"/><circle cx="10.4" cy="8" r="1.4" opacity=".88"/><circle cx="10.4" cy="12.8" r="1.4" opacity=".42"/><circle cx="14" cy="8" r="1.7"/></svg>ARBITOR';
+const chapters = [['copy','Copy'],['header','Header'],['features','How it works'],['workflow','Workflow'],['debate','Debate'],['brain','Taste'],['itself','Self-built'],['convinced','Why Arbitor'],['arena','Your turn']];
+const span = a => a.map(t => `<span>${t}</span>`).join('');
+const HDR = {
+  clutter: `<div class="hc"><span class="logo">${LOGO}</span>${span(['Home','Product','Features','Flows','Arena','Taste','Models','Pricing','Docs','Blog','Changelog','Community','Source'])}<span class="b">Sign in</span><span class="b">Book a demo</span></div>`,
+  two: `<div class="hn"><div class="t1"><a class="logo" href="#top">${LOGO}</a><div><a class="btn" href="${REPO}">See the source</a></div></div><nav class="t2" aria-label="Sections">${chapters.map(([id, t]) => `<a href="#${id}">${t}</a>`).join('')}</nav></div>`
+};
+const hdr = $('#hdr');
+let railKept = false;
+const setHdr = s => {
+  if (hdr.dataset.s === s) return;
+  hdr.dataset.s = s; hdr.innerHTML = HDR[s];
+};
+const setRail = n => {
+  if (railKept) n = 4;
+  B.dataset.rail = n ? String(n) : '';
+};
+
+/* ---------- the staged runs ---------- */
+const HL = [
+  ['Arbitor is an AI-powered agentic workflow orchestration platform.', 'Leverage multiple LLMs to streamline your processes and boost productivity.'],
+  ['An agentic workflow builder that runs many models and learns your taste.', 'Arbitor runs several models on the same job and shows you their work.'],
+  ['Run many models on one job. Arbitor learns what you like.', 'Arbitor runs several models on the same job and shows you their work.'],
+  ['Give the job to a team of agents, not one chat window.', 'Arbitor runs several models on the same job and shows you their work.'],
+  ['A team of agents, not a chat window.', 'Describe the job. Arbitor puts several models on it, shows you their best attempts side by side, and learns your taste from every pick.']
+];
+
+const FAQ = [
+  [['What is Arbitor?', 'An agentic orchestration layer that routes tasks across heterogeneous LLM backends over ACP.'],
+   ['Which models does it support?', 'Every model from every provider.'],
+   ['Do I have to manage the agents?', 'No. The orchestrator owns every agent process and checkpoints each handoff.']],
+  [['What is Arbitor?', 'An agentic orchestration layer that routes tasks across heterogeneous LLM backends over ACP.'],
+   ['Which models does it support?', '<s>Every model from every provider.</s> <ins>It runs on agent subscriptions you already have: Claude Code, Antigravity, OpenAI and Meta Muse.</ins>'],
+   ['Do I have to manage the agents?', 'No. The orchestrator owns every agent process and checkpoints each handoff.']],
+  [['What is Arbitor?', 'An app that gives one job to several AI agents, shows you what each came up with, and learns which results you like.'],
+   ['Which AI models does it use?', 'It runs on agent subscriptions you may already have: Claude Code, Antigravity, OpenAI and Meta Muse.'],
+   ['Do I have to babysit the agents?', 'No. Arbitor starts them, passes work between them, and only stops to ask you a decision.']]
+];
+const setFaq = i => {
+  const el = $('#faq');
+  el.classList.toggle('done', i >= 0);
+  if (i < 0) { el.innerHTML = '<p class="empty">No FAQ on this page yet.</p>'; return; }
+  el.innerHTML = FAQ[i].map(([q, a]) => `<div class="q"><b>${q}</b><p>${a}</p></div>`).join('');
+};
+
+
+/* ---------- taste routes: picks make paths thicker (run 5) ---------- */
+// Illustrative pick history. Design leans to Claude and Gemini; one-subscription mode learns between models and prompt styles inside a single provider.
+const NET = {
+  multi: { jobs: ['Design', 'Copy', 'Code', 'Research'], models: ['Claude', 'Gemini', 'OpenAI', 'Meta Muse'],
+    pref: { Design: [[.5,.42,.08,0],[.7,0,.3]], Copy: [[.7,.15,.15,0],[0,.6,.4]], Code: [[.45,.1,.45,0],[.8,.2,0]], Research: [[.1,.55,0,.35],[.5,.5,0]] } },
+  one: { jobs: ['Design', 'Copy', 'Code', 'Research'], models: ['Opus', 'Sonnet', 'Haiku'],
+    pref: { Design: [[.8,.2,0],[.7,0,.3]], Copy: [[0,.7,.3],[0,.6,.4]], Code: [[.4,.6,0],[.8,.2,0]], Research: [[.7,.3,0],[.5,.5,0]] } }
+};
+const PROMPTS = ['Detailed brief', 'Short ask', 'Examples first'];
+const JOBS_ORDER = 'DCRDKDCDRKDCKDRCDKDCRDKCDRKDCD';  // 30 picks: D design, C copy, K code, R research
+const pickList = mode => {
+  const M = NET[mode], J = { D: 'Design', C: 'Copy', K: 'Code', R: 'Research' };
+  // smooth weighted round-robin, so each job's picks follow its preferences without randomness
+  const acc = {};
+  const next = (key, ws) => { const a = acc[key] || (acc[key] = ws.map(() => 0)); ws.forEach((x, k) => a[k] += x); const k = a.indexOf(Math.max(...a)); a[k] -= 1; return k; };
+  return [...JOBS_ORDER].map((c, i) => {
+    const job = J[c], [mw, pw] = M.pref[job];
+    return { t: .04 + .76 * i / (JOBS_ORDER.length - 1), j: M.jobs.indexOf(job), m: next(job + 'm', mw), p: next(job + 'p', pw) };
+  });
+};
+let netMode = 'multi';
+const netLog = mode => {
+  const M = NET[mode];
+  return pickList(mode).map((k, i) => [k.t, 'Pick ' + (i + 1), `${M.jobs[k.j]}: ${M.models[k.m]}, ${PROMPTS[k.p].toLowerCase()}`])
+    .concat([[.86, 'Ship', 'Saved your routes to this page.']]);
+};
+const routes = mode => {  // strongest model (and runner-up) and prompt per job, from the full history
+  const M = NET[mode], P = pickList(mode);
+  return M.jobs.map((job, j) => {
+    const mine = P.filter(k => k.j === j), cm = M.models.map((_, m) => mine.filter(k => k.m === m).length), cp = PROMPTS.map((_, p) => mine.filter(k => k.p === p).length);
+    const ord = cm.map((n, m) => [n, m]).sort((a, b) => b[0] - a[0]).filter(([n]) => n > 0);
+    const top = ord.filter(([n], i) => i === 0 || n >= ord[0][0] * .7).map(([, m]) => M.models[m]);
+    const share = Math.round(100 * ord.slice(0, top.length).reduce((s, [n]) => s + n, 0) / mine.length);
+    return { job, to: top.join(', '), how: PROMPTS[cp.indexOf(Math.max(...cp))].toLowerCase(), share, n: mine.length };
+  });
+};
+const setMap = i => {
+  const el = $('#map');
+  el.classList.toggle('done', i >= 0);
+  if (i < 0) { el.innerHTML = '<p class="empty">No routes learned yet. Every job goes to your default model.</p>'; return; }
+  el.innerHTML = `<h3>Your routes</h3>` + routes(netMode).map(r => `<div class="rt"><b>${esc(r.job)}</b><span>${esc(r.to)} · ${esc(r.how)}</span><em>${r.share}%</em><i style="--w:${r.share}%"></i></div>`).join('') +
+    `<p>${netMode === 'one' ? 'Learned inside one subscription: which model and which prompt style. Bars show your share of picks.' : 'You choose which providers Arbitor can use. Bars show your share of picks for each kind of work.'}</p>`;
+};
+
+const drawNet = (f, t) => {
+  const c = f.cv, w = c.clientWidth, h = c.clientHeight, dpr = devicePixelRatio || 1;
+  if (!w || !h) return;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  const ctx = f.ctx; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+  if (R || f.d == null || Math.abs(f.pr - f.d) > .3) f.d = f.pr; else f.d += (f.pr - f.d) * .14;
+  const d = f.d, M = NET[netMode], P = pickList(netMode), cols = [M.jobs, M.models, PROMPTS];
+  const pos = (ci, k) => ({ x: w * [.1, .5, .9][ci], y: h * (.2 + .7 * (cols[ci].length === 1 ? .5 : k / (cols[ci].length - 1))) });
+  // weights: how many picks so far went through each edge, scaled by the busiest edge at the end
+  const E = new Map(), add = (key, v) => E.set(key, (E.get(key) || 0) + v);
+  P.forEach(k => { const v = clamp((d - k.t) / .02); if (v > 0) { add(`0:${k.j}:${k.m}`, v); add(`1:${k.m}:${k.p}`, v); } });
+  const fin = new Map(); P.forEach(k => { fin.set(`0:${k.j}:${k.m}`, (fin.get(`0:${k.j}:${k.m}`) || 0) + 1); fin.set(`1:${k.m}:${k.p}`, (fin.get(`1:${k.m}:${k.p}`) || 0) + 1); });
+  const max = Math.max(...fin.values());
+  const curve = (p0, p1) => { const mx = (p0.x + p1.x) / 2; ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.bezierCurveTo(mx, p0.y, mx, p1.y, p1.x, p1.y); };
+  for (let ci = 0; ci < 2; ci++) cols[ci].forEach((_, a) => cols[ci + 1].forEach((_, b) => {
+    const wt = (E.get(`${ci}:${a}:${b}`) || 0) / max, p0 = pos(ci, a), p1 = pos(ci + 1, b);
+    for (const [lw, al] of [[.8 + 10 * wt, .05 * wt], [.6 + 5 * wt, .1 * wt], [.5 + 2.2 * wt, .06 + .8 * wt]]) { curve(p0, p1); ctx.strokeStyle = `rgba(236,240,252,${al})`; ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.stroke(); }
+  }));
+  // the newest pick travels its path: job to model, then model to prompt
+  const last = [...P].reverse().find(k => d >= k.t && d < k.t + .03);
+  if (last) {
+    const u = ease(clamp((d - last.t) / .03)), seg = u < .5 ? 0 : 1, v = seg ? u * 2 - 1 : u * 2;
+    const p0 = seg ? pos(1, last.m) : pos(0, last.j), p1 = seg ? pos(2, last.p) : pos(1, last.m), mx = (p0.x + p1.x) / 2, s = 1 - v;
+    const x = s*s*s*p0.x + 3*s*s*v*mx + 3*s*v*v*mx + v*v*v*p1.x, y = s*s*s*p0.y + 3*s*s*v*p0.y + 3*s*v*v*p1.y + v*v*v*p1.y;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, 16); g.addColorStop(0, 'rgba(255,255,255,.8)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, 16, 0, 7); ctx.fill();
+  }
+  ctx.font = '400 11px "JetBrains Mono", monospace'; ctx.textAlign = 'center';
+  cols.forEach((col, ci) => col.forEach((lab, k) => {
+    const p = pos(ci, k), on = last && (ci === 0 ? last.j : ci === 1 ? last.m : last.p) === k;
+    let use = 0; E.forEach((v, key) => { const [c0, a, b] = key.split(':').map(Number); if ((c0 === ci && a === k) || (c0 === ci - 1 && b === k)) use += v; });
+    const r = 4 + Math.min(4, use / max * 1.6) + (on && !R ? 1.5 : 0);
+    if (use > 0) { const g = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, r * 2.6); g.addColorStop(0, `rgba(214,224,245,${on ? .4 : .18})`); g.addColorStop(1, 'rgba(214,224,245,0)'); ctx.fillStyle = g; ctx.beginPath(); ctx.arc(p.x, p.y, r * 2.6, 0, 7); ctx.fill(); }
+    ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 7); ctx.fillStyle = `rgba(214,224,245,${use > 0 ? .55 : .14})`; ctx.fill();
+    ctx.fillStyle = on ? 'rgba(243,244,248,.95)' : 'rgba(144,149,163,.8)'; ctx.fillText(lab, p.x, p.y - r - 6);
+  }));
+};
+
+const flows = [
+  { ask: 'Improve the hero copy. It reads like a brochure.',
+    vers: [{ stages: [{t:'Draft', n:['Opus','Sonnet','Gemini'], pick:1}, {t:'Tone', n:['Sonnet']}, {t:'Message', n:['Opus']}, {t:'Wording', n:['Gemini']}, {t:'Ship', n:['']}] }],
+    log: [[.01,'Draft','Three openings: what you see, what it does, who it is for.'],
+          [.17,'Arena','Picked the second draft. It says what Arbitor does.'],
+          [.22,'Tone','"AI-powered", "leverage" and "boost" sound like a brochure. Cut.'],
+          [.42,'Message','It never says why several agents beat one. Lead with the team.'],
+          [.62,'Wording','Eleven words down to seven. Name the thing visitors already use.'],
+          [.86,'Ship','Shipped to this page: headline and subline.']],
+    steps: [.86],
+    set(i) {
+      const v = HL[i < 0 ? 0 : 4];
+      swapText($('#hl'), v[0]); swapText($('#sub'), v[1]);
+      $('#was').innerHTML = i < 0 ? '' : 'Before this run: <s>' + esc(HL[0][0]) + '</s>';
+    }},
+  { ask: 'The header is cluttered. Put the logo on the left and split it into two tiers.',
+    vers: [{ stages: [{t:'Idea', n:['']}, {t:'Design', n:['Opus','Sonnet','Gemini'], pick:0}, {t:'Behavior', n:['Opus']}, {t:'Build & Test', n:['Sonnet · code','Opus · test']}, {t:'Verify', n:['Opus']}, {t:'Review', n:['']}] }],
+    log: [[.01,'Idea','Someone crammed every link into the header. Scope: fix it.'],
+          [.18,'Design','Three headers: two tiers, a collapsed menu, a command bar.'],
+          [.26,'Arena','Picked two tiers.'],
+          [.36,'Behavior','Only link to sections that exist. Cut the rest.'],
+          [.52,'Build','Split the header into a top bar and a link row.'],
+          [.58,'Test','Wrote 5 checks from the spec without seeing the code.'],
+          [.70,'Verify','5 of 5 pass. It fits on a 360px phone.'],
+          [.86,'Ship','Shipped. The header stays for the rest of the page.']],
+    steps: [.001,.18,.26,.86],
+    set(i) {
+      $('#sk').classList.toggle('show', i >= 1);
+      $('#sk .s1').classList.toggle('pick', i >= 2);
+      $('#up').classList.toggle('on', i >= 3);
+      setHdr(i >= 0 && i < 3 ? 'clutter' : 'two');
+    }},
+  { ask: 'This section is a wall of text. Make it easy to scan.',
+    vers: [{ stages: [{t:'Draft', n:['Opus','Gemini'], pick:1}, {t:'Edit', n:['Sonnet']}, {t:'Build', n:['Sonnet']}, {t:'Verify', n:['Opus']}, {t:'Ship', n:['']}] }],
+    log: [[.01,'Draft','Option one: cut the paragraph to 40 words.'],
+          [.08,'Draft','Option two: three steps, one line each.'],
+          [.19,'Arena','Picked option two.'],
+          [.24,'Edit','Found the key ideas inside one long sentence.'],
+          [.40,'Build','Split the sentence into three short paragraphs.'],
+          [.48,'Build','Gave each one a short heading.'],
+          [.56,'Build','Set them side by side. They stack on phones.'],
+          [.66,'Verify','Every idea from the paragraph made it into the steps.'],
+          [.86,'Ship','Shipped to this page: How it works.']],
+    steps: [.86],
+    set(i) {
+      $('#feat').className = i < 0 ? '' : 'f3';
+    }},
+  /* The evolving flow: three runs of the same request. After each run, one
+     suggestion; once accepted, the new stage is inserted (neighbours slide
+     apart, the node fades in, then wires to both sides). Drawn by drawEvo. */
+  { ask: 'Add an FAQ to this page.',
+    evo: {
+      stages: [{t:'Draft', n:'Sonnet', at:0}, {t:'Fact-check', n:'Opus · repo', at:.25}, {t:'Plain words', n:'Gemini', at:.60}, {t:'Ship', n:'', at:0}],
+      runs: [[.02,.18],[.35,.53],[.70,.94]],
+      sugs: [{show:.19, ok:.235, why:'Two answers make claims about Arbitor that nothing checked.', ask:'Add a Fact-check stage after Draft?', btn:'Add Fact-check'},
+             {show:.54, ok:.585, why:'Readers new to agents will trip on words like ACP and orchestration.', ask:'Add a Plain words pass before Ship?', btn:'Add Plain words'}]
+    },
+    log: [[.02,'Run 1','Simplest flow for a short page: one drafter, then ship.'],
+          [.08,'Draft','Wrote three questions and answers.'],
+          [.18,'Ship','Shipped the first FAQ to this page.'],
+          [.235,'You','Accepted: add a Fact-check stage.'],
+          [.35,'Run 2','Same request, new flow: Draft, Fact-check, Ship.'],
+          [.43,'Fact-check','"Every model from every provider" is wrong. Fixed it.'],
+          [.53,'Ship','Shipped the corrected FAQ.'],
+          [.585,'You','Accepted: add a Plain words pass.'],
+          [.70,'Run 3','Draft, Fact-check, Plain words, Ship.'],
+          [.82,'Plain words','Swapped "orchestration layer" and "ACP" for everyday words.'],
+          [.94,'Ship','Shipped the final FAQ.']],
+    steps: [.18,.53,.94],
+    set: setFaq },
+  { ask: 'How should visitors find their way around this page? Argue for and against scroll-jacking.',
+    vers: [{ stages: [{t:'Question', n:['']}, {t:'Research', n:['For · Opus','Against · Gemini']}, {t:'Rebut', n:['For','Against']}, {t:'Judge', n:['Sonnet']}, {t:'Ship', n:['']}] }],
+    log: [[.01,'Question','How should visitors find their way around?'],
+          [.20,'For','Argues for pinning one chapter at a time.'],
+          [.28,'Against','Argues that chapters need names for screen readers.'],
+          [.42,'Rebut','For answers back: light up the current chapter.'],
+          [.50,'Rebut','Against answers back: no scroll takeover, make it clickable.'],
+          [.64,'Judge','Verdict from both sides: normal scrolling, a clickable rail.'],
+          [.86,'Ship','Shipped. The rail stays for the rest of the page.']],
+    steps: [.22,.30,.44,.52,.66,.86],
+    set(i) {
+      for (let k = 0; k < 4; k++) $('#b' + k).classList.toggle('on', i >= k);
+      $('#ver').classList.toggle('on', i >= 4);
+      setRail(i >= 5 ? 4 : 0);
+      if (i >= 5) railKept = true;
+    }},
+  { ask: 'Learn where I like each kind of work done.',
+    net: true,
+    log: netLog('multi'),
+    steps: [.86],
+    set: setMap }
+];
+
+/* ---------- run panels ---------- */
+const drawLine = (ctx, p0, p1, prog, t, seed, alpha) => {
+  const pts = [], n = 26, dx = (p1.x - p0.x) / 2;
+  for (let k = 0; k <= n; k++) {
+    const u = (k / n) * prog, v = 1 - u;
+    const x = v*v*v*p0.x + 3*v*v*u*(p0.x+dx) + 3*v*u*u*(p1.x-dx) + u*u*u*p1.x;
+    const y = v*v*v*p0.y + 3*v*v*u*p0.y + 3*v*u*u*p1.y + u*u*u*p1.y;
+    const w = Math.sin(Math.PI * u) * (Math.sin(u * 5 - t / 700 + seed) * 2.6);
+    pts.push([x, y + w]);
+  }
+  ctx.lineCap = 'round';
+  for (const [lw, a] of [[9,.05],[4.5,.13],[1.4,.8]]) {
+    ctx.beginPath(); pts.forEach(([x, y], k) => k ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+    ctx.strokeStyle = `rgba(236,240,252,${a * alpha})`; ctx.lineWidth = lw; ctx.stroke();
+  }
+  if (prog < 1) {
+    const [hx, hy] = pts[pts.length - 1];
+    const g = ctx.createRadialGradient(hx, hy, 0, hx, hy, 18);
+    g.addColorStop(0, `rgba(255,255,255,${.7 * alpha})`); g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(hx, hy, 18, 0, 7); ctx.fill();
+  }
+};
+
+const interp = (pts, x) => {
+  if (x <= pts[0][0]) return pts[0][1];
+  for (let k = 1; k < pts.length; k++) if (x <= pts[k][0]) { const [a, b] = [pts[k - 1], pts[k]]; return a[1] + (b[1] - a[1]) * (x - a[0]) / (b[0] - a[0]); }
+  return pts[pts.length - 1][1];
+};
+const verOf = f => { let v = f.vers[0]; f.vers.forEach(x => { if (f.pr >= (x.at || 0)) v = x; }); return v; };
+const posOf = (f, v) => f.pr >= 1 ? v.stages.length : f.pr <= 0 ? 0 : interp(v.pts || [[0,0],[1,v.stages.length]], f.pr);
+
+const draw = (f, t) => {
+  if (f.evo) return drawEvo(f, t);
+  if (f.net) return drawNet(f, t);
+  const c = f.cv, w = c.clientWidth, h = c.clientHeight, d = devicePixelRatio || 1;
+  if (!w || !h) return;
+  if (c.width !== Math.round(w * d) || c.height !== Math.round(h * d)) { c.width = Math.round(w * d); c.height = Math.round(h * d); }
+  const ctx = f.ctx; ctx.setTransform(d, 0, 0, d, 0, 0); ctx.clearRect(0, 0, w, h);
+  const V = verOf(f), st = V.stages, S = st.length, pos = posOf(f, V), cur = f.pr >= 1 ? -1 : Math.min(S - 1, Math.floor(pos));
+  if (V !== f.lastV) { f.lastV = V; f.fadeAt = t; }
+  const fade = R ? 1 : clamp((t - f.fadeAt) / 450);
+  ctx.globalAlpha = fade;
+  const X = k => w * (0.07 + 0.86 * k / (S - 1));
+  const P = (k, j) => { const m = st[k].n.length; return { x: X(k), y: m === 1 ? h * .52 : h * (.32 + .42 * j / (m - 1)) }; };
+  ctx.font = '500 11px "JetBrains Mono", monospace'; ctx.textAlign = 'center';
+  st.forEach((s, k) => { ctx.fillStyle = k === cur ? 'rgba(243,244,248,.95)' : 'rgba(144,149,163,.6)'; ctx.fillText(s.t, X(k), 12); });
+  for (let k = 0; k < S - 1; k++) {
+    const A = st[k], Bn = st[k + 1];
+    const prog = clamp((pos - k - .45) / .55);
+    A.n.forEach((_, a) => Bn.n.forEach((_, b) => {
+      const p0 = P(k, a), p1 = P(k + 1, b);
+      const live = prog > 0 && (A.pick == null || A.pick === a);
+      if (live) drawLine(ctx, p0, p1, prog, t, a * 1.7 + b + k, 1);
+      else { ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.bezierCurveTo((p0.x+p1.x)/2, p0.y, (p0.x+p1.x)/2, p1.y, p1.x, p1.y); ctx.strokeStyle = 'rgba(236,240,252,.06)'; ctx.lineWidth = .8; ctx.stroke(); }
+    }));
+  }
+  st.forEach((s, k) => s.n.forEach((lab, j) => {
+    const p = P(k, j), lit = f.pr > 0 && pos >= k, act = k === cur;
+    const dim = lit && s.pick != null && pos >= k + 1 && s.pick !== j;
+    let r = lit ? 7 : 4.5;
+    if (act && !R) r += Math.sin(t / 260 + j) * 1.3;
+    if (lit && !dim) {
+      const g = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, r * 2.6);
+      g.addColorStop(0, `rgba(214,224,245,${act ? .35 : .2})`); g.addColorStop(1, 'rgba(214,224,245,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(p.x, p.y, r * 2.6, 0, 7); ctx.fill();
+    }
+    ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 7);
+    ctx.fillStyle = lit ? `rgba(214,224,245,${dim ? .18 : .55})` : 'rgba(214,224,245,.12)'; ctx.fill();
+    if (lit && !dim) { ctx.beginPath(); ctx.arc(p.x, p.y, 1.9, 0, 7); ctx.fillStyle = 'rgba(255,255,255,.9)'; ctx.fill(); }
+    if (lit && lab && w > 330) { ctx.fillStyle = `rgba(243,244,248,${dim ? .3 : .78})`; ctx.font = '400 11px "JetBrains Mono", monospace'; ctx.fillText(lab, p.x, p.y + r + 15); ctx.font = '500 11px "JetBrains Mono", monospace'; }
+  }));
+  ctx.globalAlpha = 1;
+};
+
+
+/* ---------- the evolving flow (FAQ run) ---------- */
+const SLIDE = .04, LINK = .04;  // scroll spans for "make room" and "connect"
+const ease = x => x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;  // easeInOutCubic, as in the app's canvas
+const evoState = (E, d) => {
+  const r = E.runs.findIndex(([a, b]) => d >= a && d < b);
+  const last = E.runs.reduce((k, [a, b], i) => d >= b ? i : k, -1);
+  return { r, last };
+};
+const evoStatus = (E, pr) => {
+  const { r, last } = evoState(E, pr), N = E.runs.length;
+  if (pr <= 0) return 'Queued';
+  if (pr >= 1 || last === N - 1) return 'Done';
+  if (r >= 0) {
+    const [a, b] = E.runs[r], st = E.stages.filter(s => s.at < a);
+    return `Run ${r + 1} of ${N} · ` + st[Math.min(st.length - 1, Math.floor((pr - a) / (b - a) * st.length))].t;
+  }
+  if (last < 0) return 'Starting';
+  const sg = E.sugs[last], add = E.stages.find(s => s.at > E.runs[last][1] && s.at < E.runs[last + 1][0]);
+  if (sg && pr >= sg.show && pr < sg.ok) return 'Suggestion waiting';
+  if (add && pr >= add.at && pr < add.at + SLIDE + LINK) return 'Adding ' + add.t;
+  return `Run ${last + 1} of ${N} done`;
+};
+const evoFlow = (E, pr) => {  // how many stages have been added so far
+  let n = 0; E.stages.forEach(s => { if (s.at && pr >= s.at) n++; });
+  return n;
+};
+
+const drawEvo = (f, t) => {
+  const c = f.cv, w = c.clientWidth, h = c.clientHeight, dpr = devicePixelRatio || 1;
+  if (!w || !h) return;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  const ctx = f.ctx; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+  // ease the drawn position toward the scroll position, so a quick scroll still animates
+  if (R || f.d == null || Math.abs(f.pr - f.d) > .3) f.d = f.pr; else f.d += (f.pr - f.d) * .14;
+  const E = f.evo, d = f.d, { r, last } = evoState(E, d);
+  const vis = E.stages.filter(s => !s.at || d > s.at);
+  const wt = s => !s.at ? 1 : ease(clamp((d - s.at) / SLIDE));
+  // layout: one unit between settled neighbours, centred; a stage sliding in widens its gaps
+  const U = w * .86 / (E.stages.length - 1);
+  const raw = [0]; for (let k = 1; k < vis.length; k++) raw.push(raw[k - 1] + (wt(vis[k - 1]) + wt(vis[k])) / 2);
+  const left = w / 2 - raw[raw.length - 1] * U / 2;
+  const X = k => left + raw[k] * U, Y = h * .52;
+  const runSt = r >= 0 ? E.stages.filter(s => s.at < E.runs[r][0]) : [];
+  const pos = r >= 0 ? (d - E.runs[r][0]) / (E.runs[r][1] - E.runs[r][0]) * runSt.length : 0;
+  const linkP = (s, half) => !s.at ? 1 : ease(clamp((d - s.at - SLIDE - half * LINK / 2) / (LINK / 2)));
+  const settled = s => !s.at || d >= s.at + SLIDE + LINK;
+  // lit while its run reaches it, or once a run has finished (until the next run starts)
+  const lit = s => {
+    if (d <= 0) return false;
+    if (r >= 0) { const i = runSt.indexOf(s); return i >= 0 && pos >= i; }
+    if (last < 0) return false;
+    return !s.at || s.at < E.runs[last][1] || linkP(s, 1) >= 1;
+  };
+  const cur = r >= 0 ? vis.indexOf(runSt[Math.min(runSt.length - 1, Math.floor(pos))]) : -1;
+  const alphaOf = s => !s.at ? 1 : clamp((d - s.at - .012) / .03);
+  ctx.font = '500 11px "JetBrains Mono", monospace'; ctx.textAlign = 'center';
+  vis.forEach((s, k) => { ctx.fillStyle = k === cur ? `rgba(243,244,248,${.95 * alphaOf(s)})` : `rgba(144,149,163,${.6 * alphaOf(s)})`; ctx.fillText(s.t, X(k), 12); });
+  const faint = (p0, p1, a) => { ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.bezierCurveTo((p0.x+p1.x)/2, p0.y, (p0.x+p1.x)/2, p1.y, p1.x, p1.y); ctx.strokeStyle = `rgba(236,240,252,${.08 * a})`; ctx.lineWidth = .8; ctx.stroke(); };
+  for (let k = 0; k < vis.length - 1; k++) {
+    const A = vis[k], Bn = vis[k + 1], p0 = { x: X(k), y: Y }, p1 = { x: X(k + 1), y: Y };
+    if (!settled(Bn) || !settled(A)) {
+      // the edges that wire a new stage in: left side first, then right side
+      const p = !settled(Bn) ? linkP(Bn, 0) : linkP(A, 1);
+      faint(p0, p1, alphaOf(!settled(Bn) ? Bn : A));
+      if (p > 0) drawLine(ctx, p0, p1, p, t, k * 1.7, 1);
+      continue;
+    }
+    if (r >= 0) {
+      const prog = clamp((pos - runSt.indexOf(A) - .45) / .55);
+      if (prog > 0) drawLine(ctx, p0, p1, prog, t, k * 1.7, 1); else faint(p0, p1, 1);
+    } else if (lit(A) && lit(Bn)) drawLine(ctx, p0, p1, 1, t, k * 1.7, .85);
+    else faint(p0, p1, 1);
+  }
+  // while a stage slides in, the old direct edge between its neighbours fades out
+  vis.forEach((s, k) => {
+    if (settled(s) || k === 0 || k === vis.length - 1) return;
+    const a = 1 - wt(s);
+    if (a > 0) drawLine(ctx, { x: X(k - 1), y: Y }, { x: X(k + 1), y: Y }, 1, t, k, .85 * a);
+  });
+  vis.forEach((s, k) => {
+    const p = { x: X(k), y: Y }, on = lit(s), act = k === cur, al = alphaOf(s);
+    let rad = on ? 7 : 4.5;
+    if (act && !R) rad += Math.sin(t / 260) * 1.3;
+    if (on) {
+      const g = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, rad * 2.6);
+      g.addColorStop(0, `rgba(214,224,245,${(act ? .35 : .2) * al})`); g.addColorStop(1, 'rgba(214,224,245,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(p.x, p.y, rad * 2.6, 0, 7); ctx.fill();
+    }
+    ctx.beginPath(); ctx.arc(p.x, p.y, rad, 0, 7);
+    ctx.fillStyle = `rgba(214,224,245,${(on ? .55 : .14) * al})`; ctx.fill();
+    if (!on && s.at) { ctx.strokeStyle = `rgba(236,240,252,${.5 * al})`; ctx.lineWidth = 1; ctx.stroke(); }
+    if (on) { ctx.beginPath(); ctx.arc(p.x, p.y, 1.9, 0, 7); ctx.fillStyle = 'rgba(255,255,255,.9)'; ctx.fill(); }
+    if (s.n && w > 330) { ctx.fillStyle = `rgba(243,244,248,${(on ? .78 : .45) * al})`; ctx.font = '400 11px "JetBrains Mono", monospace'; ctx.fillText(s.n, p.x, p.y + rad + 15); ctx.font = '500 11px "JetBrains Mono", monospace'; }
+  });
+};
+
+flows.forEach((f, i) => {
+  const host = $('#run-' + i);
+  host.innerHTML = `<div class="rq"><span>Request</span><p>${esc(f.ask)}</p></div>${f.evo ? '<div class="wf" aria-live="polite"></div>' : ''}<canvas aria-hidden="true"></canvas><div class="lw"><ol class="log" aria-live="polite"></ol>${f.evo ? '<div class="sug" aria-live="polite"><small>Suggestion</small><p></p><i></i></div>' : ''}</div><div class="st"><b></b><span></span></div><div class="bar"><i></i></div>`;
+  Object.assign(f, { host, cv: host.querySelector('canvas'), logEl: host.querySelector('.log'), wfEl: host.querySelector('.wf'), sugEl: host.querySelector('.sug'), lwEl: host.querySelector('.lw'), stB: host.querySelector('.st b'), stS: host.querySelector('.st span'), barEl: host.querySelector('.bar i'), pr: -1, li: -2, ln: -1, vn: -1, fadeAt: 0, sec: host.closest('.beat') });
+  f.ctx = f.cv.getContext('2d');
+});
+
+const update = (f, p) => {
+  const pr = clamp((p - .05) / .8);
+  if (pr === f.pr) return;
+  f.pr = pr;
+  let i = -1; f.steps.forEach((a, k) => { if (pr >= a) i = k; });
+  if (i !== f.li) { f.li = i; f.set(i); }
+  const n = f.log.filter(l => pr >= l[0]).length;
+  if (n !== f.ln) { f.ln = n; f.logEl.innerHTML = f.log.slice(0, n).slice(-5).map(l => `<li><b>${esc(l[1])}</b><span>${esc(l[2])}</span></li>`).join(''); }
+  f.host.classList.toggle('done', pr >= 1);
+  if (f.evo) {
+    const E = f.evo, vn = evoFlow(E, pr);
+    if (vn !== f.vn) { f.vn = vn; const names = E.stages.filter(s => !s.at || pr >= s.at).map(s => s.t); f.wfEl.innerHTML = `<span>Flow v${vn + 1} · ${esc(names.join(' → '))}</span>`; }
+    // a suggestion shows from its moment until its stage starts sliding in
+    const k = E.sugs.findIndex(g => pr >= g.show && pr < E.stages.find(s => s.at > g.show).at);
+    const ok = k >= 0 && pr >= E.sugs[k].ok;
+    if (k !== f.sk || ok !== f.sok) {
+      f.sk = k; f.sok = ok;
+      if (k >= 0) { const g = E.sugs[k]; f.sugEl.querySelector('p').innerHTML = `${esc(g.why)} <b>${esc(g.ask)}</b>`; f.sugEl.querySelector('i').textContent = ok ? 'Added' : g.btn; }
+      f.sugEl.classList.toggle('on', k >= 0); f.sugEl.classList.toggle('ok', ok); f.lwEl.classList.toggle('s', k >= 0);
+    }
+    f.stB.textContent = evoStatus(E, pr);
+  } else if (f.net) {
+    const n = pickList(netMode).filter(k => pr >= k.t).length;
+    f.stB.textContent = pr <= 0 ? 'Queued' : pr >= .86 ? 'Done' : n ? `Learning · pick ${n} of ${JOBS_ORDER.length}` : 'Starting';
+  } else {
+    const V = verOf(f), S = V.stages.length;
+    f.stB.textContent = pr <= 0 ? 'Queued' : pr >= 1 ? 'Done' : 'Running · ' + V.stages[Math.min(S - 1, Math.floor(posOf(f, V)))].t;
+  }
+  f.stS.textContent = pr <= 0 ? 'scroll to run' : 'replay';
+  f.barEl.style.width = (pr * 100) + '%';
+  if (R) draw(f, 0);
+};
+
+/* ---------- scroll driving ---------- */
+const rail = $('#rail');
+rail.innerHTML = chapters.map(([id, t]) => `<a href="#${id}" data-id="${id}"><span>${t}</span><i></i></a>`).join('');
+setHdr('two');
+
+document.querySelectorAll('.seg button').forEach(b => b.addEventListener('click', () => {
+  netMode = b.dataset.m;
+  document.querySelectorAll('.seg button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+  const f = flows.find(x => x.net);
+  f.log = netLog(netMode); f.ln = -1; f.li = -2; f.d = null; f.pr = -2;
+  onScroll();
+}));
+
+let ticking = false;
+const onScroll = () => {
+  ticking = false;
+  const vh = innerHeight;
+  flows.forEach(f => {
+    const r = f.sec.getBoundingClientRect();
+    update(f, R ? 1 : clamp(-r.top / Math.max(1, r.height - vh)));
+  });
+  $('#hint0').classList.toggle('off', flows[0].pr > 0);
+  let on = chapters[0][0];
+  chapters.forEach(([id]) => { if (document.getElementById(id).getBoundingClientRect().top < vh * .5) on = id; });
+  rail.querySelectorAll('a').forEach(a => a.classList.toggle('on', a.dataset.id === on));
+};
+addEventListener('scroll', () => { if (!ticking) { ticking = true; requestAnimationFrame(onScroll); } }, { passive: true });
+addEventListener('resize', () => { onScroll(); if (R) flows.forEach(f => draw(f, 0)); });
+
+const vis = new Set();
+const io = new IntersectionObserver(es => es.forEach(e => e.isIntersecting ? vis.add(e.target) : vis.delete(e.target)));
+flows.forEach(f => io.observe(f.host));
+const loop = t => { flows.forEach(f => { if (vis.has(f.host)) draw(f, t); }); requestAnimationFrame(loop); };
+if (!R) requestAnimationFrame(loop);
+
+/* ---------- real self-build commits ---------- */
+const commits = [
+  ['2026-12-12','e3fa71a7e10f96078f8b1f06b8649349ea7b82ec','Add a round history switcher to the Design Arena, so earlier rounds stay viewable after "More like this" or "None of these"'],
+  ['2026-12-09','99bab26d1ee94d261773bbc4a092bf802e6f5c0a','I want the run history card to more clearly express what the user asked for, what they got, how long it took. give them the replay. I do not want a wall of text'],
+  ['2026-12-09','fcf870f310effc8e1040ada7bf4c2e4999ac5626','I want to clean up the header, Take the logo and app name all the way to the left.'],
+  ['2026-12-09','066d2fc37d467d844711812a5361f6e57bae0ed0','I want active nodes to gently pulse so I can visually see an agent is working']
+];
+$('#reqs').innerHTML = commits.map(([d, h, s]) => `<li><time>${esc(d)}</time><span>"${esc(s)}"</span><a href="${REPO}/commit/${h}">${h.slice(0, 7)} ↗</a></li>`).join('');
+
+/* ---------- the arena finale ---------- */
+const TAGS = { minimal:'Fewer words', calm:'Quiet styling', bold:'Big type', proof:'Showing proof', technical:'Technical detail', structured:'Clear structure', motion:'Movement', polished:'Polish' };
+const BASES = {
+  quiet:    { name:'Quiet', pitch:'Plain type, lots of room, two calm buttons.', tags:['minimal','calm'] },
+  billboard:{ name:'Billboard', pitch:'Inverted block with one huge line.', tags:['bold'] },
+  receipts: { name:'Receipts', pitch:'Shows the runs that built this page.', tags:['proof','technical'] },
+  split:    { name:'Split', pitch:'What you do on one side, what Arbitor does on the other.', tags:['structured','proof'] },
+  ticker:   { name:'Ticker', pitch:'A moving strip of requests above the ask.', tags:['motion','bold'] },
+  card:     { name:'Spotlight card', pitch:'One centered card with a soft glow.', tags:['polished','calm'] }
+};
+const ORDER = Object.keys(BASES);
+const MODS = { proof:['more proof','proof'], bolder:['bolder','bold'], fewer:['fewer words','minimal'], calmer:['calmer','calm'] };
+const MODELS = ['Opus','Sonnet','Gemini'];
+
+const acts = mini => mini
+  ? '<div class="acts"><span class="a1">See the source</span><span class="a2">How it works</span></div>'
+  : `<div class="acts"><a class="a1" href="${REPO}">See the source</a><a class="a2" href="#features">How it works</a></div>`;
+const runsList = ['Improve the hero copy','Give this page a header','Make How it works easy to scan','Add an FAQ','Argue about scroll-jacking','Learn where I like each kind of work done'];
+
+const cta = (v, mini) => {
+  const pf = v.mods.includes('proof') ? '<p class="pf">6 runs changed this page while you scrolled.</p>' : '';
+  const cls = `cta c-${v.base} ${v.mods.map(m => 'm-' + m).join(' ')}`;
+  const A = acts(mini);
+  switch (v.base) {
+    case 'quiet': return `<div class="${cls}"><h3>A team of agents, not a chat window.</h3><p>Arbitor is free and open source.</p>${pf}${A}</div>`;
+    case 'billboard': return `<div class="${cls}"><h3>Put a team on it.</h3><p>Several models, one job, your pick.</p>${pf}${A}</div>`;
+    case 'receipts': return `<div class="${cls}"><h3>Everything you just saw went through a run.</h3><ul>${runsList.map(r => `<li>${r}</li>`).join('')}</ul><p>Arbitor is free and open source.</p>${pf}${A}</div>`;
+    case 'split': return `<div class="${cls}"><h3>You decide. The agents do the rest.</h3><div class="two"><div><b>You</b><p>Describe the job. Pick what you like.</p></div><div><b>Arbitor</b><p>Runs the agents, compares their work, learns your taste.</p></div></div>${pf}${A}</div>`;
+    case 'ticker': { const s = runsList.map(r => r + '  ✓').join('   ·   '); return `<div class="${cls}"><div class="tk"><span>${s}   ·   ${s}   ·   </span></div><h3>What should it run next?</h3><p>Arbitor is free and open source.</p>${pf}${A}</div>`; }
+    default: return `<div class="${cls}"><div class="box"><h3>Arbitor is almost ready.</h3><p>Describe a job, watch the agents work, keep what you like.</p>${pf}${A}</div></div>`;
+  }
+};
+const vName = v => BASES[v.base].name + (v.mods.length ? ' · ' + v.mods.map(m => MODS[m][0]).join(', ') : '');
+const vTags = v => [...BASES[v.base].tags, ...v.mods.map(m => MODS[m][1])];
+
+const A = { rounds: [], view: 0, taste: {}, chosen: null };
+const addRound = (items, why) => { A.rounds.push({ items, why, picked: -1 }); A.view = A.rounds.length - 1; };
+const score = (tags, n) => tags.forEach(t => { A.taste[t] = (A.taste[t] || 0) + n; });
+addRound(['quiet','billboard','receipts'].map(base => ({ base, mods: [] })), 'Round 1: one design from each model.');
+
+const renderArena = () => {
+  $('#rounds').innerHTML = A.rounds.map((r, k) => `<button data-r="${k}" class="${k === A.view ? 'on' : ''}" aria-pressed="${k === A.view}">Round ${k + 1}</button>`).join('');
+  const r = A.rounds[A.view];
+  $('#why').textContent = r.why;
+  $('#protos').innerHTML = r.items.map((v, k) => `<article class="pc ${r.picked === k ? 'picked' : ''}"><header>${esc(vName(v))}<span>${MODELS[k]}</span></header><p>${esc(BASES[v.base].pitch)}</p><div class="thumb" aria-hidden="true">${cta(v, true)}</div><div class="row"><button class="pk" data-a="pick" data-k="${k}">${r.picked === k ? 'Picked' : 'Pick'}</button><button data-a="more" data-k="${k}">More like this</button></div></article>`).join('');
+  const rows = Object.entries(A.taste).filter(([, n]) => n).sort((a, b) => b[1] - a[1]);
+  const max = Math.max(1, ...rows.map(([, n]) => Math.abs(n)));
+  $('#tl').innerHTML = rows.length
+    ? rows.slice(0, 6).map(([t, n]) => `<div class="tr ${n < 0 ? 'neg' : ''}"><span>${n < 0 ? 'Less: ' : ''}${TAGS[t]}</span><i style="width:${Math.abs(n) / max * 100}%"></i><em>${n > 0 ? '+' : ''}${n}</em></div>`).join('')
+    : '<p class="mute" style="font-size:15px">Nothing yet. Your first pick starts it.</p>';
+  renderEnd();
+};
+const renderEnd = () => {
+  const v = A.chosen || { base: 'quiet', mods: [] };
+  $('#end').innerHTML = cta(v, false);
+  $('#endnote').textContent = A.chosen ? `The closing section above uses your pick: ${vName(v)}.` : 'This closing section uses a default design until you pick one in the arena.';
+};
+
+$('#rounds').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; A.view = +b.dataset.r; renderArena(); });
+$('#protos').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const r = A.rounds[A.view], v = r.items[+b.dataset.k];
+  if (b.dataset.a === 'pick') {
+    r.picked = +b.dataset.k; A.chosen = v; score(vTags(v), 2);
+    $('#note').textContent = `Picked ${vName(v)}. The closing section below now uses it.`;
+  } else {
+    score(vTags(v), 1);
+    const free = Object.keys(MODS).filter(m => !v.mods.includes(m)).slice(0, 3);
+    if (!free.length) { $('#note').textContent = 'That design already has every variation. Try picking it.'; return; }
+    addRound(free.map(m => ({ base: v.base, mods: [...v.mods, m] })), `Round ${A.rounds.length + 1}: three takes on ${vName(v)}.`);
+    $('#note').textContent = `Sent ${vName(v)} back to all three models for more like it.`;
+  }
+  renderArena();
+});
+$('#none').addEventListener('click', () => {
+  const r = A.rounds[A.view];
+  r.items.forEach(v => score(vTags(v), -1));
+  const shown = new Set(r.items.map(v => v.base));
+  const start = ORDER.indexOf(r.items[r.items.length - 1].base) + 1;
+  const next = [];
+  for (let k = 0; k < ORDER.length && next.length < 3; k++) { const b = ORDER[(start + k) % ORDER.length]; if (!shown.has(b)) next.push(b); }
+  addRound(next.map(base => ({ base, mods: [] })), `Round ${A.rounds.length + 1}: fresh directions after "None of these".`);
+  $('#note').textContent = 'Sent all three back. Here are new directions.';
+  renderArena();
+});
+
+renderArena();
+onScroll();
+}
+</script>
+</body>
+</html>
