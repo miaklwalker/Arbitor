@@ -418,7 +418,7 @@ if (R) document.documentElement.classList.add('rm');
 const $ = s => document.querySelector(s);
 const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const REPO = 'https://gitlab.com/miaklwalker/arbitor';
+const REPO = 'https://github.com/miaklwalker/Arbiter';
 const B = document.body;
 
 const swapText = (el, txt) => {
@@ -902,7 +902,7 @@ const commits = [
   ['2026-12-09','fcf870f310effc8e1040ada7bf4c2e4999ac5626','I want to clean up the header, Take the logo and app name all the way to the left.'],
   ['2026-12-09','066d2fc37d467d844711812a5361f6e57bae0ed0','I want active nodes to gently pulse so I can visually see an agent is working']
 ];
-$('#reqs').innerHTML = commits.map(([d, h, s]) => `<li><time>${esc(d)}</time><span>"${esc(s)}"</span><a href="${REPO}/-/commit/${h}">${h.slice(0, 7)} ↗</a></li>`).join('');
+$('#reqs').innerHTML = commits.map(([d, h, s]) => `<li><time>${esc(d)}</time><span>"${esc(s)}"</span><a href="${REPO}/commit/${h}">${h.slice(0, 7)} ↗</a></li>`).join('');
 
 /* ---------- the arena finale ---------- */
 const TAGS = { minimal:'Fewer words', calm:'Quiet styling', bold:'Big type', proof:'Showing proof', technical:'Technical detail', structured:'Clear structure', motion:'Movement', polished:'Polish' };
